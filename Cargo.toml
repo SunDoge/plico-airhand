@@ -1,0 +1,73 @@
+[package]
+name = "plico-airhand"
+version = "0.2.3"
+edition = "2024"
+
+[features]
+default = ["gpu-video"]
+gpu-video = ["dep:plico-video"]
+
+[dependencies]
+airhand-link = { path = "../airhand/crates/airhand-link" }
+airhand-proto = { path = "../airhand/crates/airhand-proto" }
+airhand_lib = { package = "airhand", path = "../airhand/client/src-tauri" }
+anyhow = "1"
+cpal = "0.18.2"
+jiff = "0.2"
+openh264 = "0.9"
+opus = "0.4"
+peniko = "0.6.1"
+plico = { git = "https://github.com/SunDoge/plico", rev = "96a690b9b81ef1bb166ac9586bb80a3b498a12e6" }
+plico-dev = { git = "https://github.com/SunDoge/plico", rev = "96a690b9b81ef1bb166ac9586bb80a3b498a12e6" }
+plico-desktop = { git = "https://github.com/SunDoge/plico", rev = "96a690b9b81ef1bb166ac9586bb80a3b498a12e6", default-features = false, features = ["wgpu", "desktop-integration"] }
+plico-renderer = { git = "https://github.com/SunDoge/plico", rev = "96a690b9b81ef1bb166ac9586bb80a3b498a12e6" }
+raw-window-handle = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_MediaFoundation",
+  "Win32_System_Com",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ffmpeg-next = "8"
+plico-video = { path = "vendor/plico-video", optional = true, features = ["mpv-wgpu-gl"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+oxideav-bitstream = "0.0.4"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std", "NSError", "NSFileManager", "NSString", "NSURL",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+  "std", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFString",
+] }
+objc2-core-media = { version = "0.3", default-features = false, features = [
+  "std", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime",
+  "objc2-core-video",
+] }
+objc2-core-video = { version = "0.3", default-features = false, features = [
+  "std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn",
+] }
+objc2-video-toolbox = { version = "0.3", default-features = false, features = [
+  "std", "VTBase", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors",
+  "objc2-core-media", "objc2-core-video",
+] }
+
+[dev-dependencies]
+oxideav-bitstream = "0.0.4"
+
+[patch."https://github.com/SunDoge/plico"]
+plico-wgpu = { path = "vendor/plico-wgpu" }
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

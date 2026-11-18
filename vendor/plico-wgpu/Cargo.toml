@@ -1,0 +1,59 @@
+[package]
+name = "plico-wgpu"
+version = "0.4.3"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Project-local Plico wgpu renderer with GLES window display-handle fix"
+
+[features]
+default = ["system-text"]
+system-text = ["dep:plico-native"]
+linux-bundled-freetype = ["system-text", "plico-native/linux-bundled-freetype"]
+vulkan-dmabuf = ["dep:wgpu-dmabuf"]
+web = ["wgpu/webgl", "dep:web-sys", "dep:wasm-bindgen", "dep:js-sys", "dep:unicode-segmentation"]
+window = ["dep:winit", "dep:raw-window-handle", "dep:objc2", "dep:objc2-core-foundation", "dep:block2", "dep:objc2-app-kit", "dep:objc2-quartz-core"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+plico-native = { git = "https://github.com/SunDoge/plico", rev = "96a690b9b81ef1bb166ac9586bb80a3b498a12e6", default-features = false, features = ["linux-text"], optional = true }
+wgpu-dmabuf = { version = "0.1", features = ["gbm"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+plico-native = { git = "https://github.com/SunDoge/plico", rev = "96a690b9b81ef1bb166ac9586bb80a3b498a12e6", default-features = false, features = ["windows-text"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSView"], optional = true }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CATransaction"], optional = true }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFRunLoop", "block2"], optional = true }
+block2 = { version = "0.6", optional = true }
+libc = "0.2"
+plico-native = { git = "https://github.com/SunDoge/plico", rev = "96a690b9b81ef1bb166ac9586bb80a3b498a12e6", default-features = false, features = ["macos-text"], optional = true }
+
+[target.'cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))'.dependencies]
+swash = "0.2.10"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "0.3", optional = true, features = ["Window", "Document", "HtmlCanvasElement", "CanvasRenderingContext2d", "TextMetrics", "ImageData"] }
+wasm-bindgen = { version = "0.2", optional = true }
+js-sys = { version = "0.3", optional = true }
+unicode-segmentation = { version = "1.13", optional = true }
+
+[dependencies]
+resvg = { version = "0.48.1", default-features = false, features = ["raster-images"] }
+winit = { version = "=0.31.0-beta.3", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+plico-renderer = { git = "https://github.com/SunDoge/plico", rev = "96a690b9b81ef1bb166ac9586bb80a3b498a12e6" }
+kurbo = "0.13.1"
+peniko = "0.6.1"
+wgpu = "30"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+naga = { version = "30", features = ["wgsl-in"] }
+snafu = "0.9.2"
+tracing = "0.1"
+pollster = "1.0"
+lru = "0.19.0"
+rustc-hash = "2"
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
