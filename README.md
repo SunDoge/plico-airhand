@@ -5,12 +5,12 @@
 
 ## 已实现
 
-- Airhand 深色品牌主题与原生 SVG 标识
+- 参考 Tauri 版的中性浅色和深色主题。可在「设置 → 外观」即时切换，选择保存在 Plico 独立的外观设置文件中。首页同时显示本机、连接和已保存设备，窄窗口将两张主卡片上下排列。首页、会话标签和设置统一在标题栏
 - Host：注册并持久化真实控制码，复制/更换控制码与配对码，管理已配对设备与当前控制者；复制后显示短暂成功反馈，配对暂停时隐藏已经不可用的旧配对码
 - Host：复用 Airhand 的原生平台采集、硬件编码和 OpenH264 回退、音频链路及键鼠注入
 - 直接复用 `airhand-link` 的 QUIC 信令、配对与端到端加密会话
 - Controller：接收 Airhand 原生媒体包并显示真实远程桌面；Linux 默认走 GStreamer 逐包解码，保留 FFmpeg/OpenH264 回退。H.264/H.265 的 libmpv 外部纹理路径可通过实验性的 `gpu-video` feature 开启。Windows 对 H.265/AV1 使用系统 Media Foundation 硬件 MFT；macOS 对 H.265/AV1 使用硬件 VideoToolbox。只有系统明确支持且能建立对应解码路径的格式才参与能力协商
-- 远程画面等比缩放、实时分辨率 / FPS / 码率 / RTT / 直连状态，并显示实际编码器名称及软件/硬件编码类型；连接状态可打开与 Tauri 版同等信息的说明，解释直连/中转路径、自动选路和端到端加密安全码的核验方法；720px 窄窗口会优先保留设备名和核心连接状态；画质、快捷键、显示器、会话切换、连接安全和中转详情面板均可按 `Esc` 关闭，关闭按键不会误发给远端
+- 远程画面等比缩放、实时分辨率 / FPS / 码率 / RTT / 直连状态，并显示实际编码器名称及软件/硬件编码类型；连接状态可打开与 Tauri 版同等信息的说明，解释直连/中转路径、自动选路和端到端加密安全码的核验方法；窄窗口优先保留会话标签和操控按钮；画质、快捷键、显示器、会话切换、连接安全和中转详情面板均可按 `Esc` 关闭，关闭按键不会误发给远端
 - 鼠标移动与按键、滚轮、W3C 物理键码回传；高精度触控板的小数滚动量会像 Tauri 版一样累计后发送，慢速双指滚动不再被逐帧取整丢失；Plico Shell 的逻辑后退/前进事件会还原为远端鼠标侧键，不再被空物理键码过滤
 - 6 位控制码、首次连接配对码，以及与 Tauri 版一致的省流、均衡、流畅、高清、原画五档预设；空闲连接页会直接说明怎样从远端 Windows 托盘或 macOS 菜单栏找到控制码，需要配对时显示明确字段名和取码位置，中转异常时说明正在自动重试、无需反复点击连接；手动输入控制码始终使用表单选择的画质（已保存设备仍恢复自己的声音、剪贴板等开关），只有点击“我的设备”连接时才用该设备保存的画质覆盖草稿
 - 持久化控制端身份和“我的设备”，保存恢复凭证、远端公钥，以及每台设备独立的画质、剪贴板、声音、麦克风、音画同步和缩放偏好
@@ -105,6 +105,7 @@ AIRHAND_CONNECT_CODE=608820 AIRHAND_PAIRING=469971 cargo run
 
 ```bash
 cargo run -- reports/airhand.png
+cargo run -- reports/airhand-home-controller-devices-wide-light.png
 cargo run -- reports/airhand-copy-feedback.png
 cargo run -- reports/airhand-pairing-locked-compact-english.png
 cargo run -- reports/airhand-controller.png
