@@ -1061,6 +1061,13 @@ impl ControllerHub {
         })
     }
 
+    pub(crate) fn terminal_transport(&self) -> crate::terminal::Transport {
+        crate::terminal::Transport {
+            service: self.service.clone(),
+            runtime: self.runtime.handle().clone(),
+        }
+    }
+
     pub fn cursor_visibility(&self) -> CursorVisibilityControl {
         self.cursor_visibility.clone()
     }

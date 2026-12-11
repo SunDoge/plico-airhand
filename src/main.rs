@@ -26,6 +26,7 @@ mod macos_uninstall;
 mod microphone;
 mod native_cursor;
 mod remote;
+mod terminal;
 mod video_decoder;
 
 use airhand_lib::native_frontend::Device;
@@ -50,6 +51,7 @@ static REMOVE_ICON: SvgAsset = plico::svg_asset!("../assets/remove.svg");
 static SAVE_ICON: SvgAsset = plico::svg_asset!("../assets/save.svg");
 static CANCEL_ICON: SvgAsset = plico::svg_asset!("../assets/cancel.svg");
 static SETTINGS_ICON: SvgAsset = plico::svg_asset!("../assets/settings.svg");
+static TERMINAL_ICON: SvgAsset = plico::svg_asset!("../assets/terminal.svg");
 
 const TAB_DRAG_THRESHOLD: f64 = 36.;
 const BACKGROUND_ARG: &str = "--background";
@@ -587,6 +589,7 @@ struct Application {
     activation_wake: Option<ActivationWake>,
     tray_available: bool,
     pending_host_actions: std::collections::VecDeque<HostAction>,
+    terminal: terminal::Terminal,
     controller_hub: Option<ControllerHub>,
     controller_backend: Option<RemoteBackend>,
     controller_tabs: Vec<ControllerTab>,
@@ -629,7 +632,7 @@ struct ControllerTab {
 /// Lets Airhand reconcile controller state before the desktop extension hides
 /// the window for close-to-tray.
 struct CloseAwareSurfaceSource {
-    inner: SurfaceSource<Application, SwitchingRemoteSurface>,
+    inner: SurfaceSource<Application, terminal::Surface>,
     auxiliary_tab_pressed: Option<u64>,
     native_fullscreen_seen: bool,
     remote_focus_epoch_seen: u64,
@@ -642,7 +645,14 @@ impl CloseAwareSurfaceSource {
         let remote_focus_epoch_seen = application.remote_focus_epoch;
         let settings_focus_epoch_seen = application.settings_focus_epoch;
         Self {
-            inner: SurfaceSource::new(application, surface, "video"),
+            inner: {
+                let terminal = application.terminal.clone();
+                SurfaceSource::new(
+                    application,
+                    terminal::Surface::new(surface, terminal),
+                    "video",
+                )
+            },
             auxiliary_tab_pressed: None,
             native_fullscreen_seen: false,
             remote_focus_epoch_seen,
@@ -677,7 +687,8 @@ impl CloseAwareSurfaceSource {
     fn sync_remote_focus_request(&mut self) {
         let epoch = self.inner.source.view().remote_focus_epoch;
         let app = self.inner.source.view();
-        let eligible = app.mode == AppMode::Controller
+        let eligible = !app.terminal.borrow().shown
+            && app.mode == AppMode::Controller
             && !app.settings_open
             && !app.grid_open
             && app.session == SessionState::Connected
@@ -1287,6 +1298,7 @@ impl Default for Application {
             activation_wake: None,
             tray_available: true,
             pending_host_actions: std::collections::VecDeque::new(),
+            terminal: Default::default(),
             controller_hub: None,
             controller_backend: None,
             controller_tabs: Vec::new(),
@@ -1438,6 +1450,7 @@ impl Application {
     }
 
     fn select_tab(&mut self, id: u64) {
+        self.terminal.borrow_mut().shown = false;
         self.sessions_open = false;
         if id == self.active_tab_id {
             self.close_grid();
@@ -1467,6 +1480,7 @@ impl Application {
     }
 
     fn new_tab(&mut self) {
+        self.terminal.borrow_mut().shown = false;
         self.sessions_open = false;
         self.exit_fullscreen();
         if self.tab_is_draft(self.active_tab_id) {
@@ -1631,6 +1645,7 @@ impl Application {
     }
 
     fn reopen_last_tab(&mut self) {
+        self.terminal.borrow_mut().shown = false;
         let Some(closed) = self.closed_tabs.first().cloned() else {
             return;
         };
@@ -1755,6 +1770,7 @@ impl Application {
     }
 
     fn open_grid(&mut self) {
+        self.terminal.borrow_mut().shown = false;
         self.open_grid_inner(false);
     }
 
@@ -1928,6 +1944,34 @@ impl Application {
             (index + 1) % views.len()
         };
         self.select_shortcut_view(views[next]);
+    }
+
+    fn start_terminal_for(&mut self, code: &str, pairing: Option<String>) {
+        if self.terminal.borrow().has_session(code) {
+            self.terminal.borrow_mut().select(code);
+        } else {
+            let Some(hub) = self.controller_hub.as_ref() else {
+                return;
+            };
+            if !valid_control_code(code) {
+                return;
+            }
+            let saved = self.saved_devices.iter().find(|device| device.code == code);
+            let (resume, host_key) = connection_credentials_for_code(code, &self.remote, saved);
+            self.terminal.borrow_mut().open(
+                code.to_owned(),
+                airhand_link::controller::ConnectOptions {
+                    terminal: true,
+                    pairing,
+                    resume,
+                    host_key,
+                    ..Default::default()
+                },
+                hub.terminal_transport(),
+                self.ui_wake.clone(),
+            );
+        }
+        self.server_panel_open = false;
     }
 
     fn start_connection(&mut self) {
@@ -2414,6 +2458,51 @@ impl Application {
             ConnectedCredentials { resume, host_key },
             preferences,
         );
+    }
+
+    fn remember_terminal_devices(
+        &mut self,
+        authenticated: Vec<airhand_link::controller::SessionInfo>,
+    ) {
+        if authenticated.is_empty() {
+            return;
+        }
+        let now = unix_time_ms();
+        let mut devices = self.saved_devices.clone();
+        for info in authenticated {
+            let mut device = devices
+                .iter()
+                .position(|device| device.code == info.code)
+                .map(|position| devices.remove(position))
+                .unwrap_or_else(|| Device {
+                    code: info.code,
+                    alias: None,
+                    name: String::new(),
+                    os: String::new(),
+                    resume: None,
+                    host_key: None,
+                    last_used: now,
+                    quality: None,
+                    mouse: None,
+                    swap_ctrl_command: false,
+                    clipboard_sync: true,
+                    audio_enabled: true,
+                    mic_enabled: false,
+                    av_sync_enabled: false,
+                    view_original: false,
+                });
+            if !info.host_name.trim().is_empty() {
+                device.name = info.host_name;
+            }
+            if !info.host_os.trim().is_empty() {
+                device.os = info.host_os;
+            }
+            device.resume = Some(info.resume);
+            device.host_key = Some(info.host_key);
+            device.last_used = now;
+            devices.push(device);
+        }
+        self.save_device_list(devices);
     }
 
     fn active_session_preferences(&self) -> SessionPreferences {
@@ -2972,13 +3061,17 @@ impl plico_dev::App for Application {
     #[component]
     #[rustfmt::skip]
     fn show(&mut self, cx: &mut UiContext<'_>) {
-        let immersive = immersive_remote_visible(self);
+        let immersive = !self.terminal.borrow().shown && immersive_remote_visible(self);
         column(cx).width_percent(100.).height_percent(100.).background(Color::Surface) + |cx| {
             if !immersive {
                 title_bar(cx, self);
             }
+            let terminal_visible = !self.settings_open && self.terminal.borrow().shown;
+            self.terminal.borrow_mut().active_surface = terminal_visible;
             if self.settings_open {
                 settings_view(cx, self);
+            } else if terminal_visible {
+                terminal::view(cx, self);
             } else if self.grid_open {
                 controller_grid_view(cx, self);
             } else if controller_workspace_visible(&self.code, self.session, &self.remote) {
@@ -3291,7 +3384,8 @@ fn title_bar(cx: &mut UiContext, app: &mut Application) {
     let bar = appearance::chrome(cx.theme());
     let lang = app.details.lang;
     let session_visible = controller_workspace_visible(&app.code, app.session, &app.remote);
-    let home_active = !app.settings_open && !app.grid_open && !session_visible;
+    let terminal_shown = app.terminal.borrow().shown;
+    let home_active = !app.settings_open && !app.grid_open && !session_visible && !terminal_shown;
     row(cx).height(TITLE_BAR_HEIGHT).shrink(0.).padding_x(8).align(Align::Center).gap(10)
         .background(bar).border(1., Color::Border) + |cx| {
         let has_sessions = session_visible || !app.controller_tabs.is_empty();
@@ -3304,12 +3398,47 @@ fn title_bar(cx: &mut UiContext, app: &mut Application) {
                 };
             }).response.clicked() {
             app.close_grid();
+            app.terminal.borrow_mut().shown = false;
             if session_visible {
                 app.new_tab();
             }
             app.settings_open = false;
             app.close_app_menu();
             app.server_panel_open = false;
+        }
+        let terminals = app.terminal.borrow().tabs()
+            .map(|(code, label, selected)| (code.to_owned(), label.to_owned(), selected)).collect::<Vec<_>>();
+        if !terminals.is_empty() && !app.settings_open {
+            let capacity = ((cx.viewport_width() * 0.45 - 80.) / 142.).floor().max(1.) as usize;
+            let selected = terminals.iter().position(|tab| tab.2).unwrap_or_default();
+            let visible = tab_strip_window(terminals.len(), selected, capacity);
+            row(cx).gap(4).align(Align::Center) + |cx| {
+                if let Some(previous) = visible.start.checked_sub(1)
+                    && button(cx).text("‹").height(28.).aria_label(tr!(lang, "上一个终端", "Previous terminal")).clicked() {
+                    app.terminal.borrow_mut().select(&terminals[previous].0);
+                    cx.request_rebuild();
+                }
+                for (code, label, selected) in &terminals[visible.clone()] {
+                    cx.keyed(code.parse::<u64>().unwrap_or_default(), |cx| {
+                        if button(cx).icon(&TERMINAL_ICON).text(label.as_str()).max_width(112.).height(28.).primary_if(*selected)
+                            .aria_label(tr!(lang, format!("远程终端 · {label}"), format!("Remote terminal · {label}"))).clicked() {
+                            app.terminal.borrow_mut().select(code);
+                            app.server_panel_open = false;
+                            cx.request_rebuild();
+                        }
+                        if button(cx).text("×").height(28.)
+                            .aria_label(tr!(lang, format!("关闭终端 · {label}"), format!("Close terminal · {label}"))).clicked() {
+                            app.terminal.borrow_mut().close(code);
+                            cx.request_rebuild();
+                        }
+                    });
+                }
+                if let Some((code, _, _)) = terminals.get(visible.end)
+                    && button(cx).text("›").height(28.).aria_label(tr!(lang, "下一个终端", "Next terminal")).clicked() {
+                    app.terminal.borrow_mut().select(code);
+                    cx.request_rebuild();
+                }
+            };
         }
         if !app.settings_open && (app.grid_open || session_visible || !app.controller_tabs.is_empty() || !app.closed_tabs.is_empty()) {
             controller_tabs_bar(cx, app);
@@ -4452,10 +4581,19 @@ fn controller_view(cx: &mut UiContext, app: &mut Application, side_by_side: bool
             || !app.remote.server_online
             || matches!(intent, ConnectIntent::Busy(_))
             || (intent == ConnectIntent::Pair && app.pairing.len() != 6);
-        let clicked = button(cx).text(intent.label(lang)).primary().height(48.).disabled(disabled).clicked();
-        if clicked || (submit_requested && !disabled) {
-            app.start_connection();
-        }
+        row(cx).gap(10) + |cx| {
+            let clicked = button(cx).text(intent.label(lang)).primary().grow(1.).height(48.).disabled(disabled).clicked();
+            if clicked || (submit_requested && !disabled) {
+                app.start_connection();
+            }
+            let terminal_disabled = disabled || app.controller_hub.is_none();
+            if button(cx).icon(&TERMINAL_ICON).text(tr!(lang, "终端", "Terminal")).height(48.).disabled(terminal_disabled).clicked() {
+                let code = app.code.clone();
+                let pairing = (!app.pairing.is_empty()).then(|| app.pairing.clone());
+                app.start_terminal_for(&code, pairing);
+                cx.request_rebuild();
+            }
+        };
     };
 }
 
@@ -4487,6 +4625,7 @@ fn my_devices_view(cx: &mut UiContext, app: &mut Application) {
     enum DeviceAction {
         Connect(String),
         Open(String),
+        Terminal(String),
         BeginRename(String),
         CommitRename,
         CancelRename,
@@ -4500,7 +4639,7 @@ fn my_devices_view(cx: &mut UiContext, app: &mut Application) {
         .cloned().collect::<Vec<_>>();
     let devices_now_ms = unix_time_ms();
     let grid_width = (cx.viewport_width() - 2. * HOME_PADDING).min(1024.);
-    let columns = ((grid_width + 10.) / 250.).floor().max(1.) as usize;
+    let columns = ((grid_width + 10.) / 270.).floor().max(1.) as usize;
     let removed_name = app
         .removed_device
         .as_ref()
@@ -4606,6 +4745,15 @@ fn my_devices_view(cx: &mut UiContext, app: &mut Application) {
                                         DeviceAction::Connect(device.code.clone())
                                     });
                                 }
+                                let terminal_unavailable = !app.terminal.borrow().has_session(&device.code)
+                                    && (app.controller_hub.is_none() || !app.remote.server_online);
+                                let terminal_label = tr!(lang,
+                                    format!("打开 {} 的终端", device_title(device)),
+                                    format!("Open terminal for {}", device_title(device)));
+                                if button(cx).icon(&TERMINAL_ICON).aria_label(terminal_label)
+                                    .ghost().width(28.).height(28.).disabled(terminal_unavailable).clicked() {
+                                    device_action = Some(DeviceAction::Terminal(device.code.clone()));
+                                }
                                 if home_icon_button(cx, tr!(lang, "改名", "Rename"), &RENAME_ICON) {
                                     device_action = Some(DeviceAction::BeginRename(device.code.clone()));
                                 }
@@ -4632,6 +4780,10 @@ fn my_devices_view(cx: &mut UiContext, app: &mut Application) {
     match device_action {
         Some(DeviceAction::Connect(code)) => app.connect_saved(code),
         Some(DeviceAction::Open(code)) => app.connect_saved(code),
+        Some(DeviceAction::Terminal(code)) => {
+            app.start_terminal_for(&code, None);
+            cx.request_rebuild();
+        }
         Some(DeviceAction::BeginRename(code)) => app.begin_device_rename(&code),
         Some(DeviceAction::CommitRename) => app.commit_device_rename(),
         Some(DeviceAction::CancelRename) => app.cancel_device_rename(),
@@ -6689,7 +6841,11 @@ impl HostView for Application {
     }
 
     fn poll_updates(&mut self) -> bool {
-        let mut changed = false;
+        let (mut changed, authenticated) = {
+            let mut terminal = self.terminal.borrow_mut();
+            (terminal.poll(), terminal.take_authenticated_devices())
+        };
+        self.remember_terminal_devices(authenticated);
         let desktop_events = self
             .desktop
             .as_ref()
