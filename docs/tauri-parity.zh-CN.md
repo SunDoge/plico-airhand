@@ -81,7 +81,7 @@
 
 Wayland 另有被忽略的 `wayland_portal_capture` 首帧测试；恢复原生 Wayland 工作后，它必须在真实 Wayland 会话中由本机用户完成系统共享/控制授权后通过，不能用 XWayland 截图代替。当前阶段不运行它，也不把它计入发布验收。
 
-Linux HEVC/AV1 另有被忽略的 `decodes_real_hevc_and_av1_elementary_streams` 测试；系统 `ffmpeg` 只负责生成确定性的微型码流，实际解码仍由客户端的 FFmpeg 解码路径完成。
+Linux 的 `gstreamer_decodes_one_access_unit_without_waiting_for_the_next` 测试默认忽略。系统 `ffmpeg` 生成 H.264、HEVC 和 AV1 样本，每个样本由 GStreamer 单独解码。
 
 Linux 硬件解码另有被忽略的 `decodes_real_hevc_and_av1_frames_through_a_hardware_device` 测试；设置 `AIRHAND_HW_DECODE_TEST=1` 后会要求 HEVC 与 AV1 都实际返回硬件帧，不能用设备枚举成功或软件回退冒充通过。
 

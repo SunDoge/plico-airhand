@@ -40,6 +40,9 @@ use crate::microphone::{MicrophoneBackend, MicrophoneSink};
 use crate::native_cursor::CursorVisibilityControl;
 use crate::video_decoder::{VideoDecoder, best_codec, supported_codecs};
 
+// This frontend requests one display at a time, occupying v10 stream zero.
+const DESKTOP_STREAM: u8 = 0;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RemoteSnapshot {
     pub server_online: bool,
@@ -156,8 +159,8 @@ impl RemoteNoticeState {
                 "The remote computer is using the legacy Wayland compatibility mode, which can only capture XWayland apps. Upgrade Airhand on the remote computer; current versions can capture and control the native Wayland desktop through the system sharing dialog"
             ).into(),
             Self::WaylandPermission => tr!(lang,
-                "对方的 Wayland 系统没有授予屏幕共享和远程控制权限。请在对方电脑上重新连接，并在系统窗口中选择显示器后允许共享与控制",
-                "The remote Wayland system did not grant screen sharing and remote-control access. Reconnect, then select a display and allow sharing and control in the system dialog"
+                "请在被控端本机解锁 Wayland 桌面，再重新连接。如果系统弹出授权窗口，请选择显示器并允许共享与控制",
+                "Unlock the remote Wayland desktop locally and reconnect. If a system dialog appears, select a display and allow sharing and control"
             ).into(),
             Self::CaptureFailed(detail) => tr!(lang,
                 format!("对方电脑的屏幕采集失败，正在重试：{detail}"),
@@ -324,20 +327,26 @@ struct SessionState {
 #[cfg(all(target_os = "linux", feature = "gpu-video"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GpuVideoConfig {
-    codec: Codec,
+    format: LiveFormat,
     width: u32,
     height: u32,
 }
 
 #[cfg(all(target_os = "linux", feature = "gpu-video"))]
 impl GpuVideoConfig {
-    fn format(self) -> LiveFormat {
-        match self.codec {
+    fn for_encoder(codec: Codec, width: u32, height: u32) -> Option<Self> {
+        let format = match codec {
             Codec::H264 => LiveFormat::H264,
             Codec::H265 => LiveFormat::Hevc,
-            Codec::AV1 => LiveFormat::Av1,
-            _ => LiveFormat::H264,
-        }
+            // AV1 temporal units must reach a packet decoder directly. The
+            // live libmpv demuxer can keep waiting for more bytes on idle screens.
+            _ => return None,
+        };
+        Some(Self {
+            format,
+            width,
+            height,
+        })
     }
 }
 
@@ -1393,6 +1402,7 @@ impl RemoteBackend {
                         pairing: pairing.clone(),
                         settings: sent_settings,
                         audio: send_audio,
+                        ..ConnectOptions::default()
                     },
                     ui.clone(),
                     Frontend::Desktop {
@@ -1421,6 +1431,7 @@ impl RemoteBackend {
                             pairing,
                             settings: sent_settings,
                             audio: send_audio,
+                            ..ConnectOptions::default()
                         },
                         ui,
                         Frontend::Desktop {
@@ -1458,7 +1469,7 @@ impl RemoteBackend {
                     }
                     let seq = session.last_seq.load(Ordering::Acquire);
                     if seq != 0 {
-                        let _ = service.ack(info.sid, seq);
+                        let _ = service.ack(info.sid, DESKTOP_STREAM, seq);
                     }
                     let (mic_enabled, mic_state) = {
                         let state = shared.lock().unwrap();
@@ -1691,7 +1702,10 @@ impl RemoteBackend {
         );
         let _ = self.service.command(Command::Settings { sid, settings });
         if visible {
-            let _ = self.service.command(Command::Keyframe { sid });
+            let _ = self.service.command(Command::Keyframe {
+                sid,
+                stream: DESKTOP_STREAM,
+            });
         }
     }
 
@@ -1707,7 +1721,10 @@ impl RemoteBackend {
         wake();
         let sid = self.session.sid.load(Ordering::Acquire);
         if sid != 0 {
-            let _ = self.service.command(Command::Keyframe { sid });
+            let _ = self.service.command(Command::Keyframe {
+                sid,
+                stream: DESKTOP_STREAM,
+            });
         }
     }
 
@@ -1721,7 +1738,10 @@ impl RemoteBackend {
         {
             let sid = self.session.sid.load(Ordering::Acquire);
             if sid != 0 {
-                let _ = self.service.command(Command::Keyframe { sid });
+                let _ = self.service.command(Command::Keyframe {
+                    sid,
+                    stream: DESKTOP_STREAM,
+                });
             }
         }
         let audio_enabled = self.shared.lock().unwrap().snapshot.audio_enabled;
@@ -1768,7 +1788,10 @@ impl RemoteBackend {
         {
             let sid = self.session.sid.load(Ordering::Acquire);
             if sid != 0 {
-                let _ = self.service.command(Command::Keyframe { sid });
+                let _ = self.service.command(Command::Keyframe {
+                    sid,
+                    stream: DESKTOP_STREAM,
+                });
             }
         }
         let wake = {
@@ -1992,12 +2015,15 @@ impl SessionUi for SessionSink {
         let Some(header) = VideoHeader::decode(&packet) else {
             return Ok(());
         };
+        if header.stream != DESKTOP_STREAM {
+            return Ok(());
+        }
         self.session.last_seq.store(header.seq, Ordering::Release);
         let sid = self.session.sid.load(Ordering::Acquire);
         if sid != 0
             && let Some(service) = self.service.upgrade()
         {
-            let _ = service.ack(sid, header.seq);
+            let _ = service.ack(sid, header.stream, header.seq);
         }
         #[cfg(all(target_os = "linux", feature = "gpu-video"))]
         if let Some(payload) = media::payload(&packet) {
@@ -2008,7 +2034,10 @@ impl SessionUi for SessionSink {
                         && self.gpu_video.should_request_keyframe()
                         && let Some(service) = self.service.upgrade()
                     {
-                        let _ = service.command(Command::Keyframe { sid });
+                        let _ = service.command(Command::Keyframe {
+                            sid,
+                            stream: DESKTOP_STREAM,
+                        });
                     }
                     return Ok(());
                 }
@@ -2049,6 +2078,7 @@ impl SessionUi for SessionSink {
                     width,
                     height,
                     hardware,
+                    stream: DESKTOP_STREAM,
                 } => eprintln!(
                     "airhand video encoder: {codec:?} {name} {width}x{height} hardware={hardware}"
                 ),
@@ -2070,14 +2100,15 @@ impl SessionUi for SessionSink {
             codec,
             width,
             height,
+            stream: DESKTOP_STREAM,
             ..
         } = &event
         {
-            self.gpu_video.update(GpuVideoConfig {
-                codec: *codec,
-                width: *width,
-                height: *height,
-            });
+            if let Some(config) = GpuVideoConfig::for_encoder(*codec, *width, *height) {
+                self.gpu_video.update(config);
+            } else {
+                self.gpu_video.reset();
+            }
         }
         let quality_update = match &event {
             SessionEvent::Hello { codecs, .. } => {
@@ -2122,16 +2153,13 @@ impl SessionUi for SessionSink {
                     snapshot.problem = None;
                     snapshot.status = "正在接收远程桌面".into();
                 }
-                SessionEvent::AwaitingApproval => {
-                    snapshot.phase = RemotePhase::AwaitingApproval;
-                    snapshot.status = "等待远端用户同意".into();
-                }
                 SessionEvent::Encoder {
                     codec,
                     name,
                     width,
                     height,
                     hardware,
+                    stream: DESKTOP_STREAM,
                 } => {
                     snapshot.codec = format!("{codec:?} · {name}");
                     snapshot.encoder_codec = Some(codec);
@@ -2149,6 +2177,7 @@ impl SessionUi for SessionSink {
                     height,
                     frames,
                     direct,
+                    ..
                 } => {
                     snapshot.fps = fps;
                     snapshot.kbps = kbps;
@@ -2158,7 +2187,9 @@ impl SessionUi for SessionSink {
                     snapshot.frames = frames;
                     snapshot.direct = direct;
                 }
-                SessionEvent::Displays { displays, current } => {
+                SessionEvent::Displays {
+                    displays, current, ..
+                } => {
                     snapshot.displays = displays;
                     snapshot.current_display = current;
                 }
@@ -2387,6 +2418,7 @@ fn apply_notice(snapshot: &mut RemoteSnapshot, notice: NoticeView) {
                 snapshot.notice = Some(RemoteNoticeState::AudioFailed(detail));
             }
         }
+        NoticeView::Awdl { .. } | NoticeView::WindowsToGo => {}
         NoticeView::NoDisplays => snapshot.notice = Some(RemoteNoticeState::NoDisplays),
         NoticeView::Wayland => snapshot.notice = Some(RemoteNoticeState::Wayland),
         NoticeView::CaptureFailed { detail } => {
@@ -2458,8 +2490,6 @@ fn apply_failure(snapshot: &mut RemoteSnapshot, reason: Problem, retry: bool) {
             | Problem::RateLimited
             | Problem::Kicked
             | Problem::CodeChanged
-            | Problem::Declined
-            | Problem::Unanswered
             | Problem::HostKeyChanged
             | Problem::PairingRequired
             | Problem::PairingFailed
@@ -2740,7 +2770,10 @@ fn handle_decoder_failure(
                 recovery.session.view_limit.load(Ordering::Acquire) as u16,
             ),
         });
-        let _ = service.command(Command::Keyframe { sid });
+        let _ = service.command(Command::Keyframe {
+            sid,
+            stream: DESKTOP_STREAM,
+        });
     }
     true
 }
@@ -2860,7 +2893,10 @@ fn decode_loop(receiver: mpsc::Receiver<DecodeCommand>, context: DecoderContext)
                         if sid != 0
                             && let Some(service) = service.upgrade()
                         {
-                            let _ = service.command(Command::Keyframe { sid });
+                            let _ = service.command(Command::Keyframe {
+                                sid,
+                                stream: DESKTOP_STREAM,
+                            });
                         }
                         if failures >= DECODE_FAILURES_BEFORE_FALLBACK
                             && handle_decoder_failure(
@@ -3557,7 +3593,10 @@ impl RemoteSurface {
         if sid != 0
             && let Some(service) = self.service.upgrade()
         {
-            let _ = service.command(Command::Keyframe { sid });
+            let _ = service.command(Command::Keyframe {
+                sid,
+                stream: DESKTOP_STREAM,
+            });
         }
     }
 
@@ -3585,7 +3624,7 @@ impl RemoteSurface {
         .map_err(|error| error.to_string())?;
         let stream = Arc::new(
             player
-                .open_live(config.format())
+                .open_live(config.format)
                 .map_err(|error| error.to_string())?,
         );
         let wake = self.shared.lock().unwrap().wake.clone();
@@ -4074,7 +4113,11 @@ impl Widget for RemoteSurface {
                         let custom = local_cursor_allowed && shared.cursor_image.is_some();
                         self.cursor_visibility
                             .set_hidden(!local_cursor_allowed || custom);
-                        events.push(InputEvent::MouseMove { x, y });
+                        events.push(InputEvent::MouseMove {
+                            x,
+                            y,
+                            stream: DESKTOP_STREAM,
+                        });
                     } else {
                         self.cursor_position = None;
                         self.cursor_visibility.set_hidden(false);
@@ -4429,18 +4472,13 @@ mod tests {
         for (codec, expected) in [
             (Codec::H264, LiveFormat::H264),
             (Codec::H265, LiveFormat::Hevc),
-            (Codec::AV1, LiveFormat::Av1),
         ] {
             assert_eq!(
-                GpuVideoConfig {
-                    codec,
-                    width: 1_920,
-                    height: 1_080,
-                }
-                .format(),
-                expected
+                GpuVideoConfig::for_encoder(codec, 1_920, 1_080).map(|config| config.format),
+                Some(expected)
             );
         }
+        assert!(GpuVideoConfig::for_encoder(Codec::AV1, 1_920, 1_080).is_none());
     }
 
     #[cfg(all(target_os = "linux", feature = "gpu-video"))]
@@ -4448,12 +4486,12 @@ mod tests {
     fn gpu_failure_is_scoped_to_one_encoder_configuration() {
         let control = GpuVideoControl::new();
         let h264 = GpuVideoConfig {
-            codec: Codec::H264,
+            format: LiveFormat::H264,
             width: 1_280,
             height: 720,
         };
         let hevc = GpuVideoConfig {
-            codec: Codec::H265,
+            format: LiveFormat::Hevc,
             width: 1_920,
             height: 1_080,
         };
@@ -5686,6 +5724,7 @@ mod tests {
         assert!(permissions.contains("Accessibility"));
 
         let portal = RemoteNoticeState::WaylandPermission.text(Lang::En);
+        assert!(portal.contains("Unlock the remote Wayland desktop"));
         assert!(portal.contains("system dialog"));
 
         let capture = RemoteNoticeState::CaptureFailed("permission denied".into()).text(Lang::En);
@@ -5899,10 +5938,14 @@ mod tests {
         assert!(
             surface
                 .handle_event(&pointer(PointerPhase::Down, 1))
-                .handled
+                .is_handled()
         );
         assert_eq!(shared.lock().unwrap().snapshot.pointer_buttons, 1);
-        assert!(surface.handle_event(&pointer(PointerPhase::Up, 0)).handled);
+        assert!(
+            surface
+                .handle_event(&pointer(PointerPhase::Up, 0))
+                .is_handled()
+        );
         assert_eq!(shared.lock().unwrap().snapshot.pointer_buttons, 0);
     }
 

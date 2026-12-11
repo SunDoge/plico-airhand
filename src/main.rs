@@ -30,7 +30,7 @@ mod video_decoder;
 use airhand_lib::native_frontend::Device;
 use airhand_link::Problem;
 use airhand_proto::session::{
-    Codec, DisplayInfo, MicState, Platform, QualitySettings, SystemAction, VideoPriority,
+    Codec, DisplayInfo, MicState, Platform, QualitySettings, SystemAction,
 };
 use host::{HostBackend, HostServerState, HostSnapshot};
 use i18n::Lang;
@@ -163,7 +163,7 @@ impl Quality {
     fn apply(self, current: QualitySettings) -> QualitySettings {
         QualitySettings {
             codec: current.codec,
-            priority: current.priority,
+            draw_cursor: current.draw_cursor,
             ..self.settings()
         }
     }
@@ -417,7 +417,9 @@ fn shortcuts_for(platform: Option<Platform>, os: &str) -> &'static [RemoteShortc
     match platform {
         Some(Platform::Windows) => WINDOWS_SHORTCUTS,
         Some(Platform::Mac) => MAC_SHORTCUTS,
-        Some(Platform::Linux | Platform::Android | Platform::Unknown(_)) => LINUX_SHORTCUTS,
+        Some(Platform::Linux | Platform::Android | Platform::Ios | Platform::Unknown(_)) => {
+            LINUX_SHORTCUTS
+        }
         None if os.is_empty() || os.to_ascii_lowercase().contains("windows") => WINDOWS_SHORTCUTS,
         None if os.to_ascii_lowercase().starts_with("macos") => MAC_SHORTCUTS,
         None => LINUX_SHORTCUTS,
@@ -1183,6 +1185,8 @@ fn connected_device(
         host_key: Some(credentials.host_key),
         last_used,
         quality: Some(quality),
+        mouse: existing.and_then(|device| device.mouse.clone()),
+        swap_ctrl_command: existing.is_some_and(|device| device.swap_ctrl_command),
         clipboard_sync: preferences.clipboard_sync,
         audio_enabled: preferences.audio_enabled,
         mic_enabled: preferences.mic_enabled,
@@ -3845,13 +3849,13 @@ fn permission_settings_card(
                 };
                 text(cx, if denied {
                     tr!(lang,
-                        "上次没有授予共享或控制权限。让控制端重新连接，然后在本机系统窗口中选择显示器并允许远程控制。",
-                        "Screen sharing or control was not granted last time. Reconnect from the controller, then select a display and allow remote control in this computer's system dialog."
+                        "请先解锁本机，然后从控制端重新连接。如果系统弹出授权窗口，请选择显示器并允许共享与控制。",
+                        "Unlock this desktop, then reconnect from the controller. If the system asks for permission, select a display and allow sharing and control."
                     )
                 } else {
                     tr!(lang,
-                        "首次建立远程会话时，系统会要求选择一个或多个显示器并允许共享与控制；Airhand 不会绕过该系统确认。",
-                        "On the first remote session, the system asks you to select one or more displays and allow sharing and control; Airhand does not bypass that confirmation."
+                        "首次连接时，请在系统窗口选择显示器并允许共享与控制。系统允许保存授权时，后续连接可以复用。",
+                        "On the first connection, select a display and allow sharing and control in the system dialog. Airhand can reuse the permission if the system saves it."
                     )
                 }).width_percent(100.).font_size(10).color(if denied { AMBER } else { DIM });
             };
@@ -5626,20 +5630,6 @@ fn quality_panel(
                 });
             }
         };
-        let _ = row(cx).min_height(32.).align(Align::Center).gap(8) + |cx| {
-            text(cx, tr!(lang, "缩放", "Scaling")).font_size(10).color(DIM);
-            for (index, (priority, label)) in [
-                (VideoPriority::Latency, tr!(lang, "低延迟", "Low latency")),
-                (VideoPriority::Clarity, tr!(lang, "文字清晰", "Sharper text")),
-            ].into_iter().enumerate() {
-                cx.keyed(30_000 + index, |cx| {
-                    if button(cx).text(label).height(28.).primary_if(next.priority == priority).clicked() {
-                        next.priority = priority;
-                    }
-                });
-            }
-        };
-
         row(cx).height(1.).shrink(0.).background(BORDER).end();
         let _ = row(cx).min_height(18.).align(Align::Center).gap(8) + |cx| {
             text(cx, tr!(lang, "本机显示", "On this device")).font_size(10).weight(700);
@@ -6205,7 +6195,16 @@ fn microphone_button_label(
         MicState::Ready => tr!(lang, "麦克风：关", "Mic: Off").into(),
         MicState::NoDevice => tr!(lang, "麦克风：对方无设备", "Mic: No remote device").into(),
         MicState::Busy => tr!(lang, "麦克风：占用", "Mic: Busy").into(),
-        MicState::Failed => tr!(lang, "麦克风：对方异常", "Mic: Remote problem").into(),
+        MicState::Preparing => tr!(lang, "麦克风：对方正在准备", "Mic: Preparing on remote").into(),
+        MicState::SteamMissing | MicState::NoDriver => tr!(
+            lang,
+            "麦克风：对方缺少驱动",
+            "Mic: Driver missing on remote"
+        )
+        .into(),
+        MicState::Failed | MicState::SetupFailed => {
+            tr!(lang, "麦克风：对方异常", "Mic: Remote problem").into()
+        }
         MicState::Unsupported | MicState::Unknown(_) => unreachable!(),
     })
 }
@@ -6240,12 +6239,11 @@ fn connection_problem_text(problem: &Problem, lang: Lang) -> String {
             tr!(lang, "对方 Airhand 版本较新，请更新本机 Airhand", "The remote Airhand is newer; update Airhand on this computer").into()
         }
         Problem::PeerIncompatible { .. } => tr!(lang, "对方 Airhand 版本较旧，请让对方更新", "The remote Airhand is older; ask its user to update").into(),
+        Problem::TerminalUnavailable => tr!(lang, "对方未提供远程终端", "Remote terminal unavailable").into(),
         Problem::HostEnded => tr!(lang, "对方结束了远程会话", "The remote computer ended the session").into(),
         Problem::HostUnresponsive => tr!(lang, "对方电脑长时间没有响应", "The remote computer stopped responding").into(),
         Problem::Kicked => tr!(lang, "对方断开了你的连接；旧重连凭证已作废，手动重试会重新请求连接", "The remote user disconnected you; the old reconnect credential was discarded, so a manual retry will request a new connection").into(),
         Problem::CodeChanged => tr!(lang, "对方已经更换控制码，请输入新的控制码", "The remote user changed the control code; enter the new code").into(),
-        Problem::Declined => tr!(lang, "对方拒绝了这次连接请求", "The remote user declined the connection").into(),
-        Problem::Unanswered => tr!(lang, "对方一直没有回应连接请求", "The remote user did not answer the connection request").into(),
         Problem::SessionEnded => tr!(lang, "远程会话已经结束", "Session ended").into(),
         Problem::NoSession => tr!(lang, "远程会话已经不存在", "Session not found").into(),
         Problem::NoClipboardText => tr!(lang, "本机剪贴板里没有文本", "No text on the local clipboard").into(),
@@ -7349,6 +7347,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ][index % 5]
                             .settings(),
                     ),
+                    mouse: None,
+                    swap_ctrl_command: false,
                     clipboard_sync: true,
                     audio_enabled: true,
                     mic_enabled: false,
@@ -7536,6 +7536,8 @@ mod tests {
             host_key: Some("ab".repeat(32)),
             last_used,
             quality: Some(Quality::Balanced.settings()),
+            mouse: None,
+            swap_ctrl_command: false,
             clipboard_sync: true,
             audio_enabled: true,
             mic_enabled: false,
@@ -8880,11 +8882,11 @@ mod tests {
 
         let selected = Quality::Hd.apply(QualitySettings {
             codec: Codec::H265,
-            priority: VideoPriority::Clarity,
+            draw_cursor: true,
             ..QualitySettings::default()
         });
         assert_eq!(selected.codec, Codec::H265);
-        assert_eq!(selected.priority, VideoPriority::Clarity);
+        assert!(selected.draw_cursor);
         assert_eq!(selected.fps, 60);
         assert_eq!(selected.bitrate_kbps, 16_000);
         assert_eq!(selected.max_short, 1440);
@@ -8916,7 +8918,7 @@ mod tests {
             max_short: 2160,
             adaptive: false,
             codec: Codec::H265,
-            priority: VideoPriority::Clarity,
+            draw_cursor: true,
         };
         app.set_quality(custom);
         assert_eq!(app.quality, custom);
@@ -9038,7 +9040,7 @@ mod tests {
             max_short: 1440,
             adaptive: false,
             codec: Codec::H265,
-            priority: VideoPriority::Clarity,
+            draw_cursor: true,
         };
         device.quality = Some(custom_quality);
         device.clipboard_sync = false;
@@ -9085,7 +9087,10 @@ mod tests {
         );
         assert_eq!(preferred.max_short, QualitySettings::default().max_short);
         assert_eq!(preferred.adaptive, QualitySettings::default().adaptive);
-        assert_eq!(preferred.priority, QualitySettings::default().priority);
+        assert_eq!(
+            preferred.draw_cursor,
+            QualitySettings::default().draw_cursor
+        );
     }
 
     #[test]
@@ -11156,7 +11161,6 @@ mod tests {
             Problem::CodeNotFound,
             Problem::RateLimited,
             Problem::HostBusy,
-            Problem::Declined,
             Problem::PeerIncompatible { peer: 2, ours: 1 },
         ] {
             assert!(!problem_needs_pairing(&problem));

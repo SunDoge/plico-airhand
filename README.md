@@ -7,19 +7,19 @@
 
 - Airhand 深色品牌主题与原生 SVG 标识
 - Host：注册并持久化真实控制码，复制/更换控制码与配对码，管理已配对设备与当前控制者；复制后显示短暂成功反馈，配对暂停时隐藏已经不可用的旧配对码
-- Host：复用 Airhand 的 X11/平台采集、OpenH264 编码、音频链路和键鼠注入
+- Host：复用 Airhand 的原生平台采集、硬件编码和 OpenH264 回退、音频链路及键鼠注入
 - 直接复用 `airhand-link` 的 QUIC 信令、配对与端到端加密会话
-- Controller：接收 Airhand 原生媒体包并显示真实远程桌面；Linux 单会话默认把 H.264/H.265/AV1 压缩码流直接送入 libmpv，并以 Plico `ExternalSurface` 合成 GL 纹理，解码后的整帧像素不再回读为 CPU RGBA；驱动/GPU 初始化失败、网格总览、画面增强或 A/V 同步启用时自动回退现有 FFmpeg/OpenH264 路径并请求关键帧。Windows 对 H.265/AV1 使用系统 Media Foundation 硬件 MFT；macOS 对 H.265/AV1 使用硬件 VideoToolbox。只有系统明确支持且能建立对应解码路径的格式才参与能力协商
+- Controller：接收 Airhand 原生媒体包并显示真实远程桌面；Linux 默认走 GStreamer 逐包解码，保留 FFmpeg/OpenH264 回退。H.264/H.265 的 libmpv 外部纹理路径可通过实验性的 `gpu-video` feature 开启。Windows 对 H.265/AV1 使用系统 Media Foundation 硬件 MFT；macOS 对 H.265/AV1 使用硬件 VideoToolbox。只有系统明确支持且能建立对应解码路径的格式才参与能力协商
 - 远程画面等比缩放、实时分辨率 / FPS / 码率 / RTT / 直连状态，并显示实际编码器名称及软件/硬件编码类型；连接状态可打开与 Tauri 版同等信息的说明，解释直连/中转路径、自动选路和端到端加密安全码的核验方法；720px 窄窗口会优先保留设备名和核心连接状态；画质、快捷键、显示器、会话切换、连接安全和中转详情面板均可按 `Esc` 关闭，关闭按键不会误发给远端
 - 鼠标移动与按键、滚轮、W3C 物理键码回传；高精度触控板的小数滚动量会像 Tauri 版一样累计后发送，慢速双指滚动不再被逐帧取整丢失；Plico Shell 的逻辑后退/前进事件会还原为远端鼠标侧键，不再被空物理键码过滤
 - 6 位控制码、首次连接配对码，以及与 Tauri 版一致的省流、均衡、流畅、高清、原画五档预设；空闲连接页会直接说明怎样从远端 Windows 托盘或 macOS 菜单栏找到控制码，需要配对时显示明确字段名和取码位置，中转异常时说明正在自动重试、无需反复点击连接；手动输入控制码始终使用表单选择的画质（已保存设备仍恢复自己的声音、剪贴板等开关），只有点击“我的设备”连接时才用该设备保存的画质覆盖草稿
 - 持久化控制端身份和“我的设备”，保存恢复凭证、远端公钥，以及每台设备独立的画质、剪贴板、声音、麦克风、音画同步和缩放偏好
 - “我的设备”支持名称/控制码搜索、`Esc` 清空搜索、重命名、移除和 6 秒撤销；与 Tauri 一样可直接点击设备名称/状态区域或聚焦后按 Enter 打开，进入行内改名时完整选中旧名称，首次输入或粘贴可直接替换，并可按 Enter 或点击保存提交、按 Esc 或点击取消放弃，在输入框失焦时自动保存；设备别名与 Tauri 共用 200 字符持久化上限，不会被 Plico 额外截短；没有可用名称时统一显示带空格的六位控制码；每行按相同规则显示本地化最近连接时间（包括“昨天 / yesterday”，超过 30 天显示本地日期）与保存画质，已有真实会话标签则改为显示在线、连接、等待、重连或中断状态并通过统一入口切换，关闭当前草稿且避免重复连接；首次失败草稿不会被误标成“当前”，仍可从设备行重试；切换到另一台保存设备时先清除上一目标的恢复凭证与公钥；保存失败时保留原列表并显示原因；旧恢复凭证被远端撤销时，首次连接会自动丢弃凭证并用控制码安全重试一次
 - 异常断线自动重连；远端离线时等待上线通知并自动恢复
-- 已建立的会话在等待上线、等待对方批准、自动重连或连接失败时保留最后画面、设备标签和工具栏，在画面上显示不可穿透的状态卡；批准状态说明请求已经出现在对方设备，并引导核对端到端加密安全码；失败状态会像 Tauri 一样区分刚发生的“连接已中断”和已经自动尝试过的“无法重新连接”；失败后可原地重新连接/重新配对或关闭会话，不会退回并混入“新建连接”表单
+- 已建立的会话在等待上线、自动重连或连接失败时保留最后画面、设备标签和工具栏，在画面上显示不可穿透的状态卡；失败状态会像 Tauri 一样区分刚发生的“连接已中断”和已经自动尝试过的“无法重新连接”；失败后可原地重新连接/重新配对或关闭会话，不会退回并混入“新建连接”表单
 - 保留并翻译结构化连接错误：只在身份/配对问题时要求配对码，等待和自动重连期间禁止重复发起连接；连接中的目标输入会锁定，失败后修改控制码会立即清除上一目标的错误、恢复凭证和公钥，且拒绝以 `0` 开头的无效控制码
 - 中转服务器断开时显示真实原因、每 5 秒等待恢复且不消耗普通会话的重试次数；恢复后立即续连
-- 多显示器发现与切换；工具栏以单一入口打开屏幕选择器，显示名称、主屏和分辨率，避免多屏设备挤占操作空间；适应窗口时按实际设备像素向远端请求不超过显示区域的分辨率，连续缩放停稳 400 ms 后才重建编码器，多会话网格按每个格子分别请求，接近原尺寸时保持 1:1 避免二次采样发虚；会话中可精调分辨率、1–120fps、0.5–50Mbps 码率、自适应、H.264/H.265/AV1 和低延迟/文字清晰缩放策略，码率使用与 Tauri 相同的对数刻度以兼顾低码率精调和高码率范围，编码按钮按 AV1 → H.265 → H.264 排列；新连接按本机能力使用同一优先级，已保存设备继续使用各自的编码偏好
+- 多显示器发现与切换；工具栏以单一入口打开屏幕选择器，显示名称、主屏和分辨率，避免多屏设备挤占操作空间；适应窗口时按实际设备像素向远端请求不超过显示区域的分辨率，连续缩放停稳 400 ms 后才重建编码器，多会话网格按每个格子分别请求，接近原尺寸时保持 1:1 避免二次采样发虚；会话中可精调分辨率、1–120fps、0.5–50Mbps 码率、自适应、H.264/H.265/AV1，码率使用与 Tauri 相同的对数刻度以兼顾低码率精调和高码率范围，编码按钮按 AV1 → H.265 → H.264 排列；新连接按本机能力使用同一优先级，已保存设备继续使用各自的编码偏好
 - 控制码输入支持直接粘贴 Tauri 版相同的 12 位“控制码 + 配对码”（空格和连字符可保留），连接表单会同时填入两段六位数字；控制码或配对码完整后可直接按 `Enter` 提交；打开新连接时自动聚焦控制码，远端要求首次配对或身份重新确认时自动把焦点移到刚出现的配对码输入框，“清空”会同时重置控制码、配对码、失败身份状态和草稿画质
 - 与 Tauri 版一致的关闭/低/中/高四档本机画面增强：只在 100% 或放大显示时由 GPU 执行 Catmull-Rom 放大与自适应亮度锐化，不改变远端编码或网络带宽；选择持久化到 `config.toml`
 - 与 Tauri 版相同的双向系统剪贴板同步、同步开关和“输入剪贴板”
@@ -32,7 +32,7 @@
 - 远程画面可在适应窗口和 100% 原始大小之间切换；原始大小超出窗口时用滚轮/触控板平移，`Shift + 滚轮` 横向平移
 - 接收并缓存远端 RGBA 光标形状/可见性，按远端显示器比例和热点在本地实时绘制，同时隐藏系统光标；可选择在画面已包含光标时关闭本地光标以避免双光标；远端隐藏光标或手动锁鼠时发送连续相对移动，按住鼠标键转视角期间会忽略远端光标短暂出现，最后一个键松开后再切回绝对坐标，避免游戏光标闪烁造成反复锁定和视角跳动；并在 X11、Windows、macOS 上临近画面边缘时无感回中；每个会话第一次进入相对鼠标模式时会显示 4 秒非阻塞提示，明确长按 `Esc` 和 `Ctrl + Alt + Shift + M` 两种解除方式，全屏隐藏控制栏时仍可见
 - 显示远端 Wayland、无显示器、采集失败和系统权限不足等真实协议提示，恢复后自动撤下对应警告；与 Tauri 版一样可手动关闭提示，但不会清除声音/采集故障详情，后续新警告仍会重新显示
-- 实验性 Linux 原生 Wayland Host：已有 xdg-desktop-portal、PipeWire 和输入注入代码，但当前阶段暂缓适配与发行版矩阵验收，不作为发布阻塞项；Linux 桌面以 X11/XWayland 链路验收
+- Linux 原生 Wayland Host：复用 Airhand 的 Portal、PipeWire 采集和输入注入。系统允许保存授权时，断开后可以恢复授权并重新连接
 - 标题栏中转状态可点击查看当前地址、证书固定状态和结构化连接错误，支持 `Esc`/关闭按钮退出并可直达完整设置；“设置”先打开与 Tauri 一致的快捷菜单，展示版本、设备名、语言、配置路径、Controller 快捷键与 Host 切换，再按需进入完整设置与关于页；复制路径后的成功状态与 Tauri 一样在 1.5 秒后自动复原；点击外部关闭后恢复到触发器或远程画面，超长设备名/路径会安全省略，矮窗口可滚动
 - 设置页显示 macOS 屏幕录制/辅助功能与 Wayland portal 的真实授权状态，提供对应系统设置入口或重新授权步骤，并在状态变化后自动刷新
 - 登录时自动启动：Linux 使用 XDG Autostart 并通过 `--background` 只启动托盘 Host、不弹出主窗口，macOS 复用系统登录项；设置页显示真实状态、系统审批要求和写入失败原因，切换不会阻塞界面
@@ -56,24 +56,26 @@ Windows 发布机安装 NSIS 后，可生成 per-machine 安装包：
 脚本会构建 MSVC release 可执行文件并输出到 `dist\windows`。安装器原地升级前会停止服务并等待旧进程退出，安装后注册 SYSTEM 服务；卸载时移除服务、开机启动项、配置文件和开始菜单入口。
 - plico 确定性离屏预览，便于无桌面环境下做视觉回归
 
-控制端尊重用户保存的编码选择；只有本机无法解码或对方无法编码时，才按 AV1、H.265、H.264 的能力顺序回退。Linux 会先为 H.264/H.265/AV1 建立 FFmpeg `AVHWDeviceContext`，只有收到真正的硬件像素格式才记作硬件解码，并把硬件帧传回现有 RGBA 渲染链路；设备创建失败、显卡不支持该 profile 或硬件格式协商失败时自动使用 FFmpeg/OpenH264 软件解码。真实 HEVC 与 AV1 微型码流已经在 Intel VAAPI 上通过硬件帧烟测。Windows 会枚举并实际配置 `MFT_ENUM_FLAG_HARDWARE` 解码器，以异步 NeedInput/HaveOutput 事件驱动 H.265/AV1 解码，把系统内存 NV12 转成渲染器使用的 RGBA；缺少系统编解码扩展、硬件 MFT 无法激活或类型协商失败时不会对远端声明该格式。macOS 先用 `VTIsHardwareDecodeSupported` 判断 HEVC/AV1 硬解能力：HEVC 收到 VPS/SPS/PPS 后把 Annex-B NAL 转成 CoreMedia 样本；AV1 从 low-overhead temporal unit 解析 Sequence Header、生成 AOM `av1C` 配置记录并把完整 OBU 样本交给 VideoToolbox。两者均使用硬件专用会话并输出 RGBA，不支持的机器不会声明相应格式。Windows 与 macOS 路径仍需对应真机码流烟测。本地“适应/100%”不会改写用户保存的画质：适应模式只对本次会话临时采用更严格的显示区域上限，100% 模式解除该临时上限。
+控制端尊重用户保存的编码选择；只有本机无法解码或对方无法编码时，才按 AV1、H.265、H.264 的能力顺序回退。Linux 将每个视频访问单元通过 `appsrc` 送入 GStreamer，并从 `appsink` 读取 RGBA。AV1 和 HEVC 优先尝试 VA-API 或 NVDEC，H.264 优先使用低延迟的 GStreamer libav 解码器。硬件插件失败时先尝试 GStreamer 软件解码，必要时回退 FFmpeg/OpenH264。当前 RGBA 路径需要上传到 wgpu。Windows 会枚举并实际配置 `MFT_ENUM_FLAG_HARDWARE` 解码器，以异步 NeedInput/HaveOutput 事件驱动 H.265/AV1 解码，把系统内存 NV12 转成渲染器使用的 RGBA；缺少系统编解码扩展、硬件 MFT 无法激活或类型协商失败时不会对远端声明该格式。macOS 先用 `VTIsHardwareDecodeSupported` 判断 HEVC/AV1 硬解能力：HEVC 收到 VPS/SPS/PPS 后把 Annex-B NAL 转成 CoreMedia 样本；AV1 从 low-overhead temporal unit 解析 Sequence Header、生成 AOM `av1C` 配置记录并把完整 OBU 样本交给 VideoToolbox。两者均使用硬件专用会话并输出 RGBA，不支持的机器不会声明相应格式。Windows 与 macOS 路径仍需对应真机码流烟测。本地“适应/100%”不会改写用户保存的画质：适应模式只对本次会话临时采用更严格的显示区域上限，100% 模式解除该临时上限。
 
-麦克风功能与 Tauri 版使用同一协议：目前只有装有可用虚拟麦克风的 Windows Host 能接收（Airhand 会探测 Steam Streaming Microphone）；Linux、macOS 等 Host 报告不支持时，控制端不会显示无效开关。
+麦克风功能与 Tauri 版使用同一协议。控制端会根据远端报告的虚拟麦克风能力显示开关和驱动状态。
 
-Linux Host 会按会话类型自动选择后端：X11 使用 MIT-SHM/XTest；实验性的原生 Wayland 路径使用 xdg-desktop-portal RemoteDesktop/ScreenCast 与 PipeWire。Wayland 第一次建立远程会话时，被控端会出现系统授权窗口；选择一个或多个显示器并允许共享与控制后即可连接。拒绝授权不会反复弹窗，重新建立远程会话会再次请求。桌面必须安装能提供 RemoteDesktop 和 ScreenCast 的 portal 后端。该路径当前保留但暂缓适配和实机矩阵验收，日常测试请使用 X11/XWayland。
+Linux Host 会按会话类型选择后端。X11 使用 MIT-SHM/XTest，Wayland 使用 xdg-desktop-portal 的 RemoteDesktop/ScreenCast 接口与 PipeWire。首次连接时，在被控端的系统窗口选择显示器并允许共享与控制。如果系统授予持久授权，后续连接会复用它。被控端锁屏时需在本机解锁后重连。
 
 Plico 的窗口句柄扩展现已用于隐藏系统光标，远端光标由渲染层按协议形状、热点和显示比例实时绘制；画质面板中的“本地光标”与 Tauri 版一样是所有会话共用并持久化的本机偏好。远端隐藏光标或用户手动锁定鼠标时发送相对移动；按着鼠标键时将远端最新可见性和本地生效状态分开，松开最后一个键才结算短暂出现的光标，避免游戏转视角时在相对/绝对坐标间抖动。X11、Windows、macOS 上临近远程画面边缘时会把本机指针无感回中，合成移动不会发给远端，因此连续转向不再停在窗口边缘。可用工具栏、`Ctrl + Alt + Shift + M` 或长按 `Esc` 解除；720px 窄窗口隐藏工具栏按钮但保留快捷键。
 
 ## 运行
 
 ```bash
-cargo run
+cargo run --locked
 ```
 
 首次构建会下载固定提交 `96a690b9` 的 plico 源码与 Rust 依赖。
-Linux 构建还需要 PipeWire、FFmpeg 与 libmpv 开发文件；Debian/Ubuntu 可安装 `libpipewire-0.3-dev libspa-0.2-dev libavcodec-dev libavutil-dev libswscale-dev libmpv-dev pkg-config clang`。默认 `gpu-video` feature 会在未显式设置时选择 `WGPU_BACKEND=gl`；可用 `--no-default-features` 构建纯 CPU 回退版本。
+本项目用路径依赖读取同级目录的 `../airhand`，请使用含有 `native_frontend` 和 Wayland 重连修复的 Airhand v0.4.3 开发分支（本地 `feat/wayland-v10`）。中继和远端客户端须使用兼容的 v10 协议。
+Linux 构建需要 PipeWire、GStreamer 与 FFmpeg 开发文件。Debian/Ubuntu 可安装 `libpipewire-0.3-dev libspa-0.2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libavcodec-dev libavutil-dev libswscale-dev pkg-config libclang-dev`。实验性的 `cargo run --locked --features gpu-video` 还需要 `libmpv-dev`，并会自动选择 OpenGL 后端。
+Linux 运行时可安装 `gstreamer1.0-plugins-base gstreamer1.0-plugins-bad gstreamer1.0-libav`，以提供视频转换、码流解析与 VA-API/libav 解码插件。
 Linux Controller 只会在真实 GPU 适配器上启用 libmpv 外部纹理路径。Xvfb 常见的 llvmpipe/softpipe/lavapipe 等软件光栅器会自动回退 CPU 解码，避免建立表面后只显示黑屏；`PLICO_VIDEO_ALLOW_SOFTWARE_GPU=1` 仅用于开发诊断，不建议日常运行。
-默认连接 Airhand v0.2.3 官方客户端使用的公益中转服务器。公益服务器只适合体验，繁忙时可能卡顿；也可以改用自己的服务器：
+默认使用官方中继地址和证书指纹。也可以改用支持 v10 的自建服务器：
 
 ```bash
 AIRHAND_SERVER=relay.example.com:4433 \
@@ -165,17 +167,17 @@ WGPU_BACKEND=gl PLICO_VIDEO_ZERO_COPY=1 \
 
 若探针运行在只有 llvmpipe 的 Xvfb 中，需要额外设置 `PLICO_VIDEO_ALLOW_SOFTWARE_GPU=1`；这只能验证内存流和 GL 合成，不代表硬件解码或 zero-copy 性能。
 
-原生 Wayland 首帧测试会弹系统授权框，因此默认忽略。当前阶段无需运行；以后恢复 Wayland 适配时，在真实 Wayland 会话中手动运行：
+原生 Wayland 测试会验证断开后能再次采集画面。请在真实 Wayland 会话中运行，并在系统弹窗出现时确认授权：
 
 ```bash
 cd ../airhand/client/src-tauri
 cargo test --lib wayland_portal_capture -- --ignored --nocapture
 ```
 
-Linux 的真实 HEVC/AV1 样本解码测试也默认忽略（测试用系统 `ffmpeg` 命令生成微型码流，再由 Plico 客户端自身解码）：
+Linux 的真实 H.264、HEVC、AV1 单包解码测试默认忽略。系统 `ffmpeg` 生成样本，GStreamer 必须在下一包送入前输出画面：
 
 ```bash
-cargo test decodes_real_hevc_and_av1_elementary_streams -- --ignored --nocapture
+cargo test gstreamer_decodes_one_access_unit_without_waiting_for_the_next -- --ignored --nocapture
 ```
 
 Windows Media Foundation 硬件路径的实机烟测需要分别提供一个完整 H.265 Annex-B 关键帧和 AV1 OBU 关键帧：

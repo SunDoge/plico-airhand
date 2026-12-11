@@ -15,7 +15,7 @@ Airhand H.264 Annex-B 字节流（CPU，小体积）
 
 这条路径没有 `AVFrame → CPU RGBA → queue.write_texture`，因此解码后的整帧像素不经过 CPU。网络收到的压缩码流仍然位于 CPU 内存中，这是正常的，也不属于通常所说的视频 zero-copy 范围。
 
-当前 `plico-airhand` 已把这条路径接入 Linux Controller 的默认 `gpu-video` feature。单会话、画面增强关闭且 A/V 同步关闭时，H.264/HEVC/AV1 走 libmpv 实时内存流和 Plico `ExternalSurface`；不再产生 CPU RGBA 中间帧。原有 FFmpeg `AVHWDeviceContext` / OpenH264 路径仍作为 GPU 初始化失败、网格总览、画面增强和 A/V 同步的回退：
+`plico-airhand` 在 Linux 上通过实验性的 `gpu-video` feature 提供 libmpv 外部纹理。稀疏的裸流可能停在探测阶段，默认客户端使用 GStreamer 逐包解码，FFmpeg/OpenH264 用于回退。当前 GStreamer 输出 RGBA，后续可以用相同的 appsink 接收 DMA-BUF。
 
 ```text
 FFmpeg 硬件解码表面（例如 VAAPI NV12）
@@ -105,14 +105,14 @@ VO: [gpu-next] 1280x720 vaapi[nv12]
 
 第一阶段已经只替换 Controller 的视频输出，网络协议、端到端加密、输入回传都不动：
 
-1. Linux 默认启用 `gpu-video` feature，项目内固定扩展后的 `plico-video` / `GpuVideoSurface`；`--no-default-features` 可构建纯 CPU 版本。
+1. Linux 可用 `--features gpu-video` 验证项目内的 `plico-video` / `GpuVideoSurface` 路径。
 2. `plico-video` 使用低延迟内存流输入，没有生产环境匿名管道：
    - 用 `mpv_stream_cb_add_ro` 注册只读协议；
    - Airhand 的视频 payload 写入有界环形队列；
    - 队列满时丢到下一个关键帧，复用现有 Airhand 请求关键帧机制；
    - reset/重连时清空队列并重建 demux/decoder 状态。
 3. `RemoteSurface` 继续负责鼠标和键盘坐标映射，但画面改为内部调用 `GpuVideoSurface::paint`，最终产生 `ExternalSurface`，不再创建 `WidgetRasterImage`。
-4. 收到 `SessionEvent::Encoder` 时根据 codec/尺寸重建 GPU video engine；H.264、HEVC、AV1 均已映射到对应 lavf demuxer。
+4. 收到 `SessionEvent::Encoder` 时根据 codec/尺寸重建 GPU video engine；H.264 和 HEVC 进入 libmpv。AV1 通过默认的 GStreamer 路径逐包解码，避免低帧率时裸流 demuxer 等待更多数据而停在旧画面。
 5. Linux 启动时若用户未指定后端则设置 `WGPU_BACKEND=gl`。Plico 的窗口实例会携带真实 display handle，确保交互窗口中的 GL surface 能正确建立；不支持 EGL/外部纹理、使用软件光栅器、跨 GPU 失败或驱动不兼容时，清理实时流、请求关键帧并降级到现有 CPU 路径，不结束会话。
 6. 多会话网格继续组合各会话的 CPU raster；打开/关闭网格、切换增强或 A/V 同步时都会重置对应流并请求关键帧，避免两条解码路径切换后黑屏。
 

@@ -4,7 +4,7 @@ version = "0.2.3"
 edition = "2024"
 
 [features]
-default = ["gpu-video"]
+default = []
 gpu-video = ["dep:plico-video"]
 
 [dependencies]
@@ -36,6 +36,9 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ffmpeg-next = "8"
+gstreamer = { version = "0.23", features = ["v1_22"] }
+gstreamer-app = { version = "0.23", features = ["v1_22"] }
+gstreamer-video = { version = "0.23", features = ["v1_22"] }
 plico-video = { path = "vendor/plico-video", optional = true, features = ["mpv-wgpu-gl"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

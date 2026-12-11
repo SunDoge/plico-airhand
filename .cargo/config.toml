@@ -1,6 +1,6 @@
 [env]
-# Match the relay and pinned certificate shipped in the official Airhand v0.2.3
-# clients. These values are compile-time defaults for the reused Airhand host;
+# Use the official relay and its pinned certificate. These are compile-time
+# defaults for the reused Airhand host;
 # an explicitly exported environment variable still takes precedence.
 AIRHAND_SERVER = "39.105.40.56:4433"
 AIRHAND_SERVER_FP = "5c1e5ad85089bfa938b8b7f5008076c42ad6dfe3aee5e623300ef93d0efa8fbe"
