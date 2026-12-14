@@ -319,6 +319,7 @@ struct SessionState {
     audio_packets: AtomicU64,
     connected_once: AtomicBool,
     visible: AtomicBool,
+    window_hidden: Arc<AtomicBool>,
     foreground: AtomicBool,
     grid: AtomicBool,
     view_limit: AtomicU32,
@@ -496,6 +497,7 @@ enum GpuPacketRoute {
 }
 
 const BACKGROUND_FPS: u8 = 5;
+const MIN_BACKGROUND_BITRATE_KBPS: u32 = 100;
 const VIEW_LIMIT_DELAY: Duration = Duration::from_millis(400);
 const MIN_VIEW_SHORT: u16 = 360;
 const FIT_SNAP: f32 = 1.04;
@@ -504,9 +506,16 @@ fn effective_settings(
     mut settings: QualitySettings,
     visible: bool,
     view_limit: u16,
+    paused: bool,
 ) -> QualitySettings {
-    if !visible {
-        settings.fps = settings.fps.min(BACKGROUND_FPS);
+    settings.video_paused = paused;
+    if (!visible || paused) && settings.fps > BACKGROUND_FPS {
+        // Preserve the bytes per frame when throttling a background session.
+        let fps = u64::from(settings.fps);
+        let bitrate = u64::from(settings.bitrate_kbps) * u64::from(BACKGROUND_FPS);
+        settings.bitrate_kbps = ((bitrate + fps / 2) / fps) as u32;
+        settings.bitrate_kbps = settings.bitrate_kbps.max(MIN_BACKGROUND_BITRATE_KBPS);
+        settings.fps = BACKGROUND_FPS;
     }
     if view_limit != 0 && (settings.max_short == 0 || view_limit < settings.max_short) {
         settings.max_short = view_limit;
@@ -609,6 +618,7 @@ impl ViewLimitBackend {
                         *settings.lock().unwrap(),
                         session.visible.load(Ordering::Acquire),
                         limit,
+                        session.window_hidden.load(Ordering::Acquire),
                     );
                     let _ = service.command(Command::Settings { sid, settings });
                 }
@@ -942,6 +952,7 @@ pub struct RemoteBackend {
 /// 一个控制端进程只维护一条到信令服务器的连接；每个标签页在它上面建立独立会话。
 #[derive(Clone)]
 pub struct ControllerHub {
+    window_hidden: Arc<AtomicBool>,
     service: Arc<ControllerService>,
     runtime: Arc<tokio::runtime::Runtime>,
     sessions: Arc<Mutex<Vec<Weak<Mutex<Shared>>>>>,
@@ -1058,6 +1069,7 @@ impl ControllerHub {
             server,
             failed_codecs,
             cursor_visibility,
+            window_hidden: Arc::default(),
         })
     }
 
@@ -1074,6 +1086,10 @@ impl ControllerHub {
 
     pub fn open_session(&self) -> anyhow::Result<RemoteBackend> {
         RemoteBackend::from_hub(self)
+    }
+
+    pub fn set_window_hidden(&self, hidden: bool) -> bool {
+        self.window_hidden.swap(hidden, Ordering::AcqRel) != hidden
     }
 }
 
@@ -1110,6 +1126,7 @@ impl RemoteBackend {
             audio_packets: AtomicU64::new(0),
             connected_once: AtomicBool::new(false),
             visible: AtomicBool::new(true),
+            window_hidden: hub.window_hidden.clone(),
             foreground: AtomicBool::new(true),
             grid: AtomicBool::new(false),
             view_limit: AtomicU32::new(0),
@@ -1368,24 +1385,26 @@ impl RemoteBackend {
         let session = self.session.clone();
         let decoder = self.decoder.clone();
         let audio = self.audio.sink();
+        let connected_audio = audio.clone();
+        let connected_av_sync = self.av_sync.clone();
         let microphone = self.microphone.sink();
         let requested_settings = self.settings.clone();
         let failed_codecs = self.failed_codecs.clone();
         #[cfg(all(target_os = "linux", feature = "gpu-video"))]
         let gpu_video = self.gpu_video.clone();
-        let sent_settings = effective_settings(
-            settings,
-            self.session.visible.load(Ordering::Acquire),
-            self.session.view_limit.load(Ordering::Acquire) as u16,
-        );
-        let send_audio = audio_enabled && self.session.foreground.load(Ordering::Acquire);
         self.runtime.spawn(async move {
             // ControllerService connects to the signal server in the background.
             for _ in 0..100 {
+                if session.generation.load(Ordering::Acquire) != generation {
+                    return;
+                }
                 if shared.lock().unwrap().snapshot.server_online {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if session.generation.load(Ordering::Acquire) != generation {
+                return;
             }
             let ui: Arc<dyn SessionUi> = Arc::new(SessionSink {
                 shared: shared.clone(),
@@ -1400,6 +1419,22 @@ impl RemoteBackend {
                 #[cfg(all(target_os = "linux", feature = "gpu-video"))]
                 gpu_video,
             });
+            let connection_settings = || {
+                effective_settings(
+                    *requested_settings.lock().unwrap(),
+                    session.visible.load(Ordering::Acquire),
+                    session.view_limit.load(Ordering::Acquire) as u16,
+                    session.window_hidden.load(Ordering::Acquire),
+                )
+            };
+            let mut sent_settings = connection_settings();
+            let audio_wanted = || {
+                session.foreground.load(Ordering::Acquire)
+                    && shared.lock().unwrap().snapshot.audio_enabled
+            };
+            let mut send_audio = audio_wanted();
+            let clipboard_wanted = || shared.lock().unwrap().snapshot.clipboard_sync;
+            let mut sent_clipboard_sync = clipboard_wanted();
             let mut result = service
                 .connect(
                     &code,
@@ -1414,7 +1449,7 @@ impl RemoteBackend {
                     ui.clone(),
                     Frontend::Desktop {
                         clipboard: airhand_lib::native_frontend::clipboard_sync(),
-                        sync: clipboard_sync,
+                        sync: sent_clipboard_sync,
                     },
                 )
                 .await;
@@ -1429,6 +1464,9 @@ impl RemoteBackend {
                     })
                 };
                 wake();
+                sent_settings = connection_settings();
+                send_audio = audio_wanted();
+                sent_clipboard_sync = clipboard_wanted();
                 result = service
                     .connect(
                         &code,
@@ -1443,7 +1481,7 @@ impl RemoteBackend {
                         ui,
                         Frontend::Desktop {
                             clipboard: airhand_lib::native_frontend::clipboard_sync(),
-                            sync: clipboard_sync,
+                            sync: sent_clipboard_sync,
                         },
                     )
                     .await;
@@ -1460,14 +1498,24 @@ impl RemoteBackend {
                         service.disconnect(info.sid);
                         return;
                     }
+                    let current_settings = connection_settings();
                     let settings_result = service.command(Command::Settings {
                         sid: info.sid,
-                        settings: effective_settings(
-                            *requested_settings.lock().unwrap(),
-                            session.visible.load(Ordering::Acquire),
-                            session.view_limit.load(Ordering::Acquire) as u16,
-                        ),
+                        settings: current_settings,
                     });
+                    if sent_settings.video_paused && !current_settings.video_paused {
+                        let _ = service.command(Command::Keyframe {
+                            sid: info.sid,
+                            stream: DESKTOP_STREAM,
+                        });
+                    }
+                    let clipboard_sync = clipboard_wanted();
+                    if clipboard_sync != sent_clipboard_sync {
+                        let _ = service.command(Command::ClipboardSync {
+                            sid: info.sid,
+                            enabled: clipboard_sync,
+                        });
+                    }
                     if std::env::var_os("PLICO_VIDEO_DEBUG").is_some() {
                         eprintln!(
                             "airhand controller session {} initial settings: {:?}",
@@ -1477,6 +1525,18 @@ impl RemoteBackend {
                     let seq = session.last_seq.load(Ordering::Acquire);
                     if seq != 0 {
                         let _ = service.ack(info.sid, DESKTOP_STREAM, seq);
+                    }
+                    let audio_on = audio_wanted();
+                    if audio_on != send_audio {
+                        let _ = service.command(Command::Audio {
+                            sid: info.sid,
+                            enabled: audio_on,
+                        });
+                    }
+                    connected_audio.enabled(audio_on);
+                    let sync_on = audio_on && shared.lock().unwrap().snapshot.av_sync_enabled;
+                    if let Some(extra) = connected_av_sync.set_enabled(sync_on) {
+                        connected_audio.extra_delay(extra);
                     }
                     let (mic_enabled, mic_state) = {
                         let state = shared.lock().unwrap();
@@ -1606,6 +1666,7 @@ impl RemoteBackend {
                     settings,
                     self.session.visible.load(Ordering::Acquire),
                     self.session.view_limit.load(Ordering::Acquire) as u16,
+                    self.session.window_hidden.load(Ordering::Acquire),
                 ),
             });
         }
@@ -1698,17 +1759,22 @@ impl RemoteBackend {
         if self.session.visible.swap(visible, Ordering::AcqRel) == visible {
             return;
         }
+        self.refresh_video_settings(visible);
+    }
+
+    pub fn refresh_video_settings(&self, request_keyframe: bool) {
         let sid = self.session.sid.load(Ordering::Acquire);
         if sid == 0 {
             return;
         }
         let settings = effective_settings(
             *self.settings.lock().unwrap(),
-            visible,
+            self.session.visible.load(Ordering::Acquire),
             self.session.view_limit.load(Ordering::Acquire) as u16,
+            self.session.window_hidden.load(Ordering::Acquire),
         );
         let _ = self.service.command(Command::Settings { sid, settings });
-        if visible {
+        if request_keyframe && !settings.video_paused {
             let _ = self.service.command(Command::Keyframe {
                 sid,
                 stream: DESKTOP_STREAM,
@@ -2243,6 +2309,7 @@ impl SessionUi for SessionSink {
                         settings,
                         self.session.visible.load(Ordering::Acquire),
                         self.session.view_limit.load(Ordering::Acquire) as u16,
+                        self.session.window_hidden.load(Ordering::Acquire),
                     ),
                 });
             }
@@ -2775,6 +2842,7 @@ fn handle_decoder_failure(
                 next,
                 recovery.session.visible.load(Ordering::Acquire),
                 recovery.session.view_limit.load(Ordering::Acquire) as u16,
+                recovery.session.window_hidden.load(Ordering::Acquire),
             ),
         });
         let _ = service.command(Command::Keyframe {
@@ -3238,6 +3306,7 @@ impl SwitchingRemoteSurface {
                 audio_packets: AtomicU64::new(0),
                 connected_once: AtomicBool::new(false),
                 visible: AtomicBool::new(true),
+                window_hidden: Arc::default(),
                 foreground: AtomicBool::new(true),
                 grid: AtomicBool::new(false),
                 view_limit: AtomicU32::new(0),
@@ -4440,6 +4509,7 @@ mod tests {
                 audio_packets: AtomicU64::new(0),
                 connected_once: AtomicBool::new(false),
                 visible: AtomicBool::new(true),
+                window_hidden: Arc::default(),
                 foreground: AtomicBool::new(true),
                 grid: AtomicBool::new(false),
                 view_limit: AtomicU32::new(0),
@@ -5185,6 +5255,7 @@ mod tests {
             audio_packets: AtomicU64::new(0),
             connected_once: AtomicBool::new(true),
             visible: AtomicBool::new(true),
+            window_hidden: Arc::default(),
             foreground: AtomicBool::new(true),
             grid: AtomicBool::new(false),
             view_limit: AtomicU32::new(0),
@@ -5493,6 +5564,7 @@ mod tests {
             audio_packets: AtomicU64::new(0),
             connected_once: AtomicBool::new(true),
             visible: AtomicBool::new(true),
+            window_hidden: Arc::default(),
             foreground: AtomicBool::new(true),
             grid: AtomicBool::new(false),
             view_limit: AtomicU32::new(0),
@@ -5542,11 +5614,21 @@ mod tests {
             codec: Codec::H264,
             ..QualitySettings::default()
         };
-        assert_eq!(effective_settings(requested, true, 0), requested);
+        assert_eq!(effective_settings(requested, true, 0, false), requested);
 
-        let hidden = effective_settings(requested, false, 0);
+        let hidden = effective_settings(requested, false, 0, false);
+        let paused = effective_settings(requested, true, 0, true);
+        assert!(paused.video_paused);
+        assert_eq!(paused.fps, hidden.fps);
+        assert_eq!(paused.bitrate_kbps, hidden.bitrate_kbps);
+        // A saved or reused quality value must never carry a stale pause bit.
+        let stale = QualitySettings {
+            video_paused: true,
+            ..requested
+        };
+        assert_eq!(effective_settings(stale, true, 0, false), requested);
         assert_eq!(hidden.fps, BACKGROUND_FPS);
-        assert_eq!(hidden.bitrate_kbps, requested.bitrate_kbps);
+        assert_eq!(hidden.bitrate_kbps, 1_333);
         assert_eq!(hidden.max_short, requested.max_short);
         assert_eq!(hidden.codec, requested.codec);
         assert_eq!(requested.fps, 60);
@@ -5555,7 +5637,19 @@ mod tests {
             fps: 3,
             ..requested
         };
-        assert_eq!(effective_settings(already_slow, false, 0).fps, 3);
+        assert_eq!(
+            effective_settings(already_slow, false, 0, false),
+            already_slow
+        );
+
+        let low_bitrate = QualitySettings {
+            bitrate_kbps: 500,
+            ..requested
+        };
+        assert_eq!(
+            effective_settings(low_bitrate, false, 0, false).bitrate_kbps,
+            100
+        );
     }
 
     #[test]
@@ -5577,13 +5671,22 @@ mod tests {
             max_short: 0,
             ..QualitySettings::default()
         };
-        assert_eq!(effective_settings(unlimited, true, 900).max_short, 900);
+        assert_eq!(
+            effective_settings(unlimited, true, 900, false).max_short,
+            900
+        );
         let user_720p = QualitySettings {
             max_short: 720,
             ..QualitySettings::default()
         };
-        assert_eq!(effective_settings(user_720p, true, 900).max_short, 720);
-        assert_eq!(effective_settings(user_720p, true, 600).max_short, 600);
+        assert_eq!(
+            effective_settings(user_720p, true, 900, false).max_short,
+            720
+        );
+        assert_eq!(
+            effective_settings(user_720p, true, 600, false).max_short,
+            600
+        );
     }
 
     #[test]
@@ -5595,6 +5698,7 @@ mod tests {
             audio_packets: AtomicU64::new(0),
             connected_once: AtomicBool::new(false),
             visible: AtomicBool::new(true),
+            window_hidden: Arc::default(),
             foreground: AtomicBool::new(true),
             grid: AtomicBool::new(false),
             view_limit: AtomicU32::new(0),
@@ -6110,6 +6214,7 @@ mod tests {
                 audio_packets: AtomicU64::new(0),
                 connected_once: AtomicBool::new(false),
                 visible: AtomicBool::new(true),
+                window_hidden: Arc::default(),
                 foreground: AtomicBool::new(true),
                 grid: AtomicBool::new(false),
                 view_limit: AtomicU32::new(0),

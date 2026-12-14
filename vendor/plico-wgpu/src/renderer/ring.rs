@@ -33,6 +33,7 @@ pub(super) fn intersect_scissor(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
 pub(super) struct ScissorStrips {
     strips: [[u32; 4]; 4],
     len: usize,
+    pub(super) core: [u32; 4],
 }
 
 impl ScissorStrips {
@@ -72,6 +73,44 @@ pub(super) fn ring_scissors(
     if width <= 2. * inset || height <= 2. * inset {
         return None;
     }
+    split_around_core(
+        quad,
+        [x + inset, y + inset, x + width - inset, y + height - inset],
+        size,
+        origin,
+    )
+}
+
+pub(super) fn coverage_ring_scissors(
+    path: &crate::image::CoveragePath,
+    size: [u32; 2],
+    origin: [f32; 2],
+) -> Option<ScissorStrips> {
+    let [left, top, right, bottom] = path.image.transparent_center?;
+    let [x, y, width, height] = path.quad.rect;
+    if width != path.image.width as f32 || height != path.image.height as f32 {
+        return None;
+    }
+    split_around_core(
+        &path.quad,
+        [
+            x + left as f32,
+            y + top as f32,
+            x + right as f32,
+            y + bottom as f32,
+        ],
+        size,
+        origin,
+    )
+}
+
+fn split_around_core(
+    quad: &Quad,
+    core: [f32; 4],
+    size: [u32; 2],
+    origin: [f32; 2],
+) -> Option<ScissorStrips> {
+    let [x, y, width, height] = quad.rect;
     let mut whole = [x - 1., y - 1., x + width + 1., y + height + 1.];
     if let Some([cx, cy, cw, ch]) = quad.clip {
         whole = [
@@ -82,12 +121,8 @@ pub(super) fn ring_scissors(
         ];
     }
     let whole = target_scissor(whole, origin, size)?;
-    let core = target_scissor(
-        [x + inset, y + inset, x + width - inset, y + height - inset],
-        origin,
-        size,
-    )
-    .and_then(|core| intersect_scissor(core, whole))?;
+    let core =
+        target_scissor(core, origin, size).and_then(|core| intersect_scissor(core, whole))?;
     let area = u64::from(core[2]) * u64::from(core[3]);
     let whole_area = u64::from(whole[2]) * u64::from(whole[3]);
     if area < RING_SPLIT_MIN_PIXELS || 4 * area < whole_area {
@@ -102,6 +137,7 @@ pub(super) fn ring_scissors(
     let mut strips = ScissorStrips {
         strips: [[0; 4]; 4],
         len: 0,
+        core,
     };
     for strip in [
         [wx, wy, ww, cy - wy],

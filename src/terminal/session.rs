@@ -3,11 +3,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::i18n::Lang;
 use airhand_link::{
     Problem,
     controller::{
-        Command, ConnectOptions, ControllerService, Frontend, SessionEvent, SessionInfo, SessionUi,
-        TerminalResume, UiClosed,
+        AvailableTerminal, Command, ConnectOptions, ControllerService, Frontend, SessionEvent,
+        SessionInfo, SessionUi, TerminalResume, UiClosed,
     },
 };
 use airhand_proto::terminal::TermSize;
@@ -15,6 +16,7 @@ use plico_renderer::WakeCallback;
 use plico_terminal::TerminalWidget;
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+const LIST_TIMEOUT: Duration = Duration::from_secs(3);
 const TERM_ID: u32 = 1;
 
 #[derive(Clone)]
@@ -61,7 +63,8 @@ impl SessionUi for Sink {
 
     fn event(&self, event: SessionEvent) -> Result<(), UiClosed> {
         match event {
-            SessionEvent::TerminalOpened { .. }
+            SessionEvent::TerminalAvailable { .. }
+            | SessionEvent::TerminalOpened { .. }
             | SessionEvent::TerminalOutput { .. }
             | SessionEvent::TerminalExited { .. }
             | SessionEvent::TerminalFailed { .. }
@@ -75,6 +78,7 @@ impl SessionUi for Sink {
 pub(super) enum Phase {
     Connecting,
     Opening,
+    Choosing,
     Open,
     Waiting,
     Exited,
@@ -84,6 +88,7 @@ pub(super) enum Phase {
 pub(super) struct Session {
     pub code: String,
     pub hostname: String,
+    pub number: Option<u32>,
     pub phase: Phase,
     pub problem: Option<Problem>,
     pub message: Option<String>,
@@ -96,6 +101,9 @@ pub(super) struct Session {
     connection: Option<Connection>,
     inbox: Option<mpsc::Receiver<Message>>,
     resume: Option<TerminalResume>,
+    available: Option<Vec<AvailableTerminal>>,
+    list_deadline: Option<Instant>,
+    replay_until: u64,
     waiting_until: Option<Instant>,
     open_deadline: Option<Instant>,
     retries: u32,
@@ -110,10 +118,22 @@ impl Session {
         options: ConnectOptions,
         wake: WakeCallback,
     ) -> Self {
+        let mut session = Self::new(code, transport, options, wake);
+        session.connect();
+        session
+    }
+
+    fn new(
+        code: String,
+        transport: Transport,
+        options: ConnectOptions,
+        wake: WakeCallback,
+    ) -> Self {
         let size = TermSize::default();
-        let mut session = Self {
+        Self {
             code,
             hostname: String::new(),
+            number: None,
             phase: Phase::Connecting,
             problem: None,
             message: None,
@@ -126,18 +146,21 @@ impl Session {
             connection: None,
             inbox: None,
             resume: None,
+            available: None,
+            list_deadline: None,
+            replay_until: 0,
             waiting_until: None,
             open_deadline: None,
             retries: 0,
             size,
             sent_size: size,
-        };
-        session.connect();
-        session
+        }
     }
 
     fn connect(&mut self) {
         self.connection = None;
+        self.available = None;
+        self.list_deadline = None;
         self.waiting_until = None;
         self.open_deadline = None;
         self.problem = None;
@@ -208,6 +231,7 @@ impl Session {
 
     fn failed(&mut self, problem: Problem, retry: bool) {
         self.connection = None;
+        self.list_deadline = None;
         self.inbox = None;
         self.open_deadline = None;
         let wait = match problem {
@@ -226,7 +250,62 @@ impl Session {
         }
     }
 
-    fn on_message(&mut self, message: Message) -> bool {
+    fn open_terminal(&mut self) {
+        self.list_deadline = None;
+        if self.resume.is_none() && self.terminal_choices().len() > 1 {
+            self.phase = Phase::Choosing;
+            return;
+        }
+        if let Some(mut available) = self.available.take()
+            && self.resume.is_none()
+            && available.len() == 1
+        {
+            self.resume = available.pop().map(|terminal| TerminalResume {
+                token: terminal.token,
+                offset: 0,
+            });
+        }
+        self.phase = Phase::Opening;
+        self.sent_size = self.size;
+        match self.command(|sid| Command::TerminalOpen {
+            sid,
+            term: TERM_ID,
+            size: self.size,
+            resume: self.resume.clone(),
+        }) {
+            Err(error) => self.failed(error, true),
+            Ok(()) => {
+                self.open_deadline = Some(Instant::now() + OPEN_TIMEOUT);
+                self.wake_after(OPEN_TIMEOUT);
+            }
+        }
+    }
+
+    pub fn terminal_choices(&self) -> &[AvailableTerminal] {
+        self.available.as_deref().unwrap_or_default()
+    }
+
+    pub fn choose_terminal(&mut self, index: Option<usize>) {
+        if self.phase != Phase::Choosing {
+            return;
+        }
+        self.resume = match index {
+            Some(index) => {
+                let Some(terminal) = self.terminal_choices().get(index) else {
+                    return;
+                };
+                Some(TerminalResume {
+                    token: terminal.token.clone(),
+                    offset: 0,
+                })
+            }
+            None => None,
+        };
+        self.available = None;
+        self.open_terminal();
+    }
+
+    fn on_message(&mut self, message: Message, lang: Lang) -> bool {
         match message {
             Message::Connected(connection) => {
                 self.options.resume = Some(connection.info.resume);
@@ -235,18 +314,19 @@ impl Session {
                 self.hostname = connection.info.host_name.clone();
                 self.connection = Some(connection);
                 self.phase = Phase::Opening;
-                self.sent_size = self.size;
-                let result = self.command(|sid| Command::TerminalOpen {
-                    sid,
-                    term: TERM_ID,
-                    size: self.size,
-                    resume: self.resume.clone(),
-                });
-                if let Err(error) = result {
-                    self.failed(error, true);
+                if self.resume.is_some() || self.available.is_some() {
+                    self.open_terminal();
                 } else {
-                    self.open_deadline = Some(Instant::now() + OPEN_TIMEOUT);
-                    self.wake_after(OPEN_TIMEOUT);
+                    self.list_deadline = Some(Instant::now() + LIST_TIMEOUT);
+                    self.wake_after(LIST_TIMEOUT);
+                }
+            }
+            Message::Event(SessionEvent::TerminalAvailable { terminals }) => {
+                if self.phase == Phase::Connecting || self.list_deadline.is_some() {
+                    self.available = Some(terminals);
+                    if self.list_deadline.is_some() {
+                        self.open_terminal();
+                    }
                 }
             }
             Message::Failed(problem) => {
@@ -259,16 +339,27 @@ impl Session {
                 token,
                 offset,
                 resumed,
+                replay,
+                number,
             }) => {
                 if let Some(previous) = &self.resume {
                     if resumed && offset > previous.offset {
-                        self.grid
-                            .feed(b"\r\n[Some output is no longer available]\r\n");
+                        self.grid.feed(tr!(lang,
+                            "\r\n\x1b[2m……断开期间有一段输出没有留住……\x1b[0m\r\n",
+                            "\r\n\x1b[2m… some output while disconnected was too much to keep …\x1b[0m\r\n"
+                        ).as_bytes());
                     } else if !resumed {
-                        self.grid.feed(b"\x1bc");
+                        // Like the official console, keep the previous output
+                        // visible when the host has to start a new shell.
+                        self.grid.feed(tr!(lang,
+                            "\r\n\x1b[2m（原来的终端已经不在了，这是一个新的终端）\x1b[0m\r\n",
+                            "\r\n\x1b[2m(The previous terminal is gone, this is a new one)\x1b[0m\r\n"
+                        ).as_bytes());
                     }
                 }
                 self.resume = Some(TerminalResume { token, offset });
+                self.number = number;
+                self.replay_until = replay;
                 self.authenticated = self.connection.as_ref().map(|link| SessionInfo {
                     // Airhand formats the code for display. Saved devices use the six digits.
                     code: self.code.clone(),
@@ -316,29 +407,44 @@ impl Session {
         true
     }
 
-    pub fn poll(&mut self) -> bool {
+    pub fn poll(&mut self, lang: Lang) -> bool {
         let mut changed = false;
         let offset = self.resume.as_ref().map(|resume| resume.offset);
         while let Some(message) = self.inbox.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            changed |= self.on_message(message);
+            changed |= self.on_message(message, lang);
+        }
+        if self
+            .list_deadline
+            .is_some_and(|time| Instant::now() >= time)
+        {
+            self.open_terminal();
+            changed = true;
         }
         if self.phase == Phase::Open {
             if let Some(resume) = &self.resume
                 && Some(resume.offset) != offset
-            {
-                let _ = self.command(|sid| Command::TerminalAck {
+                && let Err(error) = self.command(|sid| Command::TerminalAck {
                     sid,
                     term: TERM_ID,
                     offset: resume.offset,
-                });
+                })
+            {
+                self.failed(error, true);
+                changed = true;
             }
-            if self.sent_size != self.size {
-                self.sent_size = self.size;
-                let _ = self.command(|sid| Command::TerminalResize {
+            if self.phase == Phase::Open && self.sent_size != self.size {
+                let size = self.size;
+                match self.command(|sid| Command::TerminalResize {
                     sid,
                     term: TERM_ID,
-                    size: self.size,
-                });
+                    size,
+                }) {
+                    Ok(()) => self.sent_size = size,
+                    Err(error) => {
+                        self.failed(error, true);
+                        changed = true;
+                    }
+                }
             }
         }
         if self
@@ -370,7 +476,13 @@ impl Session {
 
     pub fn flush_input(&mut self) {
         let bytes = self.grid.take_input();
-        if self.phase != Phase::Open || bytes.is_empty() {
+        if self.phase != Phase::Open
+            || bytes.is_empty()
+            || self
+                .resume
+                .as_ref()
+                .is_some_and(|resume| resume.offset < self.replay_until)
+        {
             return;
         }
         let pending = String::from_utf8_lossy(&bytes);

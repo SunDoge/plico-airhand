@@ -1,7 +1,6 @@
 use crate::{DEFAULT_MATERIAL, Error, Quad, Result, scene::DrawSource};
 use snafu::ResultExt;
-use std::time::Instant;
-use wgpu::util::DeviceExt;
+use web_time::Instant;
 
 const INITIAL_INSTANCE_CAPACITY: usize = 64;
 
@@ -21,12 +20,52 @@ struct Instance {
     radii: [f32; 4],
 }
 
+impl Instance {
+    const VIDEO: f32 = 9.;
+    const OUTER_SHADOW: f32 = 10.;
+    // This slot is otherwise only used by the image branch of the quad shader.
+    const ERASE: f32 = 2.;
+    // For images, config.y selects additive blending (1) or a coverage ring (-1).
+    const COVERAGE_RING: f32 = -1.;
+
+    fn vertex_count(&self) -> u32 {
+        if (self.config[2] == 4. && self.config[1] == Self::COVERAGE_RING)
+            || (self.config[2] == Self::OUTER_SHADOW && self.uv[2] > self.uv[0])
+        {
+            24
+        } else {
+            6
+        }
+    }
+
+    fn erases(&self) -> bool {
+        self.clip_params[3] == Self::ERASE
+    }
+}
+
 /// CPU-only draw metadata. Scissors are target-relative `[x, y, width,
 /// height]`; keeping them out of `Instance` avoids charging every GPU draw
 /// for the uncommon split-ring path.
 struct PreparedInstances {
     instances: Vec<Instance>,
-    scissors: Vec<Option<[u32; 4]>>,
+    scissors: Vec<InstanceScissor>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum InstanceScissor {
+    #[default]
+    None,
+    Ring([u32; 4]),
+    InsideDamage(u8),
+}
+
+impl InstanceScissor {
+    fn ring(self) -> Option<[u32; 4]> {
+        match self {
+            Self::Ring(bounds) => Some(bounds),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -69,26 +108,88 @@ struct Target {
 }
 struct LayerRaster {
     image: std::rc::Rc<crate::image::GpuImage>,
-    texture: wgpu::Texture,
+    view: wgpu::TextureView,
 }
+struct FrameUniform {
+    buffer: wgpu::Buffer,
+    last: Option<[u32; 12]>,
+}
+impl FrameUniform {
+    const SIZE: u64 = 48;
+
+    fn new(device: &wgpu::Device, label: &str) -> Self {
+        Self {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: Self::SIZE,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            last: None,
+        }
+    }
+
+    fn write(&mut self, queue: &wgpu::Queue, values: [f32; 12]) -> u64 {
+        let bits = bytemuck::cast(values);
+        if self.last == Some(bits) {
+            return 0;
+        }
+        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&bits));
+        self.last = Some(bits);
+        Self::SIZE
+    }
+}
+/// CPU staging and bindings for one active color target. Saved slots keep
+/// allocation capacity between encodes and give up all resource ownership.
+#[derive(Default)]
+struct PassScratch {
+    instances: Vec<Instance>,
+    scissors: Vec<InstanceScissor>,
+    images: Vec<std::rc::Rc<crate::image::GpuImage>>,
+    image_slots: rustc_hash::FxHashMap<usize, usize>,
+    backdrops: Vec<plico_renderer::ShaderEffect>,
+    deferred_layers: Vec<crate::scene::PreparedLayer>,
+}
+impl PassScratch {
+    fn instance_bytes(&self) -> usize {
+        self.instances.capacity() * std::mem::size_of::<Instance>()
+            + self.scissors.capacity() * std::mem::size_of::<InstanceScissor>()
+    }
+    fn clear_images(&mut self) {
+        self.image_slots.clear();
+        self.images.clear();
+    }
+    fn clear_references(&mut self) {
+        self.clear_images();
+        self.backdrops.clear();
+        self.deferred_layers.clear();
+    }
+}
+
 struct LayerBuffers {
-    frame: wgpu::Buffer,
+    frame: FrameUniform,
     bind: wgpu::BindGroup,
     instances: wgpu::Buffer,
     capacity: usize,
 }
 struct LayerTarget {
     target: Target,
+    last_used_frame: u64,
     image: std::rc::Rc<crate::image::GpuImage>,
     blur: Option<(crate::blur::Workspace, std::rc::Rc<crate::image::GpuImage>)>,
     buffers: LayerBuffers,
+    contents: Option<layers::LayerContents>,
 }
 impl LayerTarget {
     fn bytes(&self) -> u64 {
-        let textures = u64::from(self.target.size[0])
-            * u64::from(self.target.size[1])
-            * if self.blur.is_some() { 12 } else { 4 };
-        let buffers = (self.buffers.capacity * std::mem::size_of::<Instance>()) as u64 + 48;
+        let planes = match &self.blur {
+            Some((workspace, _)) if workspace.output == self.target.texture => 2,
+            Some(_) => 3,
+            None => 1,
+        };
+        let textures = u64::from(self.target.size[0]) * u64::from(self.target.size[1]) * 4 * planes;
+        let buffers =
+            (self.buffers.capacity * std::mem::size_of::<Instance>()) as u64 + FrameUniform::SIZE;
         textures + buffers
     }
 }
@@ -96,8 +197,9 @@ impl LayerTarget {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LayerPoolStats {
     pub allocations: u64,
+    /// Reuses of a pooled color target, including sampling a submitted raster.
     pub reuses: u64,
-    /// Cumulative two-texture blur workspace creations.
+    /// Cumulative foreground blur workspaces.
     pub filter_allocations: u64,
     /// Cumulative blur workspace reuses.
     pub filter_reuses: u64,
@@ -111,7 +213,7 @@ pub struct LayerPoolStats {
     /// Cumulative snapshot texture creations and cross-frame reuses.
     pub backdrop_allocations: u64,
     pub backdrop_reuses: u64,
-    /// Retained aligned mapping/composite uniform entries and cumulative use.
+    /// Retained backdrop group uniform buffers and cumulative use.
     pub backdrop_uniform_entries: usize,
     pub backdrop_uniform_allocations: u64,
     pub backdrop_uniform_reuses: u64,
@@ -130,7 +232,7 @@ pub struct FrameBatchStats {
     pub draw_calls: u64,
     /// Draw calls through the specialized plain-fill pipeline.
     pub plain_draw_calls: u64,
-    /// Draw calls through the specialized gradient/border fill pipeline.
+    /// Draw calls through specialized gradient, border and contour fill pipelines.
     pub fill_draw_calls: u64,
     /// Draw calls through the specialized box-shadow pipeline.
     pub shadow_draw_calls: u64,
@@ -143,94 +245,67 @@ pub struct FrameBatchStats {
     /// Painter-ordered draws omitted because a later opaque rectangle covers
     /// their complete visible bounds. Scope markers are never counted.
     pub occlusion_culled_draws: u64,
-    /// Border-only source quads split into scissored strips so their
-    /// transparent interior is never shaded.
+    /// Analytical or rasterized rings drawn as strips around a transparent center.
     pub ring_split_quads: u64,
     /// Prepared draws clipped by an analytical rounded rectangle instead of a
     /// sampled coverage mask.
     pub analytic_clip_draws: u64,
-    /// Prepared plain fills whose entire AA quad is inside a rectangular clip.
+    /// Prepared fills and glyphs whose clip coverage is identically one.
     /// Counted before damage filtering, rather than once per scissor replay.
     pub clip_coverage_skips: u64,
     /// Scene color render passes, including isolated layers.
     pub passes: u64,
-    /// Explicit partial-damage replacement clears (not load-op clears).
+    /// First color passes for isolated layers. One shared atlas pass can
+    /// initialize several layers.
+    pub layer_color_passes: u64,
+    /// Physical pixels in the shared layer attachment cleared this frame.
+    pub layer_atlas_cleared_pixels: u64,
+    /// Physical pixels copied from a previous layer attachment on atlas growth.
+    pub layer_atlas_copied_pixels: u64,
+    /// Queue writes that upload vertex instances for the shared layer pass.
+    pub layer_atlas_instance_writes: u64,
+    /// Queue writes that upload viewport uniforms for the shared layer pass.
+    pub layer_atlas_uniform_writes: u64,
+    /// Draw calls that paint tile content in the shared layer pass.
+    pub layer_atlas_content_draws: u64,
+    /// Color passes resumed after reading a fresh snapshot for a backdrop effect.
+    pub backdrop_color_resumes: u64,
+    /// Color passes resumed after resolving an isolated layer with a backdrop.
+    pub group_color_resumes: u64,
+    /// Partial-damage rectangles cleared before scene replay.
     pub clears: u64,
+    /// Draw calls that clear those rectangles, excluding load-op clears.
+    pub clear_draw_calls: u64,
+    /// Output pixels written across both axes of foreground Gaussian filtering.
+    pub foreground_filter_pixels: u64,
+    /// Nominal Gaussian taps over those pixels, including transparent edges.
+    pub foreground_filter_samples: u64,
     /// Backdrop snapshots encoded, including snapshots in child layers.
     pub backdrop_copies: u64,
     /// Area-reduction and Gaussian passes encoded for backdrop filters.
     pub backdrop_mip_passes: u64,
+    /// Output pixels written across backdrop filter passes, excluding snapshot copies.
+    pub backdrop_filter_pixels: u64,
     /// Transient backdrop texture payload encoded this frame, including all mips.
     /// Not retained cache bytes or process RSS.
     pub backdrop_bytes: u64,
-    /// Backdrop texture resources used this frame (arrays count once). The
-    /// renderer may obtain them from its cross-frame pool.
+    /// Backdrop texture charges by capture or read (arrays count once per
+    /// capture). Use the backdrop pool stats for unique retained textures.
     pub backdrop_textures: u64,
-    /// Effects reading slices of a same-stage snapshot array.
+    /// Effects sharing a same-stage backdrop capture boundary.
     pub backdrop_shared_reads: u64,
     /// Physical pixels admitted by fused backdrop-effect scissors. This is an
     /// upper bound on fragment work before rounded/mask coverage rejection.
     pub backdrop_effect_pixels: u64,
 }
-/// CPU and GPU work spent on the most recently encoded frame, in milliseconds.
-///
-/// CPU stages are measured with `Instant` and are always available. `gpu_ms`
-/// brackets the frame between timestamp queries, which requires
-/// `wgpu::Features::TIMESTAMP_QUERY` and the `PLICO_GPU_TIMER` environment
-/// variable (or a profiling renderer). Child layers and effects are recorded in
-/// the root encoder; the closing presentation blit or readback copy is therefore
-/// included. A separately encoded image-mip prefix is not inside the timestamp
-/// bracket and is reported by `command_buffers`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct FrameBudget {
-    /// Building the instance stream: scene flattening, text/glyph preparation.
-    pub prepare_ms: f64,
-    /// CPU time in instance and frame-uniform `write_buffer` calls.
-    pub upload_ms: f64,
-    /// Recording render passes, batching decisions and blits.
-    pub encode_ms: f64,
-    /// CPU time for the frame's queue submission.
-    pub submit_ms: f64,
-    /// Queue submissions issued for the frame. Normal rendering should use
-    /// one even when it contains an image-mip prefix command buffer.
-    pub submissions: u64,
-    /// Command buffers in the frame submission. Normally one; two when newly
-    /// uploaded images require a mip-generation prefix.
-    pub command_buffers: u64,
-    /// Blocking GPU wait for offscreen readback; zero for window presentation.
-    pub wait_ms: f64,
-    /// Instance-stream and frame-uniform bytes written this frame.
-    pub upload_bytes: u64,
-    /// Instances prepared across the root scene and child layers.
-    pub instances: u64,
-    /// Instanced scene draw calls, including damage-scissor replays.
-    pub draw_calls: u64,
-    /// Scene color passes, including isolated layers.
-    pub passes: u64,
-    /// Isolated-layer texture payload charged to this frame.
-    pub layer_bytes: u64,
-    /// Non-backdrop custom-effect target payload used by this frame.
-    pub effect_bytes: u64,
-    /// Backdrop snapshots copied by this frame.
-    pub backdrop_copies: u64,
-    /// Additional area-reduction and Gaussian backdrop-filter passes.
-    pub backdrop_mip_passes: u64,
-    /// Transient backdrop texture payload used by this frame.
-    pub backdrop_bytes: u64,
-    /// Physical backdrop texture resources used this frame; an array counts once.
-    pub backdrop_textures: u64,
-    /// Backdrop readers served from same-stage snapshot arrays.
-    pub backdrop_shared_reads: u64,
-    /// Physical pixels admitted by backdrop-effect scissors.
-    pub backdrop_effect_pixels: u64,
-    /// GPU time of the root command encoder, when timestamps are available.
-    pub gpu_ms: Option<f64>,
-}
-
 // Preserve scope markers while culling expensive child layers before encoding.
 // The later instance filter remains useful for glyph-level pruning.
-fn draw_intersects(draw: &crate::Draw<'_>, regions: &[[u32; 4]]) -> bool {
-    let intersects = |rect: [f64; 4], clip: Option<[f32; 4]>| {
+pub(crate) fn draw_intersects(draw: &crate::Draw<'_>, regions: &[[u32; 4]]) -> bool {
+    draw_damage_bounds(draw).is_none_or(|bounds| rect_intersects_regions(bounds, regions))
+}
+
+pub(crate) fn draw_damage_bounds(draw: &crate::Draw<'_>) -> Option<kurbo::Rect> {
+    let bounds = |rect: [f64; 4], clip: Option<[f32; 4]>| {
         let [mut x0, mut y0, mut x1, mut y1] = rect;
         if let Some([x, y, w, h]) = clip {
             x0 = x0.max(x as f64 - 1.);
@@ -238,15 +313,11 @@ fn draw_intersects(draw: &crate::Draw<'_>, regions: &[[u32; 4]]) -> bool {
             x1 = x1.min((x + w) as f64 + 1.);
             y1 = y1.min((y + h) as f64 + 1.);
         }
-        x1 > x0
-            && y1 > y0
-            && regions.iter().any(|&[x, y, w, h]| {
-                x0 < ((x + w) as f64) && x1 > x as f64 && y0 < ((y + h) as f64) && y1 > y as f64
-            })
+        kurbo::Rect::new(x0, y0, x1, y1)
     };
     let quad = |q: &Quad| {
         let [x, y, w, h] = q.rect;
-        intersects(
+        Some(bounds(
             [
                 x as f64 - 1.,
                 y as f64 - 1.,
@@ -254,41 +325,54 @@ fn draw_intersects(draw: &crate::Draw<'_>, regions: &[[u32; 4]]) -> bool {
                 (y + h) as f64 + 1.,
             ],
             q.clip,
-        )
+        ))
     };
     match draw {
-        crate::Draw::Quad(q) => quad(q),
-        crate::Draw::Image(image) => quad(&image.quad),
+        crate::Draw::Quad(q) | crate::Draw::Erase(q) => quad(q),
+        crate::Draw::Image(image)
+        | crate::Draw::PositionedGlyph(crate::image::PositionedGlyph(image)) => quad(&image.quad),
+        crate::Draw::CoveragePath(path) => quad(&path.quad),
         crate::Draw::ExternalImage(image) => quad(&image.quad),
         crate::Draw::Layer(layer) => quad(&layer.quad),
         crate::Draw::Effect(_, q) => quad(q),
-        crate::Draw::SetMask(_) | crate::Draw::ResetMask => true,
+        crate::Draw::SetMask(_) | crate::Draw::SetCoverage(_) | crate::Draw::ResetMask => None,
         #[cfg(all(target_os = "linux", feature = "system-text"))]
-        crate::Draw::Text(run) => run.layout.glyphs.iter().any(|glyph| {
-            let [x, y, w, h] = glyph.ink_bounds;
-            w > 0.
-                && h > 0.
-                && intersects(
-                    [
-                        run.origin[0] + (glyph.x + x) * run.scale - 4.,
-                        run.origin[1] + (glyph.y + y) * run.scale - 4.,
-                        run.origin[0] + (glyph.x + x + w) * run.scale + 4.,
-                        run.origin[1] + (glyph.y + y + h) * run.scale + 4.,
-                    ],
-                    run.clip,
-                )
-        }),
+        crate::Draw::Text(run) => Some(
+            run.ink_bounds()
+                .map_or(kurbo::Rect::ZERO, |ink| bounds(ink, run.clip)),
+        ),
     }
 }
-/// Owns an independent wgpu device, a persistent render target and instance buffer.
-/// CPU readback is for experiments; it is not the future window submission path.
-/// Prepared scenes retained for replay, keyed by (frame size, exact root-clip
-/// bits). Each key holds the root scene plus rebuilt isolated-layer variants,
-/// distinguished by command identity rather than the key itself.
-pub(crate) type PreparedCache =
-    std::collections::HashMap<([u32; 2], [u64; 4]), Vec<std::rc::Rc<crate::scene::PreparedScene>>>;
+
+pub(crate) fn rect_intersects_regions(rect: kurbo::Rect, regions: &[[u32; 4]]) -> bool {
+    rect.x1 > rect.x0
+        && rect.y1 > rect.y0
+        && regions.iter().any(|&[x, y, w, h]| {
+            rect.x0 < f64::from(x + w)
+                && rect.x1 > f64::from(x)
+                && rect.y0 < f64::from(y + h)
+                && rect.y1 > f64::from(y)
+        })
+}
+#[cfg(not(target_arch = "wasm32"))]
+struct ClassPipelineWorker {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ClassPipelineWorker {
+    fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 pub struct Renderer {
+    pipelines: std::rc::Rc<DevicePipelines>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
@@ -296,49 +380,36 @@ pub struct Renderer {
     blitter: Option<crate::blit::Blitter>,
     backdrop_compositor: Option<crate::backdrop_composite::Compositor>,
     backdrop_prefilter: Option<crate::backdrop_prefilter::Prefilter>,
-    backdrop_batch_prefilter: Option<crate::backdrop_batch::Prefilter>,
-    backdrop_gaussian: Option<crate::backdrop_gaussian::GaussianBackdrops>,
-    backdrop_pool: crate::backdrop_pool::Pool,
+    backdrop_batch_prefilter: Option<crate::mipmap::MipGenerator<true>>,
+    pub(crate) backdrop_gaussian: Option<crate::backdrop_gaussian::GaussianBackdrops>,
+    pub(crate) backdrop_read_keys: rustc_hash::FxHashMap<
+        plico_renderer::ShaderEffectId,
+        Option<crate::backdrop_gaussian::ReadKey>,
+    >,
+    pub(crate) backdrop_pool: crate::backdrop_pool::Pool,
     force_separate_backdrops: bool,
-    force_generic_backdrop: bool,
-    frame_layout: wgpu::BindGroupLayout,
-    layout: wgpu::PipelineLayout,
-    frame: wgpu::Buffer,
+    pub(crate) force_generic_backdrop: bool,
+    frame: FrameUniform,
     bind: wgpu::BindGroup,
-    pipeline: Option<wgpu::RenderPipeline>,
+    pipeline: wgpu::RenderPipeline,
     plus_pipeline: Option<wgpu::RenderPipeline>,
-    /// Static specialized pipelines indexed by `PipelineClass::slot`. They
-    /// never recompile and are not part of `pipeline_compilations`.
-    class_pipelines: [Option<wgpu::RenderPipeline>; PipelineClass::COUNT],
-    /// Native backends compile class pipelines away from startup. Until each
-    /// arrives, its runs use the pixel-identical general pipeline.
-    #[cfg(not(target_arch = "wasm32"))]
-    class_pipeline_rx: std::sync::mpsc::Receiver<(PipelineClass, wgpu::RenderPipeline)>,
+    erase_pipeline: Option<wgpu::RenderPipeline>,
+    #[cfg(test)]
+    class_pipelines_pending: bool,
     /// Comparison switch disabling class specialization (mygo's NoClasses).
     force_general: bool,
     #[cfg(test)]
-    profile_no_batch_cull: bool,
-    #[cfg(test)]
     profile_no_clip_skip: bool,
-    material_module: Option<wgpu::ShaderModule>,
-    clear_pipeline: wgpu::RenderPipeline,
+    material_module: wgpu::ShaderModule,
     source: String,
     target: Option<Target>,
     instances: wgpu::Buffer,
     capacity: usize,
-    /// Backdrop-reading effects collected during encode, in paint order.
-    backdrop_effects: Vec<plico_renderer::ShaderEffect>,
-    deferred_layers: Vec<crate::scene::PreparedLayer>,
     inherited_backdrop: Option<crate::backdrop_context::Context>,
     backdrop_contexts: Vec<Option<crate::backdrop_context::Context>>,
     context_charged: Vec<bool>,
-    /// Reused instance staging vector: every frame keeps the capacity the
-    /// previous frame grew instead of allocating from empty. Rust pattern:
-    /// std::mem::take + clear + write back on success.
-    instance_scratch: Vec<Instance>,
-    /// CPU-only per-instance scissors. The vector is retained beside instance
-    /// staging so ordinary frames do not allocate a sidecar from empty.
-    scissor_scratch: Vec<Option<[u32; 4]>>,
+    pass_scratch: PassScratch,
+    layer_pass_scratch: Vec<PassScratch>,
     /// Reused per-layer painter-order plans. Nested isolated layers use their
     /// own depth slot, so preparing a child cannot invalidate its parent's plan.
     occlusion_scratch: Vec<Vec<OcclusionInfo>>,
@@ -349,35 +420,49 @@ pub struct Renderer {
     /// Comparison switch retaining raster masks for otherwise reducible leaf
     /// rounded clips.
     pub(crate) force_no_analytic_clip_reduction: bool,
+    #[cfg(test)]
+    pub(crate) force_full_opacity_pass: bool,
+    #[cfg(test)]
+    pub(crate) force_cpu_path_gradients: bool,
     compilations: usize,
-    #[cfg(all(target_os = "linux", feature = "system-text"))]
-    pub(crate) paragraphs: Option<std::rc::Rc<std::cell::RefCell<crate::paragraph::Cache>>>,
-    #[cfg(all(target_os = "windows", feature = "system-text"))]
-    pub(crate) windows_paragraphs:
-        Option<std::rc::Rc<std::cell::RefCell<crate::windows_paragraph::Cache>>>,
-    #[cfg(all(target_os = "macos", feature = "system-text"))]
-    pub(crate) macos_paragraphs:
-        Option<std::rc::Rc<std::cell::RefCell<crate::macos_paragraph::Cache>>>,
+    #[cfg(all(
+        feature = "system-text",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    pub(crate) native_paragraphs:
+        Option<std::rc::Rc<std::cell::RefCell<crate::native_text_engine::Cache>>>,
     #[cfg(all(target_arch = "wasm32", feature = "web"))]
     pub(crate) web_paragraphs: Option<std::rc::Rc<std::cell::RefCell<crate::web_text::Cache>>>,
-    pub(crate) prepared_cache: PreparedCache,
-    pub(crate) prepared_live_scratch: std::collections::HashSet<*const crate::scene::PreparedScene>,
+    pub(crate) prepared_cache: crate::scene::PreparedCache,
     pub(crate) scene_preparations: u64,
     pub(crate) scene_cache_hits: u64,
     pub(crate) scene_damage: plico_renderer::damage::SceneDamageTracker,
     pub(crate) scene_background: Option<[f32; 4]>,
     images: crate::image::ImageCache,
+    path_masks: Option<crate::path_atlas::MaskAtlas>,
     pub(crate) svgs: crate::svg::SvgCache,
     pub(crate) paths: crate::path::PathCache,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) glyphs: crate::glyphs::GlyphCache,
+    pub(crate) glyphs: std::rc::Rc<std::cell::RefCell<crate::glyphs::GlyphCache>>,
+    positioned_glyph_atlas: Option<crate::positioned_glyph_atlas::PositionedGlyphAtlas>,
+    positioned_glyph_atlas_height: u32,
     pub(crate) masks: crate::mask::MaskCache,
     pub(crate) scene_prepare_depth: u8,
     layer_depth: u8,
     blur: Option<crate::blur::Blur>,
+    in_place_foreground_blur: bool,
     frame_layer_bytes: u64,
     layer_pool: Vec<Option<LayerTarget>>,
+    frame_layer_rasters: rustc_hash::FxHashMap<layers::LayerRasterKey, usize>,
+    layer_raster_frame: u64,
+    frame_layer_content: rustc_hash::FxHashMap<u64, usize>,
+    layer_content_scratch: layer_content::Content,
+    layer_atlas: Option<layer_atlas::LayerAtlas>,
+    #[cfg(test)]
+    force_separate_layers: bool,
+    #[cfg(test)]
+    force_layer_repaint: bool,
     layer_used: Vec<bool>,
+    pending_layer_writes: Vec<usize>,
     layer_allocations: u64,
     layer_reuses: u64,
     filter_allocations: u64,
@@ -385,19 +470,15 @@ pub struct Renderer {
     effects: Option<crate::shader::ShaderRenderer>,
     frame_effect_draws: usize,
     frame_effect_bytes: u64,
-    frame_images: Vec<std::rc::Rc<crate::image::GpuImage>>,
-    frame_image_slots: std::collections::HashMap<usize, usize>,
     batch_stats: FrameBatchStats,
-    frame_budget: FrameBudget,
+    frame_budget: plico_renderer::FrameBudgetSample,
     gpu_timer: Option<gpu_timer::GpuTimer>,
     pending_gpu_slot: Option<usize>,
     /// Commands that must execute before the frame encoder. This is limited to
     /// image mip generation discovered while preparing the scene; effects and
     /// isolated layers encode directly into the frame encoder.
     frame_prefix_commands: Vec<wgpu::CommandBuffer>,
-    /// Profiling-only A/B switch that submits each recorded segment
-    /// separately while keeping the same independent layer buffers.
-    split_submits: bool,
+    instance_upload: Option<wgpu::util::StagingBelt>,
     atlas_texture: crate::texture::AtlasTexture,
     #[cfg(all(target_os = "linux", feature = "system-text"))]
     atlas: Option<plico_native::text::atlas::Atlas>,
@@ -408,28 +489,53 @@ pub struct Renderer {
 impl Renderer {
     pub(super) fn submit_frame_commands(
         &mut self,
+        mut encoder: wgpu::CommandEncoder,
+    ) -> Result<Option<wgpu::SubmissionIndex>> {
+        let slot = self.end_gpu_budget(&mut encoder);
+        self.submit_timed_frame_commands(encoder, slot)
+    }
+
+    fn submit_timed_frame_commands(
+        &mut self,
         encoder: wgpu::CommandEncoder,
-    ) -> wgpu::SubmissionIndex {
-        let final_command = encoder.finish();
+        slot: Option<usize>,
+    ) -> Result<Option<wgpu::SubmissionIndex>> {
+        let final_command = tracing::debug_span!(target: "plico::perf", "wgpu.finish_commands")
+            .in_scope(|| encoder.finish());
         let prefixes = std::mem::take(&mut self.frame_prefix_commands);
         self.frame_budget.command_buffers += prefixes.len() as u64 + 1;
-        let submission = if self.split_submits {
-            let mut commands = prefixes.into_iter().chain(std::iter::once(final_command));
-            let first = commands.next().expect("a frame has a final command buffer");
-            let mut submission = self.queue.submit([first]);
-            self.frame_budget.submissions += 1;
-            for command in commands {
-                submission = self.queue.submit([command]);
-                self.frame_budget.submissions += 1;
-            }
-            submission
-        } else {
-            self.frame_budget.submissions += 1;
-            self.queue
-                .submit(prefixes.into_iter().chain(std::iter::once(final_command)))
-        };
+        let submit_span = tracing::debug_span!(target: "plico::perf", "wgpu.queue_submit");
+        let submit_guard = submit_span.enter();
+        self.frame_budget.submissions += 1;
+        let submission = self
+            .queue
+            .submit(prefixes.into_iter().chain(std::iter::once(final_command)));
+        drop(submit_guard);
+        #[cfg(plico_wgpu_30)]
+        let submission = Some(submission);
+        let submitted =
+            submission.is_some() || self.adapter_info().backend == wgpu::Backend::BrowserWebGpu;
+        self.finish_gpu_budget(slot, submitted);
+        if !submitted {
+            self.finish_layer_writes(false);
+            self.backdrop_pool.discard_frame();
+            self.trim_effect_cache();
+            self.invalidate_scene_damage();
+            return Err(Error::Submission);
+        }
+        if let Some(masks) = &mut self.path_masks {
+            masks.unsubmitted = false;
+        }
         self.images.commit_pending_mips();
-        submission
+        if let Some(effects) = &mut self.effects {
+            effects.commit_frame();
+        }
+        self.finish_layer_writes(true);
+        self.backdrop_pool.commit_frame();
+        if let Some(gaussian) = &mut self.backdrop_gaussian {
+            gaussian.commit_frame();
+        }
+        Ok(submission)
     }
 }
 /// The specialized plain-fill fragment: the strict subset of the general
@@ -453,15 +559,16 @@ struct PlainVertex {
     @location(0) rect: vec4f,
     @location(1) color: vec4f,
     @location(5) clip: vec4f,
+    @location(6) orientation: vec4f,
     @location(8) clip_params: vec4f,
     @location(9) mask_rect: vec4f,
     @location(10) radii: vec4f,
 ) -> PlainVertex {
-    let geometry=quad_geometry(index,rect);
+    let geometry=oriented_quad_geometry(index,rect,orientation);
     var out: PlainVertex;
     out.position=geometry.position;
     out.local=geometry.local;
-    out.size=rect.zw;
+    out.size=geometry.size;
     out.color=color;
     out.clip=clip;
     out.clip_params=clip_params;
@@ -470,7 +577,7 @@ struct PlainVertex {
     return out;
 }
 @fragment fn fs_main(input: PlainVertex) -> @location(0) vec4f {
-    let world=input.position.xy+frame.origin.xy;
+    let world=(input.position.xy-frame.origin.zw)+frame.origin.xy;
     let clip_alpha=clip_coverage(world,input.clip,input.clip_params,input.mask_rect);
     if clip_alpha<=0. { discard; }
     let outer=coverage(input.local,input.size,input.radii);
@@ -505,16 +612,17 @@ struct FillVertex {
     @location(3) border: vec4f,
     @location(4) config: vec4f,
     @location(5) clip: vec4f,
+    @location(6) orientation: vec4f,
     @location(7) gradient: vec4f,
     @location(8) clip_params: vec4f,
     @location(9) mask_rect: vec4f,
     @location(10) radii: vec4f,
 ) -> FillVertex {
-    let geometry=quad_geometry(index,rect);
+    let geometry=oriented_quad_geometry(index,rect,orientation);
     var out: FillVertex;
     out.position=geometry.position;
     out.local=geometry.local;
-    out.size=rect.zw;
+    out.size=geometry.size;
     out.color=color;
     out.color2=color2;
     out.border=border;
@@ -527,7 +635,7 @@ struct FillVertex {
     return out;
 }
 @fragment fn fs_main(input: FillVertex) -> @location(0) vec4f {
-    let world=input.position.xy+frame.origin.xy;
+    let world=(input.position.xy-frame.origin.zw)+frame.origin.xy;
     let clip_alpha=clip_coverage(world,input.clip,input.clip_params,input.mask_rect);
     if clip_alpha<=0. { discard; }
     let outer=coverage(input.local,input.size,input.radii);
@@ -561,12 +669,14 @@ struct FillVertex {
 "#;
 
 /// MyGO's ClassShadow counterpart: outer and inset shadows keep only their
-/// analytical contour/Gaussian path and shared clip coverage.
+/// analytical contour/Gaussian path and shared clip coverage. A separate fragment
+/// entry point handles solid contours without any Gaussian code.
 const SHADOW_CLASS_SHADER: &str = r#"
 struct ShadowVertex {
     @builtin(position) position: vec4f,
     @location(0) local: vec2f,
     @interpolate(flat) @location(2) color: vec4f,
+    @interpolate(flat) @location(4) caster: vec4f,
     @interpolate(flat) @location(5) config: vec4f,
     @interpolate(flat) @location(6) clip: vec4f,
     @interpolate(flat) @location(8) gradient: vec4f,
@@ -577,17 +687,20 @@ struct ShadowVertex {
     @builtin(vertex_index) index: u32,
     @location(0) rect: vec4f,
     @location(1) color: vec4f,
+    @location(3) caster: vec4f,
     @location(4) config: vec4f,
     @location(5) clip: vec4f,
+    @location(6) core: vec4f,
     @location(7) gradient: vec4f,
     @location(8) clip_params: vec4f,
     @location(9) mask_rect: vec4f,
 ) -> ShadowVertex {
-    let geometry=quad_geometry(index,rect);
+    let geometry=image_geometry(index,rect,core,config.z == OUTER_SHADOW && core.z > core.x);
     var out: ShadowVertex;
     out.position=geometry.position;
     out.local=geometry.local;
     out.color=color;
+    out.caster=caster;
     out.config=config;
     out.clip=clip;
     out.gradient=gradient;
@@ -596,9 +709,13 @@ struct ShadowVertex {
     return out;
 }
 @fragment fn fs_main(input: ShadowVertex) -> @location(0) vec4f {
-    let world=input.position.xy+frame.origin.xy;
+    let world=(input.position.xy-frame.origin.zw)+frame.origin.xy;
     let clip_alpha=clip_coverage(world,input.clip,input.clip_params,input.mask_rect);
     if clip_alpha<=0. { discard; }
+    if input.config.z == OUTER_SHADOW {
+        let alpha = input.color.a * outer_shadow_coverage(input.local, input.config, input.gradient, input.caster) * clip_alpha;
+        return vec4f(input.color.rgb * alpha, alpha);
+    }
     if input.config.z>=6. {
         let hole=input.gradient;
         var covered=0.;
@@ -614,6 +731,17 @@ struct ShadowVertex {
     }
     let alpha=input.color.a*shadow_coverage(
         input.local-vec2f(input.gradient.x),input.gradient.zw,input.config.x,input.gradient.y,input.config.w,
+    )*clip_alpha;
+    return vec4f(input.color.rgb*alpha,alpha);
+}
+@fragment fn fs_contour(input: ShadowVertex) -> @location(0) vec4f {
+    let world=(input.position.xy-frame.origin.zw)+frame.origin.xy;
+    let clip_alpha=clip_coverage(world,input.clip,input.clip_params,input.mask_rect);
+    if clip_alpha<=0. { discard; }
+    let size=input.gradient.zw;
+    let radius=clamp(input.config.x,0.,min(size.x,size.y)*0.5);
+    let alpha=input.color.a*contour_border_coverage(
+        input.local-vec2f(input.gradient.x),size,radius,input.config.w,input.config.y,
     )*clip_alpha;
     return vec4f(input.color.rgb*alpha,alpha);
 }
@@ -649,7 +777,7 @@ struct GlyphVertex {
     return out;
 }
 @fragment fn fs_main(input: GlyphVertex) -> @location(0) vec4f {
-    let world=input.position.xy+frame.origin.xy;
+    let world=(input.position.xy-frame.origin.zw)+frame.origin.xy;
     let clip_alpha=clip_coverage(world,input.clip,input.clip_params,input.mask_rect);
     if clip_alpha<=0. { discard; }
     let alpha=textureSampleLevel(glyph_atlas,glyph_sampler,input.uv,0.).a*input.color.a;
@@ -671,12 +799,13 @@ struct ColorGlyphVertex {
     @builtin(vertex_index) index: u32,
     @location(0) rect: vec4f,
     @location(1) color: vec4f,
+    @location(4) config: vec4f,
     @location(5) clip: vec4f,
     @location(6) uv: vec4f,
     @location(8) clip_params: vec4f,
     @location(9) mask_rect: vec4f,
 ) -> ColorGlyphVertex {
-    let geometry=quad_geometry(index,rect);
+    let geometry=glyph_geometry(index,rect,config.w>0.);
     var out: ColorGlyphVertex;
     out.position=geometry.position;
     out.color=color;
@@ -687,7 +816,7 @@ struct ColorGlyphVertex {
     return out;
 }
 @fragment fn fs_main(input: ColorGlyphVertex) -> @location(0) vec4f {
-    let world=input.position.xy+frame.origin.xy;
+    let world=(input.position.xy-frame.origin.zw)+frame.origin.xy;
     let clip_alpha=clip_coverage(world,input.clip,input.clip_params,input.mask_rect);
     if clip_alpha<=0. { discard; }
     return textureSampleLevel(glyph_atlas,glyph_sampler,input.uv,0.)*input.color.a*clip_alpha;
@@ -702,18 +831,24 @@ struct ImageVertex {
     @interpolate(flat) @location(1) size: vec2f,
     @interpolate(flat) @location(2) color: vec4f,
     @interpolate(flat) @location(3) color2: vec4f,
+    @interpolate(flat) @location(4) atlas_tile: vec4f,
+    @interpolate(flat) @location(5) lod: f32,
     @interpolate(flat) @location(6) clip: vec4f,
     @location(7) uv: vec2f,
     @interpolate(flat) @location(8) gradient: vec4f,
     @interpolate(flat) @location(9) clip_params: vec4f,
     @interpolate(flat) @location(10) mask_rect: vec4f,
     @interpolate(flat) @location(11) radii: vec4f,
+    @interpolate(flat) @location(12) third_color: vec4f,
+    @interpolate(flat) @location(13) first_stop: f32,
 }
 @vertex fn vs_image(
     @builtin(vertex_index) index: u32,
     @location(0) rect: vec4f,
     @location(1) color: vec4f,
     @location(2) color2: vec4f,
+    @location(3) atlas_tile: vec4f,
+    @location(4) config: vec4f,
     @location(5) clip: vec4f,
     @location(6) uv: vec4f,
     @location(7) gradient: vec4f,
@@ -721,7 +856,7 @@ struct ImageVertex {
     @location(9) mask_rect: vec4f,
     @location(10) radii: vec4f,
 ) -> ImageVertex {
-    let geometry=quad_geometry(index,rect);
+    let geometry=image_geometry(index,rect,gradient,config.y<0.);
     let world=rect.xy+geometry.local;
     var out: ImageVertex;
     out.position=geometry.position;
@@ -729,38 +864,41 @@ struct ImageVertex {
     out.size=rect.zw;
     out.color=color;
     out.color2=color2;
+    out.atlas_tile=atlas_tile;
+    out.lod=config.x;
     out.clip=clip;
     out.uv=uv.xy+geometry.local/rect.zw*uv.zw;
-    if clip_params.y>0.5 {
+    if config.x<0. {
+        out.uv=geometry.local/rect.zw;
+    } else if clip_params.y>0.5 {
         out.uv=vec2f(uv.x*world.x+uv.z*world.y,uv.y*world.x+uv.w*world.y)+gradient.zw;
     }
-    out.gradient=gradient;
+    out.gradient=select(gradient,vec4f(0.),config.y<0.);
     out.clip_params=clip_params;
+    out.first_stop=config.y;
+    out.third_color=uv;
     out.mask_rect=mask_rect;
     out.radii=radii;
     return out;
 }
 @fragment fn fs_main(input: ImageVertex) -> @location(0) vec4f {
-    let source_size=vec2f(textureDimensions(glyph_atlas,0));
-    let footprint=max(length(dpdx(input.uv)*source_size),length(dpdy(input.uv)*source_size));
-    let lod=clamp(log2(max(footprint,1.)),0.,max(input.color2.x-1.,0.));
-    let world=input.position.xy+frame.origin.xy;
+    let world=(input.position.xy-frame.origin.zw)+frame.origin.xy;
     let clip_alpha=clip_coverage(world,input.clip,input.clip_params,input.mask_rect);
     if clip_alpha<=0. { discard; }
-    let extend=input.gradient.xy;
-    let uv=vec2f(image_uv_axis(input.uv.x,extend.x),image_uv_axis(input.uv.y,extend.y));
-    var pixel: vec4f;
-    if input.clip_params.w>0.5 {
-        let lower=i32(floor(lod));
-        let upper=min(lower+1,i32(max(input.color2.x,1.))-1);
-        pixel=bicubic(uv,extend,lower);
-        if upper!=lower && fract(lod)>0.0001 {
-            pixel=mix(pixel,bicubic(uv,extend,upper),fract(lod));
-        }
-    } else {
-        pixel=textureSampleLevel(glyph_atlas,glyph_sampler,uv,select(lod,0.,input.clip_params.w< -0.5));
-    }
-    return pixel*input.color.a*coverage(input.local,input.size,input.radii)*clip_alpha;
+    let sampled=sample_image(input.uv,input.local,input.gradient.xy,input.atlas_tile,
+        input.clip_params.w,input.lod,input.color2.x);
+    let pixel=image_color(sampled,input.color2,input.color);
+    return pixel*coverage(input.local,input.size,input.radii)*clip_alpha;
+}
+@fragment fn fs_path_gradient(input: ImageVertex) -> @location(0) vec4f {
+    let world=(input.position.xy-frame.origin.zw)+frame.origin.xy;
+    let clip_alpha=clip_coverage(world,input.clip,input.clip_params,input.mask_rect);
+    if clip_alpha<=0. { discard; }
+    let mask=sample_image(input.uv,input.local,vec2f(0.),input.atlas_tile,-1.,0.,1.).r;
+    let pixel=path_gradient_color(array(input.color,input.color2,input.third_color,input.radii),
+        input.local,input.gradient,vec4f(input.first_stop,input.gradient.w,input.clip_params.yw),
+        input.lod,mask);
+    return pixel*coverage(input.local,input.size,vec4f(0.))*clip_alpha;
 }
 "#;
 
@@ -780,14 +918,83 @@ const JOIN_AREA: f32 = 128. * 128.;
 /// pixel each side). Stops early at JOIN_AREA; shadow quads already include
 /// their four-sigma halo in the rect.
 /// One ordered instance run to draw through a chosen pipeline.
+#[derive(Clone, Copy)]
 struct RunFlush {
     start: usize,
     end: usize,
     class: PipelineClass,
     plus: bool,
-    texture: Option<usize>,
-    mask: u32,
+    erase: bool,
+    texture: RunTexture,
+    mask: RunMask,
     scissor: Option<[u32; 4]>,
+    vertex_count: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunMask {
+    None,
+    Atlas,
+    Image(usize),
+}
+
+impl RunMask {
+    fn of(instance: &Instance) -> Self {
+        let placement = instance.clip_params[2];
+        if placement < 0. {
+            Self::Atlas
+        } else if placement > 0. {
+            Self::Image(placement as usize - 1)
+        } else {
+            Self::None
+        }
+    }
+
+    fn binding<'a>(
+        self,
+        fallback: &'a wgpu::BindGroup,
+        atlas: Option<&'a crate::path_atlas::MaskAtlas>,
+        images: &'a [std::rc::Rc<crate::image::GpuImage>],
+    ) -> &'a wgpu::BindGroup {
+        match self {
+            Self::None => fallback,
+            Self::Atlas => &atlas.expect("packed clip mask").binding.bind,
+            Self::Image(slot) => &images[slot].bind,
+        }
+    }
+}
+
+/// Group 1 of the common quad shader. Plain geometry can inherit either
+/// texture while glyphs and authored materials keep the atlas binding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunTexture {
+    Unused,
+    Atlas,
+    Image(usize),
+    Video(usize),
+}
+
+impl RunTexture {
+    fn for_instance(instance: &Instance) -> Self {
+        match instance.config[2] {
+            Instance::VIDEO => Self::Video(instance.config[3] as usize),
+            4. => Self::Image(instance.config[3] as usize),
+            // Zero denotes the native paragraph atlas. A nonzero value
+            // identifies a color glyph in a retained image atlas.
+            3. if instance.config[3] > 0. => Self::Image(instance.config[3] as usize - 1),
+            1. | 2. | 3. => Self::Atlas,
+            _ => Self::Unused,
+        }
+    }
+
+    fn join(self, next: Self) -> Option<Self> {
+        match (self, next) {
+            (left, right) if left == right => Some(left),
+            (Self::Video(_), _) | (_, Self::Video(_)) => None,
+            (Self::Unused, bound) | (bound, Self::Unused) => Some(bound),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -796,14 +1003,21 @@ enum PipelineClass {
     Plain,
     Fill,
     Shadow,
+    Contour,
     Glyph,
     ColorGlyph,
     Image,
+    PathGradient,
 }
-type ClassPipelineSpec = (PipelineClass, &'static str, &'static str, &'static str);
+type ClassPipelineSpec = (
+    PipelineClass,
+    &'static str,
+    (&'static str, &'static str),
+    &'static str,
+);
 
 impl PipelineClass {
-    const COUNT: usize = 6;
+    const COUNT: usize = 8;
 
     const fn slot(self) -> Option<usize> {
         match self {
@@ -814,6 +1028,8 @@ impl PipelineClass {
             Self::Glyph => Some(3),
             Self::ColorGlyph => Some(4),
             Self::Image => Some(5),
+            Self::Contour => Some(6),
+            Self::PathGradient => Some(7),
         }
     }
 }
@@ -841,12 +1057,19 @@ fn pipeline_class(instance: &Instance, force_general: bool) -> PipelineClass {
         PipelineClass::Plain
     } else if instance.config[2] == 0. {
         PipelineClass::Fill
-    } else if instance.config[2] == 5. || instance.config[2] == 6. {
+    } else if instance.config[2] == 5. && instance.gradient[1] == 0. {
+        PipelineClass::Contour
+    } else if instance.config[2] == 5.
+        || instance.config[2] == 6.
+        || instance.config[2] == Instance::OUTER_SHADOW
+    {
         PipelineClass::Shadow
     } else if instance.config[2] == 2. {
         PipelineClass::Glyph
     } else if instance.config[2] == 3. {
         PipelineClass::ColorGlyph
+    } else if instance.config[2] == 4. && instance.config[0] < 0. {
+        PipelineClass::PathGradient
     } else if instance.config[2] == 4. {
         PipelineClass::Image
     } else {
@@ -855,39 +1078,70 @@ fn pipeline_class(instance: &Instance, force_general: bool) -> PipelineClass {
 }
 
 /// MyGO Builder.markFill (MIT, ee3d4bd9): leave three physical pixels for
-/// the vertex AA fringe and clip coverage. Masked instances still sample their
-/// mask and non-fill instances keep the general path. Negative clip_params.x
-/// means rectangular clip coverage is identically one.
+/// the vertex AA fringe and clip coverage. Round clips can cut into that
+/// margin, even when the quad fits within their bounding box. Negative
+/// clip_params.x means rectangular clip coverage is identically one.
 fn skip_interior_clip(instance: &mut Instance) -> bool {
-    if !is_plain(instance)
-        || instance.clip_params[2] > 0.
-        || !(0. ..=1.).contains(&instance.color[3])
-    {
+    if instance.clip_params[0] >= 3. {
+        return false;
+    }
+    let rounded = instance.clip_params[0] > 1.5;
+    let eligible = if rounded {
+        instance.config[2] == 3. && instance.config[3] > 0.
+    } else {
+        is_plain(instance)
+    };
+    if !eligible || instance.clip_params[2] != 0. || !(0. ..=1.).contains(&instance.color[3]) {
         return false;
     }
     let [x, y, w, h] = instance.rect;
     let [cx, cy, cw, ch] = instance.clip;
     const ROOM: f32 = 3.;
-    if cx <= x - ROOM && cy <= y - ROOM && cx + cw >= x + w + ROOM && cy + ch >= y + h + ROOM {
-        instance.clip_params[0] = -1.;
-        return true;
+    let [left, top, right, bottom] = [x - ROOM, y - ROOM, x + w + ROOM, y + h + ROOM];
+    if !(cx <= left && cy <= top && cx + cw >= right && cy + ch >= bottom) {
+        return false;
     }
-    false
+    if rounded {
+        // Between the corner arcs on either axis, the rounded rectangle
+        // covers the same pixels as its bounding rectangle.
+        let [tl, tr, br, bl] = instance.mask_rect;
+        let radius = [tl, tr, br, bl]
+            .into_iter()
+            .map(|r| if r < 0. { -r * 1.528665 } else { r })
+            .fold(0., f32::max);
+        let inside_columns = cx + radius <= left && right <= cx + cw - radius;
+        let inside_rows = cy + radius <= top && bottom <= cy + ch - radius;
+        if !(inside_columns || inside_rows) {
+            return false;
+        }
+    }
+    instance.clip_params[0] = -1.;
+    true
 }
 
-mod backdrop;
+pub(crate) mod backdrop;
 mod batch;
 mod cache;
 mod effects;
 mod encode;
 mod gpu_timer;
+mod layer_atlas;
+#[cfg(test)]
+mod layer_cache_tests;
+mod layer_content;
+pub use gpu_timer::{ForegroundGpuTiming, GpuPassTotal, GpuStageSample};
+mod device_pipelines;
 mod layers;
 mod render;
 mod ring;
+mod runs;
 mod setup;
+pub(crate) use device_pipelines::DevicePipelines;
 mod surface;
 mod text;
 
+#[cfg(test)]
+mod image_liveness_tests;
 #[cfg(test)]
 mod tests;
 
@@ -895,5 +1149,5 @@ mod tests;
 mod atlas_tests;
 
 #[cfg(all(test, target_os = "linux", feature = "system-text"))]
-#[path = "damage_profile.rs"]
-mod damage_profile;
+#[path = "damage_fallback_tests.rs"]
+mod damage_fallback_tests;

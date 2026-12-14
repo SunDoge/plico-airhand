@@ -15,7 +15,7 @@ Airhand H.264 Annex-B 字节流（CPU，小体积）
 
 这条路径没有 `AVFrame → CPU RGBA → queue.write_texture`，因此解码后的整帧像素不经过 CPU。网络收到的压缩码流仍然位于 CPU 内存中，这是正常的，也不属于通常所说的视频 zero-copy 范围。
 
-`plico-airhand` 在 Linux 上通过实验性的 `gpu-video` feature 提供 libmpv 外部纹理。稀疏的裸流可能停在探测阶段，默认客户端使用 GStreamer 逐包解码，FFmpeg/OpenH264 用于回退。当前 GStreamer 输出 RGBA，后续可以用相同的 appsink 接收 DMA-BUF。
+`plico-airhand` 在 Linux 上通过实验性的 `gpu-video` feature 提供 libmpv 外部纹理。稀疏的裸流可能停在探测阶段，默认客户端使用 GStreamer 逐包解码，OpenH264 用于 H.264 兜底。当前 GStreamer 输出 RGBA，后续可以用相同的 appsink 接收 DMA-BUF。
 
 ```text
 FFmpeg 硬件解码表面（例如 VAAPI NV12）
@@ -26,13 +26,15 @@ FFmpeg 硬件解码表面（例如 VAAPI NV12）
   → wgpu queue.write_texture（上传到 GPU）
 ```
 
-没有可用硬件设备时，H.265/AV1 使用 FFmpeg 软件解码，H.264 回退 OpenH264；后续 CPU RGBA 上传路径相同。
+没有可用硬件设备时，H.265/AV1 使用 GStreamer 软件解码，H.264 回退 OpenH264；后续 CPU RGBA 上传路径相同。
 
 1280×720 RGBA 每帧约 3.5 MiB；60 fps 时，单次整帧遍历就是约 211 MiB/s，当前链路有不止一次。
 
 ## 已验证的证据
 
-验证环境：Intel Arrow Lake-S 核显、NVIDIA RTX 5080、Mesa 25.0.7、Intel iHD VAAPI 25.2.3、wgpu 30，以及用于功能链路测试的 Xvfb `:98`/`:99`。Xvfb 的 llvmpipe 不是硬件 GPU 验证环境。
+当前客户端使用 Plico 0.9.0 和 wgpu 31。升级后，实时流探针在 Intel GL 后端合成了 3 帧 H.264 视频，输出为 640 × 360。该次运行报告 `nvdec-copy`，未验证解码到显示全程零拷贝。
+
+以下为升级前的验证环境：Intel Arrow Lake-S 核显、NVIDIA RTX 5080、Mesa 25.0.7、Intel iHD VAAPI 25.2.3、wgpu 30，以及用于功能链路测试的 Xvfb `:98`/`:99`。Xvfb 的 llvmpipe 不是硬件 GPU 验证环境。
 
 ### Plico 可合成 DMA-BUF
 

@@ -11,21 +11,6 @@ struct Params {
 var source: texture_2d<f32>;
 @group(0) @binding(1)
 var<uniform> params: Params;
-fn coordinate(x: i32, n: i32) -> i32 {
-    if params.edge == 1u {
-        return clamp(x, 0, n - 1);
-    }
-    if params.edge == 2u {
-        return ((x % n) + n) % n;
-    }
-    let v = ((x % (2 * n)) + 2 * n) % (2 * n);
-    return min(v, 2 * n - 1 - v);
-}
-@vertex
-fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
-    let p = array<vec2f, 3>(vec2f(-1., -1.), vec2f(3., -1.), vec2f(-1., 3.));
-    return vec4f(p[index], 0., 1.);
-}
 @fragment
 fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let size = vec2i(textureDimensions(source));

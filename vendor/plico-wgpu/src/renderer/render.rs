@@ -1,18 +1,22 @@
 use super::*;
 
 impl Renderer {
-    /// Render one backdrop-reading effect between the halves of the frame
-    /// pass: the caller has just dropped the pass, so the target holds
-    /// everything painted before the effect. Copy the effect's region out,
-    /// render the effect against it, draw the result into the frame and
-    /// return a fresh pass for the remaining instances (mygo's Backdrop
-    /// step between batches).
-    /// Render one backdrop-reading effect between the halves of the frame pass
-    /// (mygo's Backdrop step between batches): copy the effect's region out of
-    /// the live target, render the effect against it, blit the result back into
-    /// the frame, and return a fresh pass for the remaining instances.
-    /// All renderer state arrives as parameters so it stays disjoint from the
-    /// caller's encoder/pass borrows.
+    #[cfg(all(feature = "recording", not(target_arch = "wasm32")))]
+    pub(crate) fn copy_retained_frame(
+        &self,
+        reuse: Option<crate::RetainedFrameReadback>,
+    ) -> Option<crate::RetainedFrameReadback> {
+        let target = self.target.as_ref()?;
+        crate::RetainedFrameReadback::copy(
+            &self.device,
+            &self.queue,
+            &target.texture,
+            target.size,
+            target.pitch,
+            reuse,
+        )
+    }
+
     /// Offscreen readback; window submission uses render_to_view instead.
     pub fn render_items(
         &mut self,
@@ -55,90 +59,77 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Plico retained frame snapshot"),
             });
-        let pixels = self.read_frame(encoder, size)?;
+        let pixels = self.read_pixels(encoder, size, false)?;
         Ok(Some((size, pixels)))
     }
+    pub(crate) fn read_frame(
+        &mut self,
+        encoder: wgpu::CommandEncoder,
+        size: [u32; 2],
+    ) -> Result<Vec<u8>> {
+        self.read_pixels(encoder, size, true)
+    }
+
     #[tracing::instrument(
         level = "debug",
         target = "plico::perf",
         name = "wgpu.readback_including_gpu_wait",
         skip_all
     )]
-    pub(crate) fn read_frame(
+    fn read_pixels(
         &mut self,
         mut encoder: wgpu::CommandEncoder,
         size: [u32; 2],
+        includes_frame: bool,
     ) -> Result<Vec<u8>> {
-        let [width, height] = size;
-        let (texture, pitch, readback) = {
+        let (texture, layout, readback) = {
             let target = self.target.as_mut().expect("encode_frame created target");
-            let readback = target.readback.get_or_insert_with(|| {
-                self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("Plico readback"),
-                    size: u64::from(target.pitch) * u64::from(height),
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            });
-            (target.texture.clone(), target.pitch, readback.clone())
+            let layout = crate::readback::Layout {
+                size,
+                pitch: target.pitch,
+            };
+            let readback = target
+                .readback
+                .get_or_insert_with(|| layout.allocate(&self.device, "Plico readback"));
+            (target.texture.clone(), layout, readback.clone())
         };
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(pitch),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        // Capture adds a full-frame transfer after rendering. Keep it outside
+        // the frame budget so this sample can be compared with window rendering.
+        let timing_slot = if includes_frame {
+            self.end_gpu_budget(&mut encoder)
+        } else {
+            None
+        };
+        layout.copy(&mut encoder, &texture, &readback);
         let submit_started = Instant::now();
-        let slot = self.end_gpu_budget(&mut encoder);
-        self.submit_frame_commands(encoder);
-        self.arm_gpu_budget(slot);
-        self.frame_budget.submit_ms += submit_started.elapsed().as_secs_f64() * 1e3;
-        let (tx, rx) = std::sync::mpsc::channel();
-        readback
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = tx.send(result);
-            });
+        let submission = if includes_frame {
+            let submission = self.submit_timed_frame_commands(encoder, timing_slot)?;
+            self.frame_budget.submit_ms += submit_started.elapsed().as_secs_f64() * 1e3;
+            submission
+        } else {
+            // A retained snapshot must not submit or commit a deferred window frame.
+            let submission = self.queue.submit([encoder.finish()]);
+            #[cfg(plico_wgpu_30)]
+            let submission = Some(submission);
+            submission
+        }
+        .ok_or(Error::Submission)?;
+        let mapped = layout.map(&readback);
         let wait_started = Instant::now();
         self.device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
             .context(crate::PollSnafu)?;
-        self.frame_budget.wait_ms += wait_started.elapsed().as_secs_f64() * 1e3;
-        self.poll_gpu_budget();
-        rx.recv()
-            .map_err(|e| Error::Readback {
-                message: e.to_string(),
-            })?
-            .map_err(|e| Error::Readback {
-                message: e.to_string(),
-            })?;
-        let data = readback
-            .slice(..)
-            .get_mapped_range()
-            .map_err(|e| Error::Readback {
-                message: e.to_string(),
-            })?;
-        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-        for row in data.chunks_exact(pitch as usize) {
-            pixels.extend_from_slice(&row[..(width * 4) as usize]);
+        if includes_frame {
+            self.frame_budget.wait_ms += wait_started.elapsed().as_secs_f64() * 1e3;
+            self.poll_gpu_budget();
         }
-        drop(data);
-        readback.unmap();
-        Ok(pixels)
+        mapped
+            .recv()
+            .map_err(crate::readback::failed)?
+            .map_err(crate::readback::failed)?;
+        layout.pixels(&readback)
     }
 }

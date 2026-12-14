@@ -1,13 +1,17 @@
-use plico::InputEdit;
-use plico::prelude::*;
+use plico::{SvgAsset, Track};
+use plico_desktop::{EffectPayload, EffectQueue};
+#[derive(Debug, PartialEq)]
+enum HostAction {
+    Window(WindowCommand),
+    SetClipboard(String),
+}
+
 use plico_desktop::desktop::{
     DesktopClient, DesktopEvent, DesktopOptions, MenuAction, TrayImage, TrayItem, integration,
 };
-use plico_desktop::{
-    AppActivation, HostAction, HostView, SingleInstance, SingleInstanceOutcome, SurfaceSource,
-    WindowCommand,
-};
+use plico_desktop::{AppActivation, SingleInstance, SingleInstanceOutcome, WindowCommand};
 use plico_renderer::Widget;
+use plico_tree::prelude::*;
 
 mod i18n;
 
@@ -53,6 +57,7 @@ static CANCEL_ICON: SvgAsset = plico::svg_asset!("../assets/cancel.svg");
 static SETTINGS_ICON: SvgAsset = plico::svg_asset!("../assets/settings.svg");
 static TERMINAL_ICON: SvgAsset = plico::svg_asset!("../assets/terminal.svg");
 
+const TOP_REVEAL_REGION: f64 = 80.;
 const TAB_DRAG_THRESHOLD: f64 = 36.;
 const BACKGROUND_ARG: &str = "--background";
 const COPY_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_millis(1_500);
@@ -509,6 +514,8 @@ impl From<airhand_lib::native_frontend::AppInfo> for AppDetails {
 }
 
 struct Application {
+    surface: Option<std::rc::Rc<std::cell::RefCell<terminal::Surface>>>,
+    effects: EffectQueue,
     mode: AppMode,
     code: String,
     pairing: String,
@@ -519,7 +526,8 @@ struct Application {
     saved_devices: Vec<Device>,
     device_query: String,
     editing_device: Option<String>,
-    device_name_buffer: TextBuffer,
+    device_name_buffer: String,
+    select_device_name: bool,
     device_rename_had_focus: bool,
     removed_device: Option<RemovedDevice>,
     device_error: Option<String>,
@@ -550,15 +558,17 @@ struct Application {
     sessions_open: bool,
     connection_open: bool,
     fullscreen: bool,
-    to_host_confirm: ModalState,
+    native_fullscreen_seen: bool,
+    window_video_hidden: bool,
+    to_host_confirm: bool,
     to_host_session_count: usize,
     close_after_host_switch: bool,
-    host_command_confirm: ModalState,
+    host_command_confirm: bool,
     pending_host_command: Option<HostDestructiveAction>,
     #[cfg(target_os = "macos")]
-    uninstall_confirm: ModalState,
+    uninstall_confirm: bool,
     #[cfg(target_os = "macos")]
-    uninstall_done: ModalState,
+    uninstall_done: bool,
     #[cfg(target_os = "macos")]
     uninstall_available: bool,
     #[cfg(target_os = "macos")]
@@ -632,44 +642,43 @@ struct ControllerTab {
 /// Lets Airhand reconcile controller state before the desktop extension hides
 /// the window for close-to-tray.
 struct CloseAwareSurfaceSource {
-    inner: SurfaceSource<Application, terminal::Surface>,
+    inner: TreeSource<Application>,
+    widget: std::rc::Rc<std::cell::RefCell<terminal::Surface>>,
     auxiliary_tab_pressed: Option<u64>,
-    native_fullscreen_seen: bool,
     remote_focus_epoch_seen: u64,
     settings_focus_epoch_seen: u64,
     remote_keyboard_override: bool,
+    pointer_at_top: bool,
 }
 
 impl CloseAwareSurfaceSource {
-    fn new(application: Application, surface: SwitchingRemoteSurface) -> Self {
+    fn new(mut application: Application, surface: SwitchingRemoteSurface) -> Self {
         let remote_focus_epoch_seen = application.remote_focus_epoch;
         let settings_focus_epoch_seen = application.settings_focus_epoch;
+        let widget = std::rc::Rc::new(std::cell::RefCell::new(terminal::Surface::new(
+            surface,
+            application.terminal.clone(),
+        )));
+        application.surface = Some(widget.clone());
         Self {
-            inner: {
-                let terminal = application.terminal.clone();
-                SurfaceSource::new(
-                    application,
-                    terminal::Surface::new(surface, terminal),
-                    "video",
-                )
-            },
+            inner: TreeSource::with_clock(application, plico::SystemClock::default()),
+            widget,
             auxiliary_tab_pressed: None,
-            native_fullscreen_seen: false,
             remote_focus_epoch_seen,
             settings_focus_epoch_seen,
             remote_keyboard_override: false,
+            pointer_at_top: false,
         }
     }
 
     fn sync_settings_focus_request(&mut self) {
-        let epoch = self.inner.source.view().settings_focus_epoch;
+        let epoch = self.inner.view().settings_focus_epoch;
         if epoch == self.settings_focus_epoch_seen {
             return;
         }
-        let label = tr!(self.inner.source.view().details.lang, "设置", "Settings");
+        let label = tr!(self.inner.view().details.lang, "设置", "Settings");
         let Some(target) = self
             .inner
-            .source
             .semantics()
             .node_by_role(plico_renderer::SemanticRole::Button, label, None)
             .map(|node| node.id)
@@ -685,15 +694,9 @@ impl CloseAwareSurfaceSource {
     }
 
     fn sync_remote_focus_request(&mut self) {
-        let epoch = self.inner.source.view().remote_focus_epoch;
-        let app = self.inner.source.view();
-        let eligible = !app.terminal.borrow().shown
-            && app.mode == AppMode::Controller
-            && !app.settings_open
-            && !app.grid_open
-            && app.session == SessionState::Connected
-            && app.remote.phase == RemotePhase::Connected
-            && self.inner.widget.accepts_input();
+        let app = self.inner.view();
+        let epoch = app.remote_focus_epoch;
+        let eligible = app.can_focus_remote_desktop() && self.widget.borrow().accepts_input();
         if self.remote_keyboard_override && !eligible {
             self.release_remote_keyboard_override();
         }
@@ -702,18 +705,18 @@ impl CloseAwareSurfaceSource {
         }
         self.remote_focus_epoch_seen = epoch;
         self.remote_keyboard_override = eligible;
-        self.inner.widget.focus_changed(eligible);
+        self.widget.borrow_mut().focus_changed(eligible);
     }
 
     fn release_remote_keyboard_override(&mut self) {
         if self.remote_keyboard_override {
             self.remote_keyboard_override = false;
-            self.inner.widget.focus_changed(false);
+            self.widget.borrow_mut().focus_changed(false);
         }
     }
 
-    fn tab_at(&self, point: plico_renderer::Point) -> Option<u64> {
-        let snapshot = self.inner.source.semantics();
+    fn tab_at(&mut self, point: plico_renderer::Point) -> Option<u64> {
+        let snapshot = self.inner.semantics();
         snapshot
             .exposed_nodes()
             .into_iter()
@@ -727,7 +730,6 @@ impl CloseAwareSurfaceSource {
             })
             .find_map(|node| {
                 self.inner
-                    .source
                     .view()
                     .controller_tab_id_for_label(node.label.as_deref()?)
             })
@@ -743,32 +745,12 @@ impl plico_renderer::FrameSource for CloseAwareSurfaceSource {
         plico_renderer::FrameSource::set_multi_click_settings(&mut self.inner, settings);
     }
 
-    fn set_device_scale(&mut self, scale: f64) {
-        plico_renderer::FrameSource::set_device_scale(&mut self.inner, scale);
-    }
-
     fn set_wake_callback(&mut self, wake: plico_renderer::WakeCallback) {
         plico_renderer::FrameSource::set_wake_callback(&mut self.inner, wake);
     }
 
     fn poll_async(&mut self) -> bool {
         plico_renderer::FrameSource::poll_async(&mut self.inner)
-    }
-
-    fn take_host_action(&mut self) -> Option<plico_renderer::HostAction> {
-        let action = plico_renderer::FrameSource::take_host_action(&mut self.inner);
-        if matches!(
-            action.as_ref(),
-            Some(plico_renderer::HostAction::Window(
-                plico_renderer::WindowCommand::SetFullscreen(false)
-            ))
-        ) {
-            // Reset before the native exit event arrives. A rapid exit followed
-            // by re-entry must not let the old `fullscreen = false` metrics look
-            // like an external exit from the new immersive session.
-            self.native_fullscreen_seen = false;
-        }
-        action
     }
 
     fn take_effect(&mut self) -> Option<plico_renderer::EffectRequest> {
@@ -786,31 +768,53 @@ impl plico_renderer::FrameSource for CloseAwareSurfaceSource {
         plico_renderer::FrameSource::prepare_for_event(&mut self.inner, text)
     }
 
-    fn build_frame(
-        &mut self,
-        text: &mut plico_renderer::TextContext,
-        width: u32,
-        height: u32,
-    ) -> Vec<plico_renderer::layout::PlacedNode> {
-        let nodes = plico_renderer::FrameSource::build_frame(&mut self.inner, text, width, height);
-        self.sync_remote_focus_request();
-        self.sync_settings_focus_request();
-        nodes
-    }
-
-    fn paint_scene(
+    fn render_frame(
         &mut self,
         scene: &mut plico_renderer::Scene,
-        nodes: &[plico_renderer::layout::PlacedNode],
         text: &mut plico_renderer::TextContext,
         size: (u32, u32),
         scale: f64,
-    ) {
-        plico_renderer::FrameSource::paint_scene(&mut self.inner, scene, nodes, text, size, scale);
+    ) -> Result<(usize, f64, f64), plico_renderer::FrameSourceError> {
+        self.render_logical_frame(scene, text, (size.0 as f32, size.1 as f32), scale)
     }
-
+    fn render_logical_frame(
+        &mut self,
+        scene: &mut plico_renderer::Scene,
+        text: &mut plico_renderer::TextContext,
+        size: (f32, f32),
+        scale: f64,
+    ) -> Result<(usize, f64, f64), plico_renderer::FrameSourceError> {
+        let result = plico_renderer::FrameSource::render_logical_frame(
+            &mut self.inner,
+            scene,
+            text,
+            size,
+            scale,
+        )?;
+        self.sync_remote_focus_request();
+        self.sync_settings_focus_request();
+        // The Tree input owns its selection. Apply it once, after autofocus
+        // has mounted the rename field and published its document revision.
+        if self.inner.view().select_device_name && self.inner.view().device_rename_had_focus {
+            let snapshot = self.inner.semantics();
+            if let Some(target) = snapshot.focus
+                && let Some(document) = snapshot.input_text.get(&target)
+                && self.inner.handle_semantic_action(
+                    plico_renderer::SemanticAction::SetTextSelection {
+                        target,
+                        revision: document.revision,
+                        selection: [0, self.inner.view().device_name_buffer.chars().count()],
+                    },
+                )
+            {
+                self.inner.view_mut().select_device_name = false;
+            }
+        }
+        Ok(result)
+    }
     fn close_requested(&mut self) -> bool {
-        self.inner.source.update(Application::request_close_to_tray)
+        self.inner.request_rebuild();
+        self.inner.view_mut().request_close_to_tray()
     }
 
     fn handle_event(&mut self, event: plico_renderer::UiEvent) -> plico_renderer::EventResponse {
@@ -823,16 +827,15 @@ impl plico_renderer::FrameSource for CloseAwareSurfaceSource {
             self.release_remote_keyboard_override();
         }
         if let plico_renderer::UiEvent::WindowMetrics(metrics) = &event {
-            let requested = self.inner.source.view().fullscreen;
-            if reconcile_native_fullscreen(
-                requested,
-                metrics.fullscreen,
-                &mut self.native_fullscreen_seen,
-            ) {
-                // The OS has already left fullscreen, so only reconcile the UI
-                // state. Queueing another native command would race a new entry.
-                self.inner.source.update(|app| app.fullscreen = false);
+            if metrics.occluded && !self.inner.view().window_video_hidden {
+                // The surface may own native focus even without an override.
+                self.remote_keyboard_override = false;
+                self.widget.borrow_mut().focus_changed(false);
+                self.auxiliary_tab_pressed = None;
             }
+            self.inner.update(|app| {
+                app.observe_window_state(metrics.fullscreen, metrics.occluded);
+            });
         }
         if let plico_renderer::UiEvent::Pointer(pointer) = &event {
             use plico_renderer::{PointerButton, PointerPhase};
@@ -846,7 +849,7 @@ impl plico_renderer::FrameSource for CloseAwareSurfaceSource {
                 PointerPhase::Up if pointer.button == Some(PointerButton::Auxiliary) => {
                     if let Some(pressed) = self.auxiliary_tab_pressed.take() {
                         if self.tab_at(pointer.position) == Some(pressed) {
-                            self.inner.source.update(|app| app.close_tab(pressed));
+                            self.inner.update(|app| app.close_tab(pressed));
                         }
                         return plico_renderer::EventResponse::handled();
                     }
@@ -866,22 +869,40 @@ impl plico_renderer::FrameSource for CloseAwareSurfaceSource {
                     | plico_renderer::UiEvent::Ime(_)
             )
         {
-            let result = self.inner.widget.handle_event(&event);
+            let result = self.widget.borrow_mut().handle_event(&event);
             let fallback = !result.is_handled()
-                && !self.inner.widget.accepts_text_input()
+                && !self.widget.borrow().accepts_text_input()
                 && matches!(&event, plico_renderer::UiEvent::Key(key)
                     if key.phase == plico_renderer::KeyPhase::Down
                         && !key.synthetic
-                        && self.inner.source.update(|app| app.on_unhandled_key(key)));
+                        && self.inner.view_mut().on_unhandled_key(key));
+            if fallback {
+                self.inner.request_rebuild();
+            }
             return plico_renderer::EventResponse {
                 handled: result.is_handled() || fallback,
                 request_redraw: result.requests_redraw() || fallback,
                 consume_key_text: result.consumes_key_text() || fallback,
-                text_input: Some(self.inner.widget.accepts_text_input()),
+                text_input: Some(self.widget.borrow().accepts_text_input()),
                 clipboard: result.clipboard_request().cloned(),
+                ..Default::default()
             };
         }
-        let response = plico_renderer::FrameSource::handle_event(&mut self.inner, event);
+        // Reading Ui::pointer_position does not subscribe the view to pointer motion.
+        let mut reveal_changed = false;
+        if let plico_renderer::UiEvent::Pointer(pointer) = &event {
+            use plico_renderer::PointerPhase;
+            let at_top = !matches!(pointer.phase, PointerPhase::Leave | PointerPhase::Cancel)
+                && (0.0..=TOP_REVEAL_REGION).contains(&pointer.position.y);
+            reveal_changed =
+                at_top != self.pointer_at_top && immersive_remote_visible(self.inner.view());
+            self.pointer_at_top = at_top;
+        }
+        let mut response = plico_renderer::FrameSource::handle_event(&mut self.inner, event);
+        if reveal_changed {
+            self.inner.request_rebuild();
+            response.request_redraw = true;
+        }
         self.sync_remote_focus_request();
         self.sync_settings_focus_request();
         response
@@ -889,6 +910,28 @@ impl plico_renderer::FrameSource for CloseAwareSurfaceSource {
 
     fn ime_state(&self) -> Option<plico_renderer::ImeState> {
         plico_renderer::FrameSource::ime_state(&self.inner)
+    }
+
+    fn ime_query_text(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<plico::ImeRangeResult<String>> {
+        self.inner.ime_query_text(range)
+    }
+
+    fn ime_query_bounds(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<plico::ImeRangeResult<[f64; 4]>> {
+        self.inner.ime_query_bounds(range)
+    }
+
+    fn ime_character_index_for_point(&self, point: plico_renderer::Point) -> Option<usize> {
+        self.inner.ime_character_index_for_point(point)
+    }
+
+    fn take_accessibility_announcements(&mut self) -> Vec<String> {
+        self.inner.take_accessibility_announcements()
     }
 
     fn set_semantics_enabled(&mut self, enabled: bool) {
@@ -1220,6 +1263,8 @@ impl Default for Application {
         #[cfg(target_os = "macos")]
         let (uninstall_tx, uninstall_rx) = std::sync::mpsc::channel();
         Self {
+            surface: None,
+            effects: EffectQueue::default(),
             mode: AppMode::Host,
             code: String::new(),
             pairing: String::new(),
@@ -1230,7 +1275,8 @@ impl Default for Application {
             saved_devices: Vec::new(),
             device_query: String::new(),
             editing_device: None,
-            device_name_buffer: TextBuffer::new(),
+            device_name_buffer: String::new(),
+            select_device_name: false,
             device_rename_had_focus: false,
             removed_device: None,
             device_error: None,
@@ -1261,15 +1307,17 @@ impl Default for Application {
             sessions_open: false,
             connection_open: false,
             fullscreen: false,
-            to_host_confirm: ModalState::default(),
+            native_fullscreen_seen: false,
+            window_video_hidden: false,
+            to_host_confirm: false,
             to_host_session_count: 0,
             close_after_host_switch: false,
-            host_command_confirm: ModalState::default(),
+            host_command_confirm: false,
             pending_host_command: None,
             #[cfg(target_os = "macos")]
-            uninstall_confirm: ModalState::default(),
+            uninstall_confirm: false,
             #[cfg(target_os = "macos")]
-            uninstall_done: ModalState::default(),
+            uninstall_done: false,
             #[cfg(target_os = "macos")]
             uninstall_available: false,
             #[cfg(target_os = "macos")]
@@ -1379,6 +1427,22 @@ impl Application {
             app.start_connection();
         }
         app
+    }
+
+    fn set_window_video_hidden(&self, hidden: bool) {
+        if self
+            .controller_hub
+            .as_ref()
+            .is_some_and(|hub| hub.set_window_hidden(hidden))
+        {
+            for backend in self
+                .controller_backend
+                .iter()
+                .chain(self.controller_tabs.iter().map(|tab| &tab.backend))
+            {
+                backend.refresh_video_settings(!hidden);
+            }
+        }
     }
 
     fn take_active_tab(&mut self) -> Option<ControllerTab> {
@@ -2154,6 +2218,19 @@ impl Application {
         }
     }
 
+    fn observe_window_state(&mut self, fullscreen: bool, hidden: bool) {
+        self.window_video_hidden = hidden;
+        self.set_window_video_hidden(hidden);
+        if reconcile_native_fullscreen(
+            self.fullscreen,
+            fullscreen,
+            &mut self.native_fullscreen_seen,
+        ) {
+            self.fullscreen = false;
+            self.close_session_panel();
+        }
+    }
+
     fn toggle_fullscreen(&mut self) {
         self.fullscreen = !self.fullscreen;
         self.server_panel_open = false;
@@ -2168,6 +2245,16 @@ impl Application {
             .push_back(HostAction::Window(WindowCommand::SetFullscreen(
                 self.fullscreen,
             )));
+    }
+
+    fn can_focus_remote_desktop(&self) -> bool {
+        !self.window_video_hidden
+            && !self.terminal.borrow().shown
+            && self.mode == AppMode::Controller
+            && !self.settings_open
+            && !self.grid_open
+            && self.session == SessionState::Connected
+            && self.remote.phase == RemotePhase::Connected
     }
 
     fn request_remote_focus(&mut self) {
@@ -2358,8 +2445,8 @@ impl Application {
         let Some(device) = self.saved_devices.iter().find(|device| device.code == code) else {
             return;
         };
-        self.device_name_buffer.set(device_title(device).into());
-        self.device_name_buffer.edit(InputEdit::SelectAll);
+        self.device_name_buffer = device_title(device);
+        self.select_device_name = true;
         self.editing_device = Some(code.to_owned());
         // Native autofocus is applied after this view pass. Wait until the
         // editor has actually owned focus before treating an unfocused pass
@@ -2371,6 +2458,7 @@ impl Application {
     fn cancel_device_rename(&mut self) {
         self.editing_device = None;
         self.device_name_buffer.clear();
+        self.select_device_name = false;
         self.device_rename_had_focus = false;
     }
 
@@ -2390,7 +2478,7 @@ impl Application {
             self.cancel_device_rename();
             return;
         }
-        let name = self.device_name_buffer.text().unwrap_or_default();
+        let name = self.device_name_buffer.clone();
         let devices = renamed_devices(&self.saved_devices, &code, &name);
         if self.save_device_list(devices) {
             self.cancel_device_rename();
@@ -2700,14 +2788,14 @@ impl Application {
 
     fn open_host_command_confirmation(&mut self, command: HostDestructiveAction) {
         self.pending_host_command = Some(command);
-        self.host_command_confirm.open();
+        self.host_command_confirm = true;
     }
 
     fn execute_host_command(&mut self) {
         let Some(command) = self.pending_host_command.take() else {
             return;
         };
-        self.host_command_confirm.close();
+        self.host_command_confirm = false;
         let Some(host) = &self.host_backend else {
             return;
         };
@@ -2744,14 +2832,14 @@ impl Application {
         if !self.uninstall_available || self.uninstall_pending {
             return;
         }
-        self.uninstall_confirm.open();
+        self.uninstall_confirm = true;
         self.pending_host_actions
             .push_back(HostAction::Window(WindowCommand::Show));
     }
 
     #[cfg(target_os = "macos")]
     fn begin_uninstall(&mut self) {
-        self.uninstall_confirm.close();
+        self.uninstall_confirm = false;
         let Some(plan) = macos_uninstall::Plan::current(self.details.config_path.as_deref()) else {
             self.uninstall_available = false;
             return;
@@ -2790,6 +2878,7 @@ impl Application {
 
     fn handle_desktop_event(&mut self, event: DesktopEvent) -> bool {
         match event {
+            DesktopEvent::Session(_) => false,
             DesktopEvent::Menu { id, .. } => match id.as_str() {
                 "to_host" => {
                     self.request_mode(AppMode::Host);
@@ -2969,13 +3058,13 @@ impl Application {
             let sessions = self.active_controller_session_count();
             if sessions > 0 {
                 self.to_host_session_count = sessions;
-                self.to_host_confirm.open();
+                self.to_host_confirm = true;
                 return;
             }
             self.switch_to_host();
             return;
         }
-        self.to_host_confirm.close();
+        self.to_host_confirm = false;
         self.to_host_session_count = 0;
         self.set_mode(mode);
     }
@@ -2995,7 +3084,7 @@ impl Application {
         if sessions > 0 {
             self.close_after_host_switch = true;
             self.to_host_session_count = sessions;
-            self.to_host_confirm.open();
+            self.to_host_confirm = true;
             return true;
         }
         self.switch_to_host();
@@ -3013,12 +3102,12 @@ impl Application {
 
     fn cancel_switch_to_host(&mut self) {
         self.close_after_host_switch = false;
-        self.to_host_confirm.close();
+        self.to_host_confirm = false;
         self.to_host_session_count = 0;
     }
 
     fn switch_to_host(&mut self) {
-        self.to_host_confirm.close();
+        self.to_host_confirm = false;
         self.to_host_session_count = 0;
         self.close_grid();
         for tab in self.controller_tabs.drain(..) {
@@ -3053,16 +3142,16 @@ impl Application {
     }
 }
 
-impl plico_dev::App for Application {
+impl Application {
     fn theme(&self) -> Theme {
         self.appearance.theme()
     }
 
     #[component]
     #[rustfmt::skip]
-    fn show(&mut self, cx: &mut UiContext<'_>) {
+    fn show_content(&mut self, cx: &mut Ui<'_>) {
         let immersive = !self.terminal.borrow().shown && immersive_remote_visible(self);
-        column(cx).width_percent(100.).height_percent(100.).background(Color::Surface) + |cx| {
+        column().width_percent(100.).height_percent(100.).background(Color::Surface).show(cx, |cx| {
             if !immersive {
                 title_bar(cx, self);
             }
@@ -3079,38 +3168,38 @@ impl plico_dev::App for Application {
             } else {
                 home_view(cx, self);
             }
-        };
-        if !immersive && self.app_menu_open {
-            if popover_dismiss_layer(
-                cx,
-                tr!(
-                    self.details.lang,
-                    "点击外部关闭设置菜单",
-                    "Dismiss settings menu by clicking outside"
-                ),
-                f64::from(TITLE_POPOVER_TOP),
-                0.,
-            ) {
-                self.close_app_menu();
+            if !immersive && self.app_menu_open {
+                if popover_dismiss_layer(
+                    cx,
+                    tr!(
+                        self.details.lang,
+                        "点击外部关闭设置菜单",
+                        "Dismiss settings menu by clicking outside"
+                    ),
+                    f64::from(TITLE_POPOVER_TOP),
+                    0.,
+                ) {
+                    self.close_app_menu();
+                }
+                app_menu_panel(cx, self);
             }
-            app_menu_panel(cx, self);
-        }
-        if !immersive && self.server_panel_open {
-            if popover_dismiss_layer(
-                cx,
-                tr!(
-                    self.details.lang,
-                    "点击外部关闭服务器详情",
-                    "Dismiss server details by clicking outside"
-                ),
-                f64::from(TITLE_POPOVER_TOP),
-                0.,
-            ) {
-                self.server_panel_open = false;
-                self.request_remote_focus();
+            if !immersive && self.server_panel_open {
+                if popover_dismiss_layer(
+                    cx,
+                    tr!(
+                        self.details.lang,
+                        "点击外部关闭服务器详情",
+                        "Dismiss server details by clicking outside"
+                    ),
+                    f64::from(TITLE_POPOVER_TOP),
+                    0.,
+                ) {
+                    self.server_panel_open = false;
+                    self.request_remote_focus();
+                }
+                server_status_panel(cx, self);
             }
-            server_status_panel(cx, self);
-        }
+        });
         to_host_confirmation(cx, self);
         host_command_confirmation(cx, self);
         macos_uninstall_confirmation(cx, self);
@@ -3120,7 +3209,7 @@ impl plico_dev::App for Application {
 
 #[component]
 #[rustfmt::skip]
-fn controller_tabs_bar(cx: &mut UiContext, app: &mut Application) {
+fn controller_tabs_bar(cx: &mut Ui, app: &mut Application) {
     let lang = app.details.lang;
     let mut tabs = app.controller_tabs.iter().map(|tab| {
         let label = controller_session_title(&tab.code, &tab.remote, &app.saved_devices, lang);
@@ -3178,22 +3267,22 @@ fn controller_tabs_bar(cx: &mut UiContext, app: &mut Application) {
     );
     let previous_hidden = visible_range.start.checked_sub(1).map(|index| tabs[index].0);
     let next_hidden = (visible_range.end < tabs.len()).then(|| tabs[visible_range.end].0);
-    row(cx).width(0.).grow(1.).min_width(0.).height(32.).gap(6).align(Align::Center) + |cx| {
-        row(cx).width(0.).grow(1.).min_width(0.).gap(4).clip(true) + |cx| {
+    row().width(0.).grow(1.).min_width(0.).height(32.).gap(6.).align(Align::Center).show(cx, |cx| {
+        row().width(0.).grow(1.).min_width(0.).gap(4.).clip(true).show(cx, |cx| {
             if grid_tab_visible
-                && button(cx).text(format!("▦ {session_count}")).height(28.)
+                && button(format!("▦ {session_count}")).height(28.)
                     .aria_label(tr!(lang, format!("多屏总览，{session_count} 台设备"), format!("Device grid, {session_count} devices")))
-                    .primary_if(app.grid_open).clicked()
+                    .primary_if(app.grid_open).show(cx).clicked()
             {
                 toggle_grid = true;
             }
             if let Some(id) = previous_hidden
-                && button(cx).text("‹").height(28.).aria_label(tr!(lang, "显示左侧隐藏标签", "Show previous hidden tab")).clicked()
+                && button("‹").height(28.).aria_label(tr!(lang, "显示左侧隐藏标签", "Show previous hidden tab")).show(cx).clicked()
             {
                 select = Some(id);
             }
             for (id, label, session, phase, code, draft, state) in &tabs[visible_range.clone()] {
-                cx.keyed(*id, |cx| {
+                row().key(*id).height(28.).gap(4.).align(Align::Center).show(cx, |cx| {
                     let prefix = session_tab_prefix(*session, *phase);
                     let interaction = draggable_tab(
                         cx,
@@ -3213,28 +3302,29 @@ fn controller_tabs_bar(cx: &mut UiContext, app: &mut Application) {
                         select = Some(*id);
                     }
                     if (tab_count > 1 || !*draft)
-                        && button(cx).text("×").height(28.)
-                            .aria_label(session_tab_close_accessibility_label(label, code, *draft, lang)).clicked()
+                        && button("×").height(28.)
+                            .aria_label(session_tab_close_accessibility_label(label, code, *draft, lang)).show(cx).clicked()
                     {
                         close = Some(*id);
                     }
                 });
             }
             if let Some(id) = next_hidden
-                && button(cx).text("›").height(28.).aria_label(tr!(lang, "显示右侧隐藏标签", "Show next hidden tab")).clicked()
+                && button("›").height(28.).aria_label(tr!(lang, "显示右侧隐藏标签", "Show next hidden tab")).show(cx).clicked()
             {
                 select = Some(id);
             }
-            if button(cx).text("＋").height(28.)
-                .aria_label(tr!(lang, "新建连接（Ctrl+T）", "New connection (Ctrl+T)")).clicked() { add = true; }
-        };
+            if button("＋").height(28.)
+                .aria_label(tr!(lang, "新建连接（Ctrl+T）", "New connection (Ctrl+T)")).show(cx).clicked() { add = true; }
+        });
         if movable_tabs.len() > 1 || (tab_count > 1 && !active_is_draft) {
-            if button(cx).text("←").height(28.).disabled(active_is_draft || active_position == 0).aria_label(tr!(lang, "向左移动当前标签", "Move current tab left")).clicked() { move_active = -1; }
-            if button(cx).text("→").height(28.).disabled(active_is_draft || active_position + 1 >= movable_tabs.len()).aria_label(tr!(lang, "向右移动当前标签", "Move current tab right")).clicked() { move_active = 1; }
+            if button("←").height(28.).disabled(active_is_draft || active_position == 0).aria_label(tr!(lang, "向左移动当前标签", "Move current tab left")).show(cx).clicked() { move_active = -1; }
+            if button("→").height(28.).disabled(active_is_draft || active_position + 1 >= movable_tabs.len()).aria_label(tr!(lang, "向右移动当前标签", "Move current tab right")).show(cx).clicked() { move_active = 1; }
         }
-        if !app.closed_tabs.is_empty() && button(cx).text(tr!(lang, "重开", "Reopen")).height(28.)
-            .aria_label(tr!(lang, "重新打开最近关闭的连接（Ctrl+Shift+T）", "Reopen the last closed connection (Ctrl+Shift+T)")).clicked() { reopen = true; }
-    };
+        if !app.closed_tabs.is_empty() && button(tr!(lang, "重开", "Reopen")).height(28.)
+            .aria_label(tr!(lang, "重新打开最近关闭的连接（Ctrl+Shift+T）", "Reopen the last closed connection (Ctrl+Shift+T)")).show(cx).clicked() { reopen = true; }
+    });
+    if move_active != 0 || select.is_some() { cx.request_rebuild(); }
     if let Some(id) = close {
         app.close_tab(id);
     } else if move_active != 0 {
@@ -3272,31 +3362,46 @@ fn tab_strip_window(
 }
 
 fn draggable_tab(
-    cx: &mut UiContext<'_>,
+    cx: &mut Ui<'_>,
     label: String,
     accessibility_label: String,
     selected: bool,
     draggable: bool,
 ) -> TabInteraction {
-    let mut move_direction = 0;
-    let mut suppress_click = false;
-    let mut press_started = false;
-    let response = button(cx)
-        .aria_label(accessibility_label)
+    let response = drag_area(accessibility_label)
+        .activate_on_click()
+        .width(128.)
         .height(28.)
         .max_width(150.)
-        .primary_if(selected)
-        .children(|cx| {
-            text(cx, label).ellipsis(true);
-            let state = cx.state(TabDragState::default);
-            let mut next = state.get();
-            (move_direction, suppress_click, press_started) =
-                next.sample(cx.pressed(), cx.pointer_position(), draggable);
-            state.set(next);
+        .padding_x(10.)
+        .center()
+        .radius(8.)
+        .background(if selected {
+            Color::Accent
+        } else {
+            Color::Control
         })
-        .response;
+        .show(cx, |cx| {
+            text(label)
+                .font_size(12.)
+                .ellipsis(true)
+                .color(if selected {
+                    Color::OnAccent
+                } else {
+                    Color::Foreground
+                })
+                .show(cx);
+        });
+    let (move_direction, suppress_click, press_started) =
+        cx.local(TabDragState::default, |state, cx| {
+            state.sample(
+                response.pressed,
+                cx.pointer_position().map(|p| (p.x, p.y)),
+                draggable,
+            )
+        });
     TabInteraction {
-        clicked: response.clicked() && !suppress_click,
+        clicked: (response.clicked || response.ended == Some(DragEnd::Released)) && !suppress_click,
         press_started,
         move_direction,
     }
@@ -3304,8 +3409,8 @@ fn draggable_tab(
 
 #[component]
 #[rustfmt::skip]
-fn controller_grid_view(cx: &mut UiContext, app: &mut Application) {
-    let bar = appearance::chrome(cx.theme());
+fn controller_grid_view(cx: &mut Ui, app: &mut Application) {
+    let bar = appearance::chrome(*cx.theme());
     let lang = app.details.lang;
     let mut sessions = app.controller_tabs.iter().filter(|tab| !tab.code.is_empty()).map(|tab| {
         (tab.id, grid_session_label(&tab.code, &tab.remote, tab.session, lang))
@@ -3317,14 +3422,15 @@ fn controller_grid_view(cx: &mut UiContext, app: &mut Application) {
     let count = sessions.len();
     let compact = cx.viewport_width() < 800.;
     let mut action = None;
-    row(cx).height(42.).shrink(0.).padding_x(if compact { 12 } else { 18 }).align(Align::Center).gap(10).background(bar) + |cx| {
-        text(cx, tr!(lang, format!("{count} 台设备"), format!("{count} devices"))).font_size(12).weight(680);
-        text(cx, tr!(lang, "点击画面进入控制", "Select a screen to control it")).font_size(10).color(Color::Muted);
-    };
-    column(cx).key("video").width_percent(100.).height(0.).grow(1.).min_height(320.)
-        .padding(10).background(Color::Panel).clip(true).position(Position::Relative) + |cx| {
+    row().height(42.).shrink(0.).padding_x(if compact { 12. } else { 18. }).align(Align::Center).gap(10.).background(bar).show(cx, |cx| {
+        text(tr!(lang, format!("{count} 台设备"), format!("{count} devices"))).font_size(12.).weight(680).show(cx);
+        text(tr!(lang, "点击画面进入控制", "Select a screen to control it")).font_size(10.).color(Color::Muted).show(cx);
+    });
+    column().key("video").width_percent(100.).height(0.).grow(1.).min_height(320.)
+        .padding(10.).background(Color::Panel).clip(true).position(Position::Relative).show(cx, |cx| {
+        if let Some(surface) = &app.surface { hosted(surface).width_full().height_full().show(cx); }
         action = grid_action_overlay(cx, &sessions, lang);
-    };
+    });
     if let Some(action) = action {
         app.apply_grid_action(action);
     }
@@ -3341,37 +3447,36 @@ fn grid_column_count(total: usize) -> usize {
 
 #[component]
 #[rustfmt::skip]
-fn grid_action_overlay(cx: &mut UiContext, sessions: &[(u64, String)], lang: Lang) -> Option<remote::GridAction> {
+fn grid_action_overlay(cx: &mut Ui, sessions: &[(u64, String)], lang: Lang) -> Option<remote::GridAction> {
     let mut action = None;
     let columns = grid_column_count(sessions.len() + 1);
-    column(cx).absolute(0., 0.).width_percent(100.).height_percent(100.)
-        .display(Display::Grid).grid_columns(vec![Track::Fr(1.); columns])
-        .grid_auto_rows([Track::Fr(1.)]).gap(10) + |cx| {
+    grid().absolute(0., 0.).width_percent(100.).height_percent(100.).grid_columns(vec![Track::Fr(1.); columns])
+        .grid_auto_rows([Track::Fr(1.)]).gap(10.).show(cx, |cx| {
         for (id, label) in sessions {
             cx.keyed(*id, |cx| {
-                column(cx).width_percent(100.).height_percent(100.).position(Position::Relative)
-                    .radius(8.).focus_within_border(2., Color::AccentHover) + |cx| {
+                column().width_percent(100.).height_percent(100.).position(Position::Relative)
+                    .radius(8.).show(cx, |cx| {
                     let open = tr!(lang, format!("打开 {label}"), format!("Open {label}"));
-                    if button_base(cx, open).width_percent(100.).height_percent(100.)
-                        .children(|_cx| {}).response.clicked() {
+                    if button_base(open).width_percent(100.).height_percent(100.)
+                        .show_children(cx, |_cx| {}).response.clicked() {
                         action = Some(remote::GridAction::Select(*id));
                     }
                     let close = tr!(lang, format!("断开 {label}"), format!("Disconnect {label}"));
-                    if button_base(cx, close).position(Position::Absolute).inset_right(0.).inset_bottom(0.)
-                        .width(36.).height(28.).children(|_cx| {}).response.clicked() {
+                    if button_base(close).absolute_bottom_right(0.,0.)
+                        .width(36.).height(28.).show_children(cx, |_cx| {}).response.clicked() {
                         action = Some(remote::GridAction::Close(*id));
                     }
-                };
+                });
             });
         }
-        column(cx).width_percent(100.).height_percent(100.).radius(8.)
-            .focus_within_border(2., Color::AccentHover) + |cx| {
-            if button_base(cx, tr!(lang, "添加设备", "Add device"))
-                .width_percent(100.).height_percent(100.).children(|_cx| {}).response.clicked() {
+        column().width_percent(100.).height_percent(100.).radius(8.)
+            .show(cx, |cx| {
+            if button_base(tr!(lang, "添加设备", "Add device"))
+                .width_percent(100.).height_percent(100.).show_children(cx, |_cx| {}).response.clicked() {
                 action = Some(remote::GridAction::Add);
             }
-        };
-    };
+        });
+    });
     action
 }
 
@@ -3380,22 +3485,22 @@ const TITLE_POPOVER_TOP: f32 = TITLE_BAR_HEIGHT + 4.;
 
 #[component]
 #[rustfmt::skip]
-fn title_bar(cx: &mut UiContext, app: &mut Application) {
-    let bar = appearance::chrome(cx.theme());
+fn title_bar(cx: &mut Ui, app: &mut Application) {
+    let bar = appearance::chrome(*cx.theme());
     let lang = app.details.lang;
     let session_visible = controller_workspace_visible(&app.code, app.session, &app.remote);
     let terminal_shown = app.terminal.borrow().shown;
     let home_active = !app.settings_open && !app.grid_open && !session_visible && !terminal_shown;
-    row(cx).height(TITLE_BAR_HEIGHT).shrink(0.).padding_x(8).align(Align::Center).gap(10)
-        .background(bar).border(1., Color::Border) + |cx| {
+    row().height(TITLE_BAR_HEIGHT).shrink(0.).padding_x(8.).align(Align::Center).gap(10.)
+        .background(bar).border(1., Color::Border).show(cx, |cx| {
         let has_sessions = session_visible || !app.controller_tabs.is_empty();
-        if button_base(cx, tr!(lang, "主页", "Home")).height(30.).padding_x(9).radius(8.).selected(home_active)
+        if button_base(tr!(lang, "主页", "Home")).height(30.).padding_x(9.).radius(8.).selected(home_active)
             .background(if home_active { Color::Panel } else { bar }).hover_background(Color::Control)
-            .children(|cx| {
-                row(cx).align(Align::Center).gap(7) + |cx| {
-                    svg(cx, &LOGO).size(16., 16.);
-                    text(cx, if has_sessions { tr!(lang, "主页", "Home") } else { "Airhand" }).font_size(12).weight(650);
-                };
+            .show_children(cx, |cx| {
+                row().align(Align::Center).gap(7.).show(cx, |cx| {
+                    svg(&LOGO).size(16., 16.).show(cx);
+                    text(if has_sessions { tr!(lang, "主页", "Home") } else { "Airhand" }).font_size(12.).weight(650).show(cx);
+                });
             }).response.clicked() {
             app.close_grid();
             app.terminal.borrow_mut().shown = false;
@@ -3412,42 +3517,42 @@ fn title_bar(cx: &mut UiContext, app: &mut Application) {
             let capacity = ((cx.viewport_width() * 0.45 - 80.) / 142.).floor().max(1.) as usize;
             let selected = terminals.iter().position(|tab| tab.2).unwrap_or_default();
             let visible = tab_strip_window(terminals.len(), selected, capacity);
-            row(cx).gap(4).align(Align::Center) + |cx| {
+            row().gap(4.).align(Align::Center).show(cx, |cx| {
                 if let Some(previous) = visible.start.checked_sub(1)
-                    && button(cx).text("‹").height(28.).aria_label(tr!(lang, "上一个终端", "Previous terminal")).clicked() {
+                    && button("‹").height(28.).aria_label(tr!(lang, "上一个终端", "Previous terminal")).show(cx).clicked() {
                     app.terminal.borrow_mut().select(&terminals[previous].0);
                     cx.request_rebuild();
                 }
                 for (code, label, selected) in &terminals[visible.clone()] {
-                    cx.keyed(code.parse::<u64>().unwrap_or_default(), |cx| {
-                        if button(cx).icon(&TERMINAL_ICON).text(label.as_str()).max_width(112.).height(28.).primary_if(*selected)
-                            .aria_label(tr!(lang, format!("远程终端 · {label}"), format!("Remote terminal · {label}"))).clicked() {
+                    row().key(code).height(28.).gap(4.).align(Align::Center).show(cx, |cx| {
+                        if button(label.as_str()).icon(&TERMINAL_ICON).max_width(112.).height(28.).primary_if(*selected)
+                            .aria_label(tr!(lang, format!("远程终端 · {label}"), format!("Remote terminal · {label}"))).show(cx).clicked() {
                             app.terminal.borrow_mut().select(code);
                             app.server_panel_open = false;
                             cx.request_rebuild();
                         }
-                        if button(cx).text("×").height(28.)
-                            .aria_label(tr!(lang, format!("关闭终端 · {label}"), format!("Close terminal · {label}"))).clicked() {
+                        if button("×").height(28.)
+                            .aria_label(tr!(lang, format!("关闭终端 · {label}"), format!("Close terminal · {label}"))).show(cx).clicked() {
                             app.terminal.borrow_mut().close(code);
                             cx.request_rebuild();
                         }
                     });
                 }
                 if let Some((code, _, _)) = terminals.get(visible.end)
-                    && button(cx).text("›").height(28.).aria_label(tr!(lang, "下一个终端", "Next terminal")).clicked() {
+                    && button("›").height(28.).aria_label(tr!(lang, "下一个终端", "Next terminal")).show(cx).clicked() {
                     app.terminal.borrow_mut().select(code);
                     cx.request_rebuild();
                 }
-            };
+            });
         }
         if !app.settings_open && (app.grid_open || session_visible || !app.controller_tabs.is_empty() || !app.closed_tabs.is_empty()) {
             controller_tabs_bar(cx, app);
         } else {
-            row(cx).grow(1.).end();
+            row().grow(1.).show(cx, |_| {});
         }
-        row(cx).shrink(0.).justify(Justify::End).align(Align::Center).gap(8) + |cx| {
+        row().shrink(0.).justify(Justify::End).align(Align::Center).gap(8.).show(cx, |cx| {
             if app.settings_open {
-                if button(cx).text(tr!(lang, "返回", "Back")).height(32.).primary().clicked() {
+                if button(tr!(lang, "返回", "Back")).height(32.).primary().show(cx).clicked() {
                     app.settings_open = false;
                     app.config_path_copy_expires_at = None;
                     if app.mode == AppMode::Controller
@@ -3461,22 +3566,22 @@ fn title_bar(cx: &mut UiContext, app: &mut Application) {
                 }
             } else if app.grid_open {
                 server_status_button(cx, app, lang);
-                if button(cx).text(tr!(lang, "返回当前设备", "Back to current")).height(32.).clicked() {
+                if button(tr!(lang, "返回当前设备", "Back to current")).height(32.).show(cx).clicked() {
                     app.close_grid();
                 }
             } else {
                 server_status_button(cx, app, lang);
                 settings_disclosure_button(cx, app, lang);
             }
-        };
-    };
+        });
+    });
 }
 
 #[component]
-fn settings_disclosure_button(cx: &mut UiContext, app: &mut Application, lang: Lang) {
-    let bar = appearance::chrome(cx.theme());
-    let response = button_base(cx, tr!(lang, "设置", "Settings"))
-        .expanded(app.app_menu_open)
+fn settings_disclosure_button(cx: &mut Ui, app: &mut Application, lang: Lang) {
+    let bar = appearance::chrome(*cx.theme());
+    let response = button_base(tr!(lang, "设置", "Settings"))
+        .aria_expanded(app.app_menu_open)
         .height(32.)
         .width(32.)
         .radius(8.)
@@ -3486,16 +3591,17 @@ fn settings_disclosure_button(cx: &mut UiContext, app: &mut Application, lang: L
         } else {
             bar
         })
-        .children(|cx| {
-            row(cx)
+        .show_children(cx, |cx| {
+            row()
                 .width_percent(100.)
                 .height_percent(100.)
                 .align(Align::Center)
                 .justify(Justify::Center)
-                .children(|cx| {
-                    svg(cx, &SETTINGS_ICON)
+                .show(cx, |cx| {
+                    svg(&SETTINGS_ICON)
                         .size(17., 17.)
-                        .color(Color::Foreground);
+                        .color(Color::Foreground)
+                        .show(cx);
                 });
         })
         .response;
@@ -3513,53 +3619,52 @@ fn settings_disclosure_button(cx: &mut UiContext, app: &mut Application, lang: L
 
 #[component]
 #[rustfmt::skip]
-fn app_menu_panel(cx: &mut UiContext, app: &mut Application) {
+fn app_menu_panel(cx: &mut Ui, app: &mut Application) {
     let lang = app.details.lang;
     let width = (cx.viewport_width() - 32.).min(390.);
     let max_height = (cx.viewport_size()[1] - 70.).max(220.);
     let mut open_full_settings = false;
     let mut switch_to_host = false;
-    column(cx).position(Position::Absolute).inset_top(TITLE_POPOVER_TOP).inset_right(8.)
-        .width(width).max_height(max_height).scroll_y(true)
-        .padding(14).gap(11).radius(16.).background(Color::Panel).border(1., Color::Border)
-        .elevation(Elevation::PANEL) + |cx| {
-        row(cx).align(Align::Center).gap(11) + |cx| {
-            svg(cx, &LOGO).size(34., 34.);
-            column(cx).width(0.).grow(1.).gap(2) + |cx| {
-                text(cx, "Airhand").font_size(15).weight(730);
-                text(cx, tr!(lang,
+    scroll().fit_content().absolute_right(8.,TITLE_POPOVER_TOP).width(width).max_height(max_height)
+        .padding(14.).gap(11.).radius(16.).background(Color::Panel).border(1., Color::Border)
+        .elevation(Elevation::PANEL).show(cx, |cx| {
+        column().width_full().gap(11.).show(cx, |cx| {
+        row().align(Align::Center).gap(11.).show(cx, |cx| {
+            svg(&LOGO).size(34., 34.).show(cx);
+            column().width(0.).grow(1.).gap(2.).show(cx, |cx| {
+                text("Airhand").font_size(15.).weight(730).show(cx);
+                column().width_percent(100.).show(cx, |cx| text(tr!(lang,
                     format!("版本 {}", if app.details.version.is_empty() { "—" } else { app.details.version.as_str() }),
                     format!("Version {}", if app.details.version.is_empty() { "—" } else { app.details.version.as_str() })
-                )).width_percent(100.).font_size(9).color(Color::Muted).ellipsis(true);
-            };
-        };
+                )).font_size(9.).color(Color::Muted).ellipsis(true).show(cx));
+            });
+        });
 
-        column(cx).padding(11).gap(8).radius(11.).background(Color::Surface).border(1., Color::Border) + |cx| {
-            row(cx).align(Align::Center).gap(10) + |cx| {
-                text(cx, tr!(lang, "设备名称", "Device name")).font_size(10).color(Color::Muted);
-                text(cx, if app.details.hostname.is_empty() { tr!(lang, "本机", "This computer") } else { app.details.hostname.as_str() })
-                    .width(0.).grow(1.).font_size(10).weight(650).ellipsis(true);
-            };
-            row(cx).align(Align::Center).gap(8) + |cx| {
-                text(cx, tr!(lang, "界面语言", "Language")).font_size(10).color(Color::Muted).grow(1.);
-                if button(cx).text("中文").height(28.).primary_if(lang == Lang::Zh).clicked() { app.set_language(Lang::Zh); }
-                if button(cx).text("EN").height(28.).primary_if(lang == Lang::En).clicked() { app.set_language(Lang::En); }
-            };
+        column().padding(11.).gap(8.).radius(11.).background(Color::Surface).border(1., Color::Border).show(cx, |cx| {
+            row().align(Align::Center).gap(10.).show(cx, |cx| {
+                text(tr!(lang, "设备名称", "Device name")).font_size(10.).color(Color::Muted).show(cx);
+                column().width(0.).grow(1.).show(cx, |cx| text(if app.details.hostname.is_empty() { tr!(lang, "本机", "This computer") } else { app.details.hostname.as_str() }).font_size(10.).weight(650).ellipsis(true).show(cx));
+            });
+            row().align(Align::Center).gap(8.).show(cx, |cx| {
+                text(tr!(lang, "界面语言", "Language")).font_size(10.).color(Color::Muted).grow(1.).show(cx);
+                if button("中文").height(28.).primary_if(lang == Lang::Zh).show(cx).clicked() { app.set_language(Lang::Zh); }
+                if button("EN").height(28.).primary_if(lang == Lang::En).show(cx).clicked() { app.set_language(Lang::En); }
+            });
             if let Some(path) = app.details.config_path.as_ref() {
                 let mut copy_path = false;
-                row(cx).align(Align::Center).gap(8) + |cx| {
-                    text(cx, tr!(lang, "配置文件", "Config file")).font_size(10).color(Color::Muted).grow(1.);
-                    if button(cx).text(if app.config_path_copy_active() { tr!(lang, "已复制", "Copied") } else { tr!(lang, "复制路径", "Copy path") })
-                        .height(28.).clicked() {
+                row().align(Align::Center).gap(8.).show(cx, |cx| {
+                    text(tr!(lang, "配置文件", "Config file")).font_size(10.).color(Color::Muted).grow(1.).show(cx);
+                    if button(if app.config_path_copy_active() { tr!(lang, "已复制", "Copied") } else { tr!(lang, "复制路径", "Copy path") })
+                        .height(28.).show(cx).clicked() {
                         copy_path = true;
                     }
-                };
-                text(cx, path.as_str()).width_percent(100.).font_size(9).color(Color::Muted).ellipsis(true);
+                });
+                column().width_percent(100.).show(cx, |cx| text(path.as_str()).font_size(9.).color(Color::Muted).ellipsis(true).show(cx));
                 if copy_path {
                     app.copy_config_path();
                 }
             }
-        };
+        });
 
         if app.mode == AppMode::Controller {
             let switch_label = tr!(lang, "切换为被控端", "Switch to host");
@@ -3567,17 +3672,17 @@ fn app_menu_panel(cx: &mut UiContext, app: &mut Application) {
                 "关闭控制台，让这台电脑可以被别人控制",
                 "Close the console and let others control this computer"
             );
-            if button_base(cx, tr!(lang,
+            if button_base(tr!(lang,
                     "切换为被控端；活动会话会先确认",
                     "Switch to host; active sessions require confirmation"
                 ))
-                .width_percent(100.).min_height(52.).padding_x(12).padding_y(8)
+                .width_percent(100.).min_height(52.).padding_x(12.).padding_y(8.)
                 .radius(10.).background(Color::Control)
-                .children(|cx| {
-                    column(cx).width_percent(100.).gap(2) + |cx| {
-                        text(cx, switch_label).font_size(11).weight(650);
-                        text(cx, switch_hint).width_percent(100.).font_size(9).color(Color::Muted);
-                    };
+                .show_children(cx, |cx| {
+                    column().width_percent(100.).gap(2.).show(cx, |cx| {
+                        text(switch_label).font_size(11.).weight(650).show(cx);
+                        column().width_percent(100.).show(cx, |cx| text(switch_hint).font_size(9.).color(Color::Muted).show(cx));
+                    });
                 }).response.clicked() {
                 switch_to_host = true;
             }
@@ -3586,35 +3691,36 @@ fn app_menu_panel(cx: &mut UiContext, app: &mut Application) {
                 "没有在操作远程电脑时可用",
                 "Available when you're not controlling a remote computer"
             );
-            if button_base(cx, shortcuts_label)
-                .expanded(app.app_menu_shortcuts_open).width_percent(100.).min_height(52.)
-                .padding_x(12).padding_y(8).radius(10.).background(Color::Control)
-                .children(|cx| {
-                    column(cx).width_percent(100.).gap(2) + |cx| {
-                        text(cx, shortcuts_label).font_size(11).weight(650);
-                        text(cx, shortcuts_hint).width_percent(100.).font_size(9).color(Color::Muted);
-                    };
+            if button_base(shortcuts_label)
+                .aria_expanded(app.app_menu_shortcuts_open).width_percent(100.).min_height(52.)
+                .padding_x(12.).padding_y(8.).radius(10.).background(Color::Control)
+                .show_children(cx, |cx| {
+                    column().width_percent(100.).gap(2.).show(cx, |cx| {
+                        text(shortcuts_label).font_size(11.).weight(650).show(cx);
+                        column().width_percent(100.).show(cx, |cx| text(shortcuts_hint).font_size(9.).color(Color::Muted).show(cx));
+                    });
                 })
                 .response.clicked() {
                 app.app_menu_shortcuts_open = !app.app_menu_shortcuts_open;
             }
             if app.app_menu_shortcuts_open {
-                column(cx).padding_x(8).gap(5) + |cx| {
+                column().padding_x(8.).gap(5.).show(cx, |cx| {
                     settings_shortcut(cx, "Ctrl + T", tr!(lang, "新建连接", "New connection"));
                     settings_shortcut(cx, "Ctrl + W", tr!(lang, "关闭当前标签", "Close current tab"));
                     settings_shortcut(cx, "Ctrl + Tab", tr!(lang, "切换标签", "Switch tabs"));
                     settings_shortcut(cx, "Ctrl + 1–9", tr!(lang, "切换到第 1~9 个标签", "Go to tab 1–9"));
                     settings_shortcut(cx, "Ctrl + Shift + T", tr!(lang, "重新打开", "Reopen closed"));
-                };
+                });
             }
         }
 
-        if button(cx).text(tr!(lang, "完整设置…", "Full settings…"))
+        if button(tr!(lang, "完整设置…", "Full settings…"))
             .aria_label(tr!(lang, "打开完整设置与关于页面", "Open full Settings & About"))
-            .width_percent(100.).height(34.).primary().clicked() {
+            .width_percent(100.).height(34.).primary().show(cx).clicked() {
             open_full_settings = true;
         }
-    };
+    });
+    });
     if switch_to_host {
         app.app_menu_open = false;
         app.app_menu_shortcuts_open = false;
@@ -3678,7 +3784,7 @@ fn relay_server_presentation(app: &Application, lang: Lang) -> (bool, String, Op
     }
 }
 
-fn server_status_button(cx: &mut UiContext, app: &mut Application, lang: Lang) {
+fn server_status_button(cx: &mut Ui, app: &mut Application, lang: Lang) {
     let (online, status, problem) = relay_server_presentation(app, lang);
     let color = if online {
         Color::Success
@@ -3698,22 +3804,22 @@ fn server_status_button(cx: &mut UiContext, app: &mut Application, lang: Lang) {
         format!("中转服务器详情：{status}"),
         format!("Relay server details: {status}")
     );
-    let response = button_base(cx, label)
+    let response = button_base(label)
         .height(32.)
-        .padding_x(11)
-        .gap(7)
+        .padding_x(11.)
+        .gap(7.)
         .align(Align::Center)
         .radius(16.)
         .background(Color::Panel)
-        .expanded(app.server_panel_open)
-        .children(|cx| {
-            column(cx)
+        .aria_expanded(app.server_panel_open)
+        .show_children(cx, |cx| {
+            column()
                 .width(7.)
                 .height(7.)
                 .radius(4.)
                 .background(color)
-                .end();
-            text(cx, shown).font_size(11).color(Color::Muted);
+                .show(cx, |_| {});
+            text(shown).font_size(11.).color(Color::Muted).show(cx);
         });
     if response.response.clicked() {
         app.server_panel_open = !app.server_panel_open;
@@ -3726,51 +3832,48 @@ fn server_status_button(cx: &mut UiContext, app: &mut Application, lang: Lang) {
 
 #[component]
 #[rustfmt::skip]
-fn server_status_panel(cx: &mut UiContext, app: &mut Application) {
+fn server_status_panel(cx: &mut Ui, app: &mut Application) {
     let lang = app.details.lang;
     let (online, status, problem) = relay_server_presentation(app, lang);
     let color = if online { Color::Success } else if problem.is_some() { Color::Danger } else { Color::Warning };
     let width = (cx.viewport_width() - 32.).min(360.);
     let mut close = false;
     let mut open_settings = false;
-    column(cx).position(Position::Absolute).inset_top(TITLE_POPOVER_TOP).inset_right(8.).width(width)
-        .padding(16).gap(12).radius(16.).background(Color::Panel).border(1., Color::Border)
-        .elevation(Elevation::PANEL) + |cx| {
-        row(cx).align(Align::Center).gap(8) + |cx| {
-            column(cx).width(9.).height(9.).radius(5.).background(color).end();
-            column(cx).width(0.).grow(1.).gap(2) + |cx| {
-                text(cx, tr!(lang, "中转服务器", "Relay server")).font_size(13).weight(700);
-                text(cx, status.as_str()).font_size(10).color(color);
-            };
-            if button(cx).text(tr!(lang, "关闭", "Close"))
+    column().absolute_right(8.,TITLE_POPOVER_TOP).width(width)
+        .padding(16.).gap(12.).radius(16.).background(Color::Panel).border(1., Color::Border)
+        .elevation(Elevation::PANEL).show(cx, |cx| {
+        row().align(Align::Center).gap(8.).show(cx, |cx| {
+            column().width(9.).height(9.).radius(5.).background(color).show(cx, |_| {});
+            column().width(0.).grow(1.).gap(2.).show(cx, |cx| {
+                text(tr!(lang, "中转服务器", "Relay server")).font_size(13.).weight(700).show(cx);
+                text(status.as_str()).font_size(10.).color(color).show(cx);
+            });
+            if button(tr!(lang, "关闭", "Close"))
                 .aria_label(tr!(lang, "关闭服务器详情", "Close server details"))
-                .height(28.).clicked() {
+                .height(28.).show(cx).clicked() {
                 close = true;
             }
-        };
-        column(cx).padding(12).gap(5).radius(10.).background(Color::Surface).border(1., Color::Border) + |cx| {
-            row(cx).align(Align::Center).gap(8) + |cx| {
-                text(cx, tr!(lang, "地址", "Address")).font_size(10).color(Color::Muted).grow(1.);
-                text(cx, if app.details.pinned { tr!(lang, "证书已固定", "Certificate pinned") } else { tr!(lang, "首次连接时记住证书", "Trust on first use") })
-                    .font_size(9).color(if app.details.pinned { Color::Success } else { Color::Warning });
-            };
-            text(cx, if app.details.server.is_empty() { "—" } else { app.details.server.as_str() })
-                .width_percent(100.).font_size(12).weight(630);
-        };
+        });
+        column().padding(12.).gap(5.).radius(10.).background(Color::Surface).border(1., Color::Border).show(cx, |cx| {
+            row().align(Align::Center).gap(8.).show(cx, |cx| {
+                text(tr!(lang, "地址", "Address")).font_size(10.).color(Color::Muted).grow(1.).show(cx);
+                text(if app.details.pinned { tr!(lang, "证书已固定", "Certificate pinned") } else { tr!(lang, "首次连接时记住证书", "Trust on first use") })
+                    .font_size(9.).color(if app.details.pinned { Color::Success } else { Color::Warning }).show(cx);
+            });
+            column().width_percent(100.).show(cx, |cx| text(if app.details.server.is_empty() { "—" } else { app.details.server.as_str() }).font_size(12.).weight(630).show(cx));
+        });
         if let Some(problem) = problem.as_deref() {
-            column(cx).padding(12).gap(4).radius(10.).background(Color::Control).border(1., Color::Danger) + |cx| {
-                text(cx, tr!(lang, "连接问题", "Connection problem")).font_size(10).weight(700).color(Color::Danger);
-                text(cx, problem).width_percent(100.).font_size(10).color(Color::Danger);
-                text(cx, tr!(lang, "Airhand 会自动重试，无需反复点击连接。", "Airhand retries automatically; you don't need to reconnect repeatedly."))
-                    .width_percent(100.).font_size(9).color(Color::Muted);
-            };
+            column().padding(12.).gap(4.).radius(10.).background(Color::Control).border(1., Color::Danger).show(cx, |cx| {
+                text(tr!(lang, "连接问题", "Connection problem")).font_size(10.).weight(700).color(Color::Danger).show(cx);
+                column().width_percent(100.).show(cx, |cx| text(problem).font_size(10.).color(Color::Danger).show(cx));
+                column().width_percent(100.).show(cx, |cx| text(tr!(lang, "Airhand 会自动重试，无需反复点击连接。", "Airhand retries automatically; you don't need to reconnect repeatedly.")).font_size(9.).color(Color::Muted).show(cx));
+            });
         }
-        text(cx, tr!(lang, "Host 与 Controller 使用同一个连接配置和证书信任记录。", "Host and Controller use the same connection settings and certificate trust record."))
-            .width_percent(100.).font_size(10).color(Color::Muted);
-        if button(cx).text(tr!(lang, "查看设置", "Open settings")).height(30.).clicked() {
+        column().width_percent(100.).show(cx, |cx| text(tr!(lang, "Host 与 Controller 使用同一个连接配置和证书信任记录。", "Host and Controller use the same connection settings and certificate trust record.")).font_size(10.).color(Color::Muted).show(cx));
+        if button(tr!(lang, "查看设置", "Open settings")).height(30.).show(cx).clicked() {
             open_settings = true;
         }
-    };
+    });
     if close {
         app.server_panel_open = false;
         app.request_remote_focus();
@@ -3786,28 +3889,26 @@ fn server_status_panel(cx: &mut UiContext, app: &mut Application) {
 /// Keeping this as a real button makes click-away dismissal available to
 /// keyboard and accessibility users too, while preventing the dismissing
 /// pointer press from leaking into the remote surface.
-fn popover_dismiss_layer(cx: &mut UiContext, label: &str, top: f64, bottom: f64) -> bool {
-    button_base(cx, label)
-        .position(Position::Absolute)
-        .inset_left(0.)
-        .inset_right(0.)
-        .inset_top(top)
-        .inset_bottom(bottom)
-        .children(|_cx| {})
+fn popover_dismiss_layer(cx: &mut Ui, label: &str, top: f64, bottom: f64) -> bool {
+    button_base(label)
+        .absolute(0., top as f32)
+        .width_full()
+        .height((cx.viewport_size()[1] - (top + bottom) as f32).max(0.))
+        .show_children(cx, |_cx| {})
         .response
         .clicked()
 }
 
 #[component]
 #[rustfmt::skip]
-fn settings_view(cx: &mut UiContext, app: &mut Application) {
+fn settings_view(cx: &mut Ui, app: &mut Application) {
     let lang = app.details.lang;
-    column(cx).height(0.).grow(1.).min_height(0.).scroll_y(true).padding_x(24).padding_y(28).align(Align::Center) + |cx| {
-        column(cx).width_percent(100.).max_width(620.).gap(16) + |cx| {
-            column(cx).gap(5) + |cx| {
-                text(cx, tr!(lang, "设置与关于", "Settings & About")).font_size(24).weight(730);
-                text(cx, tr!(lang, "与 Airhand Tauri 版共用连接配置、控制码和“我的设备”", "Uses the same connection settings, control code and My devices as Airhand Tauri")).font_size(12).color(Color::Muted);
-            };
+    scroll().height(0.).grow(1.).min_height(0.).padding_x(24.).padding_y(28.).align(Align::Center).show(cx, |cx| {
+        column().width_percent(100.).max_width(620.).gap(16.).show(cx, |cx| {
+            column().gap(5.).show(cx, |cx| {
+                text(tr!(lang, "设置与关于", "Settings & About")).font_size(24.).weight(730).show(cx);
+                text(tr!(lang, "与 Airhand Tauri 版共用连接配置、控制码和“我的设备”", "Uses the same connection settings, control code and My devices as Airhand Tauri")).font_size(12.).color(Color::Muted).show(cx);
+            });
 
             appearance_settings_card(cx, app);
 
@@ -3815,138 +3916,136 @@ fn settings_view(cx: &mut UiContext, app: &mut Application) {
                 controller_settings_card(cx, app);
             }
 
-            column(cx).padding(20).gap(16).radius(16.).background(Color::Panel).border(1., Color::Border) + |cx| {
-                text(cx, tr!(lang, "本机", "This computer")).font_size(12).weight(700).color(Color::Muted);
+            column().padding(20.).gap(16.).radius(16.).background(Color::Panel).border(1., Color::Border).show(cx, |cx| {
+                text(tr!(lang, "本机", "This computer")).font_size(12.).weight(700).color(Color::Muted).show(cx);
                 info_line(cx, tr!(lang, "设备名称", "Device name"), if app.details.hostname.is_empty() { tr!(lang, "本机", "This computer") } else { app.details.hostname.as_str() });
                 info_line(cx, tr!(lang, "版本", "Version"), if app.details.version.is_empty() { tr!(lang, "开发版本", "Development build") } else { app.details.version.as_str() });
-                row(cx).min_height(32.).align(Align::Center).gap(8) + |cx| {
-                    text(cx, tr!(lang, "界面语言", "Language")).font_size(11).color(Color::Muted).grow(1.);
-                    if button(cx).text("简体中文").height(30.).primary_if(lang == Lang::Zh).clicked() { app.set_language(Lang::Zh); }
-                    if button(cx).text("English").height(30.).primary_if(lang == Lang::En).clicked() { app.set_language(Lang::En); }
-                };
+                row().min_height(32.).align(Align::Center).gap(8.).show(cx, |cx| {
+                    text(tr!(lang, "界面语言", "Language")).font_size(11.).color(Color::Muted).grow(1.).show(cx);
+                    if button("简体中文").height(30.).primary_if(lang == Lang::Zh).show(cx).clicked() { app.set_language(Lang::Zh); }
+                    if button("English").height(30.).primary_if(lang == Lang::En).show(cx).clicked() { app.set_language(Lang::En); }
+                });
                 info_line(cx, tr!(lang, "后台运行", "Background"), if app.tray_available {
                     tr!(lang, "可用 · 关闭窗口后继续", "Available · keeps running after close")
                 } else {
                     tr!(lang, "托盘不可用 · 关闭窗口将退出", "Tray unavailable · closing will quit")
                 });
                 startup_settings_row(cx, app);
-            };
+            });
 
             permission_settings_card(cx, app.host.permissions, lang);
 
-            column(cx).padding(20).gap(14).radius(16.).background(Color::Panel).border(1., Color::Border) + |cx| {
-                row(cx).align(Align::Center).gap(8) + |cx| {
-                    text(cx, tr!(lang, "中转服务器", "Relay server")).font_size(12).weight(700).color(Color::Muted).grow(1.);
-                    row(cx).height(25.).padding_x(9).gap(6).align(Align::Center).radius(13.)
-                        .background(if app.details.pinned { Color::Selection } else { Color::Control }) + |cx| {
-                        column(cx).width(6.).height(6.).radius(3.).background(if app.details.pinned { Color::Success } else { Color::Warning }).end();
-                        text(cx, if app.details.pinned { tr!(lang, "证书已固定", "Certificate pinned") } else { tr!(lang, "首次连接时记住证书", "Trust on first use") })
-                            .font_size(9).color(if app.details.pinned { Color::Success } else { Color::Warning });
-                    };
-                };
-                column(cx).padding(13).gap(4).radius(11.).background(Color::Surface).border(1., Color::Border) + |cx| {
-                    text(cx, if app.details.server.is_empty() { "—" } else { app.details.server.as_str() })
-                        .font_size(13).weight(630);
-                    text(cx, tr!(lang, "Host 与 Controller 当前使用同一个连接配置", "Host and Controller use the same connection settings")).font_size(10).color(Color::Muted);
-                };
-            };
+            column().padding(20.).gap(14.).radius(16.).background(Color::Panel).border(1., Color::Border).show(cx, |cx| {
+                row().align(Align::Center).gap(8.).show(cx, |cx| {
+                    text(tr!(lang, "中转服务器", "Relay server")).font_size(12.).weight(700).color(Color::Muted).grow(1.).show(cx);
+                    row().height(25.).padding_x(9.).gap(6.).align(Align::Center).radius(13.)
+                        .background(if app.details.pinned { Color::Selection } else { Color::Control }).show(cx, |cx| {
+                        column().width(6.).height(6.).radius(3.).background(if app.details.pinned { Color::Success } else { Color::Warning }).show(cx, |_| {});
+                        text(if app.details.pinned { tr!(lang, "证书已固定", "Certificate pinned") } else { tr!(lang, "首次连接时记住证书", "Trust on first use") })
+                            .font_size(9.).color(if app.details.pinned { Color::Success } else { Color::Warning }).show(cx);
+                    });
+                });
+                column().padding(13.).gap(4.).radius(11.).background(Color::Surface).border(1., Color::Border).show(cx, |cx| {
+                    text(if app.details.server.is_empty() { "—" } else { app.details.server.as_str() })
+                        .font_size(13.).weight(630).show(cx);
+                    text(tr!(lang, "Host 与 Controller 当前使用同一个连接配置", "Host and Controller use the same connection settings")).font_size(10.).color(Color::Muted).show(cx);
+                });
+            });
 
-            column(cx).padding(20).gap(12).radius(16.).background(Color::Panel).border(1., Color::Border) + |cx| {
-                row(cx).align(Align::Center).gap(10) + |cx| {
-                    text(cx, tr!(lang, "配置文件", "Config file")).font_size(12).weight(700).color(Color::Muted).grow(1.);
+            column().padding(20.).gap(12.).radius(16.).background(Color::Panel).border(1., Color::Border).show(cx, |cx| {
+                row().align(Align::Center).gap(10.).show(cx, |cx| {
+                    text(tr!(lang, "配置文件", "Config file")).font_size(12.).weight(700).color(Color::Muted).grow(1.).show(cx);
                     if app.details.config_path.is_some()
-                        && button(cx).text(if app.config_path_copy_active() { tr!(lang, "已复制", "Copied") } else { tr!(lang, "复制路径", "Copy path") }).height(30.).clicked() {
+                        && button(if app.config_path_copy_active() { tr!(lang, "已复制", "Copied") } else { tr!(lang, "复制路径", "Copy path") }).height(30.).show(cx).clicked() {
                         app.copy_config_path();
                     }
-                };
-                column(cx).padding(13).gap(5).radius(11.).background(Color::Surface).border(1., Color::Border) + |cx| {
-                    text(cx, app.details.config_path.as_deref().unwrap_or(tr!(lang, "当前环境无法保存配置文件", "This environment cannot persist a config file")))
-                        .width_percent(100.).font_size(10).color(if app.details.config_path.is_some() { Color::Foreground } else { Color::Warning });
-                    text(cx, tr!(lang, "服务器设置、控制码、配对记录和“我的设备”都保存在这里；修改后请重启 Airhand。", "Server settings, control code, pairings and My devices are saved here. Restart Airhand after editing."))
-                        .width_percent(100.).font_size(10).color(Color::Muted);
-                };
-            };
+                });
+                column().padding(13.).gap(5.).radius(11.).background(Color::Surface).border(1., Color::Border).show(cx, |cx| {
+                    column().width_percent(100.).show(cx, |cx| text(app.details.config_path.as_deref().unwrap_or(tr!(lang, "当前环境无法保存配置文件", "This environment cannot persist a config file"))).font_size(10.).color(if app.details.config_path.is_some() { Color::Foreground } else { Color::Warning }).show(cx));
+                    column().width_percent(100.).show(cx, |cx| text(tr!(lang, "服务器设置、控制码、配对记录和“我的设备”都保存在这里；修改后请重启 Airhand。", "Server settings, control code, pairings and My devices are saved here. Restart Airhand after editing.")).font_size(10.).color(Color::Muted).show(cx));
+                });
+            });
 
             macos_uninstall_card(cx, app);
-        };
-    };
+        });
+    });
 }
 
 #[component]
 #[rustfmt::skip]
-fn appearance_settings_card(cx: &mut UiContext, app: &mut Application) {
+fn appearance_settings_card(cx: &mut Ui, app: &mut Application) {
     let lang = app.details.lang;
-    column(cx).padding(20).gap(12).align(Align::Start).radius(16.).background(Color::Panel).border(1., Color::Border) + |cx| {
-        text(cx, tr!(lang, "外观", "Appearance")).font_size(12).weight(700);
+    column().padding(20.).gap(12.).align(Align::Start).radius(16.).background(Color::Panel).border(1., Color::Border).show(cx, |cx| {
+        text(tr!(lang, "外观", "Appearance")).font_size(12.).weight(700).show(cx);
         let mut selection = usize::from(app.appearance == Appearance::Dark);
         let labels = [tr!(lang, "浅色", "Light"), tr!(lang, "深色", "Dark")];
-        if plico::widgets::segmented(cx, &mut selection, &labels) {
+        if segmented(&mut selection, &labels).show(cx) {
             app.set_appearance([Appearance::Light, Appearance::Dark][selection]);
             cx.request_rebuild();
         }
         if app.appearance_save_failed {
-            text(cx, tr!(lang, "外观已切换，但无法保存选择。", "Appearance changed, but the preference could not be saved."))
-                .font_size(11).color(Color::Warning);
+            text(tr!(lang, "外观已切换，但无法保存选择。", "Appearance changed, but the preference could not be saved."))
+                .font_size(11.).color(Color::Warning).show(cx);
         }
-    };
+    });
 }
 
 #[cfg(target_os = "macos")]
 #[component]
 #[rustfmt::skip]
-fn macos_uninstall_card(cx: &mut UiContext, app: &mut Application) {
+fn macos_uninstall_card(cx: &mut Ui, app: &mut Application) {
     if !app.uninstall_available {
         return;
     }
     let lang = app.details.lang;
-    column(cx).padding(20).gap(10).radius(16.).background(Color::Panel).border(1., Color::Border) + |cx| {
-        row(cx).align(Align::Center).gap(14) + |cx| {
-            column(cx).grow(1.).gap(4) + |cx| {
-                text(cx, tr!(lang, "卸载", "Uninstall")).font_size(12).weight(700).color(Color::Danger);
-                text(cx, tr!(lang,
+    column().padding(20.).gap(10.).radius(16.).background(Color::Panel).border(1., Color::Border).show(cx, |cx| {
+        row().align(Align::Center).gap(14.).show(cx, |cx| {
+            column().grow(1.).gap(4.).show(cx, |cx| {
+                text(tr!(lang, "卸载", "Uninstall")).font_size(12.).weight(700).color(Color::Danger).show(cx);
+                column().width_percent(100.).show(cx, |cx| text(tr!(lang,
                     "仅安装在 .app 中时提供；会删除共享配置和已保存设备，并把 App 移入废纸篓。",
                     "Available only for an installed .app; deletes the shared configuration and saved devices, then moves the app to the Trash."
-                )).width_percent(100.).font_size(10).color(Color::Muted);
-            };
-            if button(cx).text(if app.uninstall_pending { tr!(lang, "正在卸载…", "Uninstalling…") } else { tr!(lang, "卸载 Airhand…", "Uninstall Airhand…") })
-                .height(34.).disabled(app.uninstall_pending).clicked() {
+                )).font_size(10.).color(Color::Muted).show(cx));
+            });
+            if button(if app.uninstall_pending { tr!(lang, "正在卸载…", "Uninstalling…") } else { tr!(lang, "卸载 Airhand…", "Uninstall Airhand…") })
+                .height(34.).disabled(app.uninstall_pending).show(cx).clicked() {
                 app.request_uninstall();
             }
-        };
-    };
+        });
+    });
 }
 
 #[cfg(not(target_os = "macos"))]
-fn macos_uninstall_card(_cx: &mut UiContext, _app: &mut Application) {}
+fn macos_uninstall_card(_cx: &mut Ui, _app: &mut Application) {}
 
 #[component]
 #[rustfmt::skip]
-fn controller_settings_card(cx: &mut UiContext, app: &mut Application) {
+fn controller_settings_card(cx: &mut Ui, app: &mut Application) {
     let lang = app.details.lang;
     let mut switch_to_host = false;
-    column(cx).padding(20).gap(14).radius(16.).background(Color::Panel).border(1., Color::Border) + |cx| {
-        row(cx).align(Align::Center).gap(12) + |cx| {
-            column(cx).grow(1.).gap(4) + |cx| {
-                text(cx, tr!(lang, "控制端", "Controller")).font_size(12).weight(700).color(Color::Muted);
-                text(cx, tr!(lang,
+    column().padding(20.).gap(14.).radius(16.).background(Color::Panel).border(1., Color::Border).show(cx, |cx| {
+        row().align(Align::Center).gap(12.).show(cx, |cx| {
+            column().grow(1.).gap(4.).show(cx, |cx| {
+                text(tr!(lang, "控制端", "Controller")).font_size(12.).weight(700).color(Color::Muted).show(cx);
+                column().width_percent(100.).show(cx, |cx| text(tr!(lang,
                     "切换后将关闭控制台；仍在连接、等待或重连的会话会先要求确认。",
                     "Switching closes the controller. Active, waiting, or reconnecting sessions require confirmation."
-                )).width_percent(100.).font_size(10).color(Color::Muted);
-            };
-            if button(cx).text(tr!(lang, "切换为被控端", "Switch to host")).height(34.).clicked() {
+                )).font_size(10.).color(Color::Muted).show(cx));
+            });
+            if button(tr!(lang, "切换为被控端", "Switch to host")).height(34.).show(cx).clicked() {
                 switch_to_host = true;
             }
-        };
-        column(cx).padding(12).gap(7).radius(11.).background(Color::Surface).border(1., Color::Border) + |cx| {
-            text(cx, tr!(lang, "控制台快捷键", "Controller shortcuts")).font_size(10).weight(700).color(Color::Muted);
+        });
+        column().padding(12.).gap(7.).radius(11.).background(Color::Surface).border(1., Color::Border).show(cx, |cx| {
+            text(tr!(lang, "控制台快捷键", "Controller shortcuts")).font_size(10.).weight(700).color(Color::Muted).show(cx);
             settings_shortcut(cx, "Ctrl + T", tr!(lang, "新建连接", "New connection"));
             settings_shortcut(cx, "Ctrl + W", tr!(lang, "关闭当前标签", "Close current tab"));
             settings_shortcut(cx, "Ctrl + Tab", tr!(lang, "切换标签", "Switch tabs"));
             settings_shortcut(cx, "Ctrl + 1–9", tr!(lang, "切换到第 1~9 个标签", "Go to tab 1–9"));
             settings_shortcut(cx, "Ctrl + Shift + T", tr!(lang, "重新打开最近关闭的会话", "Reopen the last closed session"));
             settings_shortcut(cx, "Ctrl + Alt + Shift + M", tr!(lang, "锁定或解除远程鼠标", "Lock or release the remote mouse"));
-        };
-    };
+        });
+    });
     if switch_to_host {
         app.settings_open = false;
         app.request_mode(AppMode::Host);
@@ -3954,22 +4053,27 @@ fn controller_settings_card(cx: &mut UiContext, app: &mut Application) {
 }
 
 #[component]
-fn settings_shortcut(cx: &mut UiContext, keys: &str, label: &str) {
-    row(cx).min_height(22.).align(Align::Center).gap(12)
-        + |cx| {
-            text(cx, keys)
-                .min_width(112.)
-                .font_size(10)
-                .weight(650)
-                .color(Color::Foreground);
-            text(cx, label).font_size(10).color(Color::Muted);
-        };
+fn settings_shortcut(cx: &mut Ui, keys: &str, label: &str) {
+    row()
+        .min_height(22.)
+        .align(Align::Center)
+        .gap(12.)
+        .show(cx, |cx| {
+            column().min_width(112.).show(cx, |cx| {
+                text(keys)
+                    .font_size(10.)
+                    .weight(650)
+                    .color(Color::Foreground)
+                    .show(cx)
+            });
+            text(label).font_size(10.).color(Color::Muted).show(cx);
+        });
 }
 
 #[component]
 #[rustfmt::skip]
 fn permission_settings_card(
-    cx: &mut UiContext,
+    cx: &mut Ui,
     status: airhand_lib::native_frontend::HostPermissionStatus,
     lang: Lang,
 ) {
@@ -3977,31 +4081,31 @@ fn permission_settings_card(
     match status {
         HostPermissionStatus::NotRequired => {}
         HostPermissionStatus::Mac { screen, input } => {
-            column(cx).padding(20).gap(12).radius(16.).background(Color::Panel).border(1., Color::Border) + |cx| {
-                text(cx, tr!(lang, "远程控制权限", "Remote-control permissions")).font_size(12).weight(700).color(Color::Muted);
+            column().padding(20.).gap(12.).radius(16.).background(Color::Panel).border(1., Color::Border).show(cx, |cx| {
+                text(tr!(lang, "远程控制权限", "Remote-control permissions")).font_size(12.).weight(700).color(Color::Muted).show(cx);
                 permission_line(cx, tr!(lang, "屏幕与系统录音", "Screen & System Audio Recording"), screen, lang);
-                if !screen && button(cx).text(tr!(lang, "打开屏幕录制设置", "Open screen-recording settings")).height(30.).clicked() {
+                if !screen && button(tr!(lang, "打开屏幕录制设置", "Open screen-recording settings")).height(30.).show(cx).clicked() {
                     airhand_lib::native_frontend::open_host_permission_settings(HostPermissionKind::Screen);
                 }
                 permission_line(cx, tr!(lang, "辅助功能（键盘和鼠标）", "Accessibility (keyboard and pointer)"), input, lang);
-                if !input && button(cx).text(tr!(lang, "打开辅助功能设置", "Open Accessibility settings")).height(30.).clicked() {
+                if !input && button(tr!(lang, "打开辅助功能设置", "Open Accessibility settings")).height(30.).show(cx).clicked() {
                     airhand_lib::native_frontend::open_host_permission_settings(HostPermissionKind::Input);
                 }
                 if screen && input {
-                    text(cx, tr!(lang, "本机已经可以共享画面、系统声音并接受远程操作。", "This Mac can share its screen and system audio and accept remote input.")).font_size(10).color(Color::Success);
+                    text(tr!(lang, "本机已经可以共享画面、系统声音并接受远程操作。", "This Mac can share its screen and system audio and accept remote input.")).font_size(10.).color(Color::Success).show(cx);
                 } else {
-                    text(cx, tr!(lang, "允许后状态会自动更新；macOS 可能要求重新打开 Airhand。", "The status updates automatically after approval; macOS may require reopening Airhand.")).font_size(10).color(Color::Muted);
+                    text(tr!(lang, "允许后状态会自动更新；macOS 可能要求重新打开 Airhand。", "The status updates automatically after approval; macOS may require reopening Airhand.")).font_size(10.).color(Color::Muted).show(cx);
                 }
-            };
+            });
         }
         HostPermissionStatus::Wayland { denied } => {
-            column(cx).padding(20).gap(10).radius(16.).background(Color::Panel).border(1., Color::Border) + |cx| {
-                row(cx).align(Align::Center).gap(8) + |cx| {
-                    text(cx, tr!(lang, "Wayland 屏幕共享与控制", "Wayland screen sharing and control")).font_size(12).weight(700).color(Color::Muted).grow(1.);
-                    text(cx, if denied { tr!(lang, "需要重新授权", "Authorization required") } else { tr!(lang, "连接时授权", "Authorized on connection") })
-                        .font_size(10).weight(650).color(if denied { Color::Warning } else { Color::Success });
-                };
-                text(cx, if denied {
+            column().padding(20.).gap(10.).radius(16.).background(Color::Panel).border(1., Color::Border).show(cx, |cx| {
+                row().align(Align::Center).gap(8.).show(cx, |cx| {
+                    text(tr!(lang, "Wayland 屏幕共享与控制", "Wayland screen sharing and control")).font_size(12.).weight(700).color(Color::Muted).grow(1.).show(cx);
+                    text(if denied { tr!(lang, "需要重新授权", "Authorization required") } else { tr!(lang, "连接时授权", "Authorized on connection") })
+                        .font_size(10.).weight(650).color(if denied { Color::Warning } else { Color::Success }).show(cx);
+                });
+                column().width_percent(100.).show(cx, |cx| text(if denied {
                     tr!(lang,
                         "请先解锁本机，然后从控制端重新连接。如果系统弹出授权窗口，请选择显示器并允许共享与控制。",
                         "Unlock this desktop, then reconnect from the controller. If the system asks for permission, select a display and allow sharing and control."
@@ -4011,15 +4115,15 @@ fn permission_settings_card(
                         "首次连接时，请在系统窗口选择显示器并允许共享与控制。系统允许保存授权时，后续连接可以复用。",
                         "On the first connection, select a display and allow sharing and control in the system dialog. Airhand can reuse the permission if the system saves it."
                     )
-                }).width_percent(100.).font_size(10).color(if denied { Color::Warning } else { Color::Muted });
-            };
+                }).font_size(10.).color(if denied { Color::Warning } else { Color::Muted }).show(cx));
+            });
         }
     }
 }
 
 #[component]
 #[rustfmt::skip]
-fn startup_settings_row(cx: &mut UiContext, app: &mut Application) {
+fn startup_settings_row(cx: &mut Ui, app: &mut Application) {
     use airhand_lib::native_frontend::StartupStatus;
     let status = app.host.startup;
     if status == StartupStatus::Unsupported {
@@ -4063,10 +4167,10 @@ fn startup_settings_row(cx: &mut UiContext, app: &mut Application) {
         ),
         StartupStatus::Unsupported => unreachable!(),
     };
-    column(cx).padding(13).gap(7).radius(11.).background(Color::Surface).border(1., Color::Border) + |cx| {
-        row(cx).min_height(30.).align(Align::Center).gap(10) + |cx| {
-            text(cx, if service_mode { tr!(lang, "开机自动运行", "Start with Windows") } else { tr!(lang, "登录时自动启动", "Open after sign-in") }).font_size(11).weight(650).grow(1.);
-            text(cx, state).font_size(10).weight(650).color(color);
+    column().padding(13.).gap(7.).radius(11.).background(Color::Surface).border(1., Color::Border).show(cx, |cx| {
+        row().min_height(30.).align(Align::Center).gap(10.).show(cx, |cx| {
+            text(if service_mode { tr!(lang, "开机自动运行", "Start with Windows") } else { tr!(lang, "登录时自动启动", "Open after sign-in") }).font_size(11.).weight(650).grow(1.).show(cx);
+            text(state).font_size(10.).weight(650).color(color).show(cx);
             if !matches!(status, StartupStatus::NotInstalled | StartupStatus::Unavailable) {
                 let label = if app.startup_pending {
                     tr!(lang, "正在更新…", "Updating…")
@@ -4077,53 +4181,74 @@ fn startup_settings_row(cx: &mut UiContext, app: &mut Application) {
                 } else {
                     tr!(lang, "开启", "Turn on")
                 };
-                if button(cx).text(label).height(30.).disabled(app.startup_pending).clicked() {
+                if button(label).height(30.).disabled(app.startup_pending).show(cx).clicked() {
                     app.change_startup(status != StartupStatus::On);
                 }
             }
-        };
-        text(cx, detail).width_percent(100.).font_size(10).color(Color::Muted);
+        });
+        column().width_percent(100.).show(cx, |cx| text(detail).font_size(10.).color(Color::Muted).show(cx));
         if let Some(error) = &app.startup_error {
-            text(cx, tr!(lang, format!("更新失败：{error}"), format!("Couldn't update startup: {error}")))
-                .width_percent(100.).font_size(10).color(Color::Danger);
+            column().width_percent(100.).show(cx, |cx| text(tr!(lang, format!("更新失败：{error}"), format!("Couldn't update startup: {error}"))).font_size(10.).color(Color::Danger).show(cx));
         }
-    };
+    });
 }
 
 #[component]
-fn permission_line(cx: &mut UiContext, label: &str, allowed: bool, lang: Lang) {
-    row(cx).min_height(28.).align(Align::Center).gap(12)
-        + |cx| {
-            text(cx, label).font_size(11).grow(1.);
-            text(
-                cx,
-                if allowed {
-                    tr!(lang, "已允许", "Allowed")
-                } else {
-                    tr!(lang, "未允许", "Not allowed")
-                },
-            )
-            .font_size(10)
+fn permission_line(cx: &mut Ui, label: &str, allowed: bool, lang: Lang) {
+    row()
+        .min_height(28.)
+        .align(Align::Center)
+        .gap(12.)
+        .show(cx, |cx| {
+            text(label).font_size(11.).grow(1.).show(cx);
+            text(if allowed {
+                tr!(lang, "已允许", "Allowed")
+            } else {
+                tr!(lang, "未允许", "Not allowed")
+            })
+            .font_size(10.)
             .weight(650)
             .color(if allowed {
                 Color::Success
             } else {
                 Color::Warning
-            });
-        };
+            })
+            .show(cx);
+        });
 }
 
 #[component]
-fn info_line(cx: &mut UiContext, label: &str, value: &str) {
-    row(cx).min_height(28.).align(Align::Center).gap(16)
-        + |cx| {
-            text(cx, label).font_size(11).color(Color::Muted).grow(1.);
-            text(cx, value).font_size(12).weight(620);
-        };
+fn info_line(cx: &mut Ui, label: &str, value: &str) {
+    row()
+        .min_height(28.)
+        .align(Align::Center)
+        .gap(16.)
+        .show(cx, |cx| {
+            text(label)
+                .font_size(11.)
+                .color(Color::Muted)
+                .grow(1.)
+                .show(cx);
+            text(value).font_size(12.).weight(620).show(cx);
+        });
+}
+
+fn confirm_dialog(
+    cx: &mut Ui,
+    open: &mut bool,
+    title: &str,
+    message: &str,
+    labels: &[&str],
+) -> Option<AlertChoice> {
+    let buttons = labels
+        .iter()
+        .map(|label| AlertButton::new(label))
+        .collect::<Vec<_>>();
+    alert_dialog(cx, open, title, message, &buttons)
 }
 
 #[component]
-fn to_host_confirmation(cx: &mut UiContext, app: &mut Application) {
+fn to_host_confirmation(cx: &mut Ui, app: &mut Application) {
     let lang = app.details.lang;
     let count = app.to_host_session_count;
     let title = tr!(lang, "切换为被控端？", "Switch to host?");
@@ -4142,15 +4267,15 @@ fn to_host_confirmation(cx: &mut UiContext, app: &mut Application) {
         tr!(lang, "取消", "Cancel"),
         tr!(lang, "断开并切换", "Disconnect and switch"),
     ];
-    match plico::widgets::alert_dialog(cx, &mut app.to_host_confirm, title, &message, &buttons) {
-        1 => app.confirm_switch_to_host(),
-        0 | plico::widgets::ALERT_DISMISSED => app.cancel_switch_to_host(),
+    match confirm_dialog(cx, &mut app.to_host_confirm, title, &message, &buttons) {
+        Some(AlertChoice::Action(1)) => app.confirm_switch_to_host(),
+        Some(AlertChoice::Action(0) | AlertChoice::Dismissed) => app.cancel_switch_to_host(),
         _ => {}
     }
 }
 
 #[component]
-fn host_command_confirmation(cx: &mut UiContext, app: &mut Application) {
+fn host_command_confirmation(cx: &mut Ui, app: &mut Application) {
     let Some(command) = app.pending_host_command else {
         return;
     };
@@ -4176,17 +4301,17 @@ fn host_command_confirmation(cx: &mut UiContext, app: &mut Application) {
         ),
     };
     let buttons = [tr!(lang, "取消", "Cancel"), confirm.as_str()];
-    match plico::widgets::alert_dialog(
+    match confirm_dialog(
         cx,
         &mut app.host_command_confirm,
         &title,
         &message,
         &buttons,
     ) {
-        1 => app.execute_host_command(),
-        0 | plico::widgets::ALERT_DISMISSED => {
+        Some(AlertChoice::Action(1)) => app.execute_host_command(),
+        Some(AlertChoice::Action(0) | AlertChoice::Dismissed) => {
             app.pending_host_command = None;
-            app.host_command_confirm.close();
+            app.host_command_confirm = false;
         }
         _ => {}
     }
@@ -4212,7 +4337,7 @@ fn uninstall_step_label(step: macos_uninstall::Step, lang: Lang) -> &'static str
 
 #[cfg(target_os = "macos")]
 #[component]
-fn macos_uninstall_confirmation(cx: &mut UiContext, app: &mut Application) {
+fn macos_uninstall_confirmation(cx: &mut Ui, app: &mut Application) {
     let lang = app.details.lang;
     let buttons = [tr!(lang, "取消", "Cancel"), tr!(lang, "卸载", "Uninstall")];
     let message = tr!(
@@ -4220,25 +4345,25 @@ fn macos_uninstall_confirmation(cx: &mut UiContext, app: &mut Application) {
         "会断开所有远程连接、关闭登录时自动启动，清除 Airhand 的屏幕录制与辅助功能权限，删除共享配置（包括本机控制码和“我的设备”）、缓存与菜单栏设置，然后把这个 App 移到废纸篓。此操作不会清空废纸篓。",
         "This disconnects every remote session, turns off open at login, clears Airhand's Screen Recording and Accessibility permissions, deletes the shared configuration (including this computer's control code and My devices), caches and menu-bar settings, then moves this app to the Trash. It does not empty the Trash."
     );
-    match plico::widgets::alert_dialog(
+    match confirm_dialog(
         cx,
         &mut app.uninstall_confirm,
         tr!(lang, "卸载 Airhand？", "Uninstall Airhand?"),
         message,
         &buttons,
     ) {
-        1 => app.begin_uninstall(),
-        0 | plico::widgets::ALERT_DISMISSED => app.uninstall_confirm.close(),
+        Some(AlertChoice::Action(1)) => app.begin_uninstall(),
+        Some(AlertChoice::Action(0) | AlertChoice::Dismissed) => app.uninstall_confirm = false,
         _ => {}
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn macos_uninstall_confirmation(_cx: &mut UiContext, _app: &mut Application) {}
+fn macos_uninstall_confirmation(_cx: &mut Ui, _app: &mut Application) {}
 
 #[cfg(target_os = "macos")]
 #[component]
-fn macos_uninstall_result(cx: &mut UiContext, app: &mut Application) {
+fn macos_uninstall_result(cx: &mut Ui, app: &mut Application) {
     let Some(failures) = app.uninstall_failures.as_ref() else {
         return;
     };
@@ -4280,14 +4405,14 @@ fn macos_uninstall_result(cx: &mut UiContext, app: &mut Application) {
         )
     };
     let buttons = [tr!(lang, "退出", "Exit")];
-    match plico::widgets::alert_dialog(cx, &mut app.uninstall_done, &title, &message, &buttons) {
-        0 | plico::widgets::ALERT_DISMISSED => app.finish_uninstall(),
+    match confirm_dialog(cx, &mut app.uninstall_done, &title, &message, &buttons) {
+        Some(AlertChoice::Action(0) | AlertChoice::Dismissed) => app.finish_uninstall(),
         _ => {}
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn macos_uninstall_result(_cx: &mut UiContext, _app: &mut Application) {}
+fn macos_uninstall_result(_cx: &mut Ui, _app: &mut Application) {}
 
 const HOME_CARD_WIDTH: f32 = 340.;
 const HOME_CARD_GAP: i32 = 16;
@@ -4295,121 +4420,119 @@ const HOME_PADDING: f32 = 28.;
 
 #[component]
 #[rustfmt::skip]
-fn home_view(cx: &mut UiContext, app: &mut Application) {
+fn home_view(cx: &mut Ui, app: &mut Application) {
     let side_by_side = cx.viewport_width() >= 2. * (HOME_CARD_WIDTH + HOME_PADDING) + HOME_CARD_GAP as f32;
-    column(cx).height(0.).grow(1.).min_height(0.).scroll_y(true)
-        .padding_x(HOME_PADDING).padding_top(28.).padding_bottom(48.).align(Align::Center) + |cx| {
-        column(cx).width_percent(100.).max_width(1024.).gap(32) + |cx| {
-            column(cx).flex_direction(if side_by_side { plico::FlexDirection::Row } else { plico::FlexDirection::Column })
-                .gap(HOME_CARD_GAP).align(Align::Stretch) + |cx| {
+    scroll().height(0.).grow(1.).min_height(0.)
+        .padding_x(HOME_PADDING).padding_top(28.).padding_bottom(48.).align(Align::Center).show(cx, |cx| {
+        column().width_percent(100.).max_width(1024.).gap(32.).show(cx, |cx| {
+            (if side_by_side { row() } else { column() })
+                .gap(HOME_CARD_GAP as f32).align(Align::Stretch).show(cx, |cx| {
                 host_view(cx, app, side_by_side);
                 controller_view(cx, app, side_by_side);
-            };
+            });
             my_devices_view(cx, app);
-        };
-    };
+        });
+    });
 }
 
 #[component]
 #[rustfmt::skip]
-fn host_view(cx: &mut UiContext, app: &mut Application, side_by_side: bool) {
+fn host_view(cx: &mut Ui, app: &mut Application, side_by_side: bool) {
     let lang = app.details.lang;
     let commands_ready = app.host.service.is_none_or(|service| service.connected);
     let control_code_copied = app.host_copy_feedback.is_some_and(|(kind, _)| kind == HostCopyKind::ControlCode);
     let pairing_code_copied = app.host_copy_feedback.is_some_and(|(kind, _)| kind == HostCopyKind::PairingCode);
-    let card = column(cx);
+    let card = column();
     let card = if side_by_side { card.width(0.).grow(1.) } else { card.width_percent(100.) };
     card
-        .padding_x(24).padding_top(22.).padding_bottom(24.).gap(18).radius(18.).background(Color::Panel).border(1., Color::Border) + |cx| {
-        row(cx).gap(12).align(Align::Start) + |cx| {
-            column(cx).width(0.).grow(1.).gap(4) + |cx| {
-                text(cx, tr!(lang, "本机", "This device")).font_size(11).weight(600).color(Color::Muted);
-                text(cx, if app.details.hostname.is_empty() { tr!(lang, "本机", "This computer") } else { app.details.hostname.as_str() })
-                    .font_size(18).weight(650).ellipsis(true);
-            };
-            row(cx).height(26.).padding_x(9).radius(13.).background(Color::Selection).align(Align::Center).gap(6) + |cx| {
-                column(cx).width(6.).height(6.).radius(3.).background(if app.host.online { Color::Success } else { Color::Warning }).end();
-                text(cx, app.host.status_text(lang)).font_size(11).color(if app.host.online { Color::Success } else { Color::Muted });
-            };
-        };
+        .padding_x(24.).padding_top(22.).padding_bottom(24.).gap(18.).radius(18.).background(Color::Panel).border(1., Color::Border).show(cx, |cx| {
+        row().gap(12.).align(Align::Start).show(cx, |cx| {
+            column().width(0.).grow(1.).gap(4.).show(cx, |cx| {
+                text(tr!(lang, "本机", "This device")).font_size(11.).weight(600).color(Color::Muted).show(cx);
+                text(if app.details.hostname.is_empty() { tr!(lang, "本机", "This computer") } else { app.details.hostname.as_str() })
+                    .font_size(18.).weight(650).ellipsis(true).show(cx);
+            });
+            row().height(26.).padding_x(9.).radius(13.).background(Color::Selection).align(Align::Center).gap(6.).show(cx, |cx| {
+                column().width(6.).height(6.).radius(3.).background(if app.host.online { Color::Success } else { Color::Warning }).show(cx, |_| {});
+                text(app.host.status_text(lang)).font_size(11.).color(if app.host.online { Color::Success } else { Color::Muted }).show(cx);
+            });
+        });
 
-        column(cx).padding_x(16).padding_y(14).gap(6).radius(14.).background(Color::Control).border(1., Color::Border) + |cx| {
-            row(cx).min_height(28.).align(Align::Center).gap(4) + |cx| {
-                text(cx, tr!(lang, "本机控制码", "Control code")).font_size(12).weight(600).color(Color::Muted).grow(1.);
-                if app.host.code.is_some() && button(cx)
-                    .text(if control_code_copied { tr!(lang, "已复制", "Copied") } else { tr!(lang, "复制", "Copy") })
+        column().padding_x(16.).padding_y(14.).gap(6.).radius(14.).background(Color::Control).border(1., Color::Border).show(cx, |cx| {
+            row().min_height(28.).align(Align::Center).gap(4.).show(cx, |cx| {
+                text(tr!(lang, "本机控制码", "Control code")).font_size(12.).weight(600).color(Color::Muted).grow(1.).show(cx);
+                if app.host.code.is_some() && button(if control_code_copied { tr!(lang, "已复制", "Copied") } else { tr!(lang, "复制", "Copy") })
                     .aria_label(tr!(lang, "复制本机控制码", "Copy control code"))
-                    .height(28.).clicked() {
+                    .height(28.).show(cx).clicked() {
                     app.copy_host_code(HostCopyKind::ControlCode);
                 }
-            };
-            text(cx, app.host.code.map(format_code).unwrap_or_else(|| "— — —   — — —".into()))
-                .font_size(if app.host.code.is_some() { 44 } else { 29 }).weight(650)
-                .color(if app.host.online { Color::Foreground } else { Color::Muted });
-        };
+            });
+            text(app.host.code.map(format_code).unwrap_or_else(|| "— — —   — — —".into()))
+                .font_size(if app.host.code.is_some() { 44. } else { 29. }).weight(650)
+                .color(if app.host.online { Color::Foreground } else { Color::Muted }).show(cx);
+        });
 
         if let Some(pairing) = app.host.pairing.clone() {
-            row(cx).padding(14).align(Align::Center).gap(12).radius(13.).background(Color::Control) + |cx| {
-                column(cx).grow(1.).gap(3) + |cx| {
-                    text(cx, if app.host.pairing_locked { tr!(lang, "配对已暂停", "Pairing paused") } else { tr!(lang, "首次连接配对码", "First-connection pairing code") }).font_size(11).color(if app.host.pairing_locked { Color::Danger } else { Color::Muted });
+            row().padding(14.).align(Align::Center).gap(12.).radius(13.).background(Color::Control).show(cx, |cx| {
+                column().grow(1.).gap(3.).show(cx, |cx| {
+                    text(if app.host.pairing_locked { tr!(lang, "配对已暂停", "Pairing paused") } else { tr!(lang, "首次连接配对码", "First-connection pairing code") }).font_size(11.).color(if app.host.pairing_locked { Color::Danger } else { Color::Muted }).show(cx);
                     if app.host.pairing_locked {
-                        text(cx, tr!(lang, "多次输入错误，请更换配对码后继续", "Too many incorrect attempts; create a new pairing code to continue"))
-                            .font_size(10).color(Color::Muted);
+                        text(tr!(lang, "多次输入错误，请更换配对码后继续", "Too many incorrect attempts; create a new pairing code to continue"))
+                            .font_size(10.).color(Color::Muted).show(cx);
                     } else {
-                        text(cx, format_pairing(&pairing)).font_size(21).weight(700);
+                        text(format_pairing(&pairing)).font_size(21.).weight(700).show(cx);
                     }
-                };
-                if !app.host.pairing_locked && button(cx)
-                    .text(if pairing_code_copied { tr!(lang, "已复制", "Copied") } else { tr!(lang, "复制", "Copy") })
+                });
+                if !app.host.pairing_locked && button(if pairing_code_copied { tr!(lang, "已复制", "Copied") } else { tr!(lang, "复制", "Copy") })
                     .aria_label(tr!(lang, "复制配对码", "Copy pairing code"))
-                    .height(30.).clicked() {
+                    .height(30.).show(cx).clicked() {
                     app.copy_host_code(HostCopyKind::PairingCode);
                 }
-                if button(cx).text(tr!(lang, "换一个", "New code")).disabled(!commands_ready).clicked() && let Some(host) = &app.host_backend {
+                if button(tr!(lang, "换一个", "New code")).disabled(!commands_ready).show(cx).clicked() && let Some(host) = &app.host_backend {
                     host.new_pairing_code();
                 }
-            };
+            });
         }
 
-        row(cx).gap(10) + |cx| {
-            if button(cx).text(tr!(lang, "更换控制码", "Change control code")).grow(1.).disabled(!commands_ready).clicked() {
+        row().gap(10.).show(cx, |cx| {
+            if button(tr!(lang, "更换控制码", "Change control code")).grow(1.).disabled(!commands_ready).show(cx).clicked() {
                 app.request_host_command(HostDestructiveAction::NewControlCode);
             }
-            if button(cx).text(tr!(lang, "忘记已配对设备", "Forget paired devices")).grow(1.).disabled(!commands_ready || app.host.paired == 0).clicked() {
+            if button(tr!(lang, "忘记已配对设备", "Forget paired devices")).grow(1.).disabled(!commands_ready || app.host.paired == 0).show(cx).clicked() {
                 app.request_host_command(HostDestructiveAction::ForgetPaired);
             }
-        };
+        });
 
         if app.host.controllers.is_empty() {
-            row(cx).padding_x(4).align(Align::Center) + |cx| {
-                text(cx, tr!(lang, "当前没有人正在控制本机", "Nobody is controlling this computer")).font_size(12).color(Color::Muted).grow(1.);
-                text(cx, tr!(lang, format!("已配对 {} 台设备", app.host.paired), format!("{} paired devices", app.host.paired))).font_size(11).color(Color::Muted);
-            };
+            row().padding_x(4.).align(Align::Center).show(cx, |cx| {
+                text(tr!(lang, "当前没有人正在控制本机", "Nobody is controlling this computer")).font_size(12.).color(Color::Muted).grow(1.).show(cx);
+                text(tr!(lang, format!("已配对 {} 台设备", app.host.paired), format!("{} paired devices", app.host.paired))).font_size(11.).color(Color::Muted).show(cx);
+            });
         } else {
-            column(cx).gap(9) + |cx| {
-                row(cx).align(Align::Center) + |cx| {
-                    text(cx, tr!(lang, "正在控制本机", "Controlling this computer")).font_size(13).weight(680).grow(1.);
-                    if button(cx).text(tr!(lang, "全部断开", "Disconnect all")).disabled(!commands_ready).clicked() && let Some(host) = &app.host_backend {
+            column().gap(9.).show(cx, |cx| {
+                row().align(Align::Center).show(cx, |cx| {
+                    text(tr!(lang, "正在控制本机", "Controlling this computer")).font_size(13.).weight(680).grow(1.).show(cx);
+                    if button(tr!(lang, "全部断开", "Disconnect all")).disabled(!commands_ready).show(cx).clicked() && let Some(host) = &app.host_backend {
                         host.kick_all();
                     }
-                };
+                });
                 for (index, controller) in app.host.controllers.iter().enumerate() {
                     cx.keyed(index, |cx| {
-                        row(cx).padding(13).gap(12).align(Align::Center).radius(12.).background(Color::Panel).border(1., Color::Border) + |cx| {
-                            column(cx).width(8.).height(8.).radius(4.).background(Color::Success).end();
-                            column(cx).grow(1.).gap(2) + |cx| {
-                                text(cx, host_controller_name(&controller.name, lang)).font_size(13).weight(650);
-                                text(cx, controller.address.as_str()).font_size(10).color(Color::Muted);
-                            };
+                        row().padding(13.).gap(12.).align(Align::Center).radius(12.).background(Color::Panel).border(1., Color::Border).show(cx, |cx| {
+                            column().width(8.).height(8.).radius(4.).background(Color::Success).show(cx, |_| {});
+                            column().grow(1.).gap(2.).show(cx, |cx| {
+                                text(host_controller_name(&controller.name, lang)).font_size(13.).weight(650).show(cx);
+                                text(controller.address.as_str()).font_size(10.).color(Color::Muted).show(cx);
+                            });
                             if let Some(label) = host_controller_safety(controller.safety.as_deref(), lang) {
-                                text(cx, label).font_size(10).color(Color::Muted);
+                                text(label).font_size(10.).color(Color::Muted).show(cx);
                             }
-                        };
+                        });
                     });
                 }
-            };
+            });
         }
-    };
+    });
 }
 
 fn host_controller_name(name: &str, lang: Lang) -> &str {
@@ -4434,7 +4557,7 @@ fn host_controller_safety(safety: Option<&str>, lang: Lang) -> Option<String> {
 
 #[component]
 #[rustfmt::skip]
-fn controller_view(cx: &mut UiContext, app: &mut Application, side_by_side: bool) {
+fn controller_view(cx: &mut Ui, app: &mut Application, side_by_side: bool) {
     let lang = app.details.lang;
     let intent = connect_intent(app.session, &app.remote);
     let target_locked = matches!(intent, ConnectIntent::Busy(reason) if reason != BusyReason::Server);
@@ -4456,45 +4579,43 @@ fn controller_view(cx: &mut UiContext, app: &mut Application, side_by_side: bool
         RemotePhase::Connecting | RemotePhase::Connected => tr!(lang, "正在建立端到端加密连接", "Establishing an end-to-end encrypted connection"),
         RemotePhase::Idle => tr!(lang, "输入另一台设备显示的 6 位控制码", "Enter the 6-digit control code shown on the other device"),
     };
-    let card = column(cx);
+    let card = column();
     let card = if side_by_side { card.width(0.).grow(1.) } else { card.width_percent(100.) };
-    card.padding_x(24).padding_top(22.).padding_bottom(24.).gap(18).radius(18.).background(Color::Panel).border(1., Color::Border) + |cx| {
-        column(cx).gap(4) + |cx| {
-            text(cx, tr!(lang, "建立连接", "New connection")).font_size(11).weight(600).color(Color::Muted);
-            text(cx, heading).font_size(18).weight(650);
-        };
+    card.padding_x(24.).padding_top(22.).padding_bottom(24.).gap(18.).radius(18.).background(Color::Panel).border(1., Color::Border).show(cx, |cx| {
+        column().gap(4.).show(cx, |cx| {
+            text(tr!(lang, "建立连接", "New connection")).font_size(11.).weight(600).color(Color::Muted).show(cx);
+            text(heading).font_size(18.).weight(650).show(cx);
+        });
 
 
         let previous_code = app.code.clone();
-        let mut response = InputResponse::default();
+        let mut response = TextInputResponse::default();
         let mut clear_draft = false;
-        column(cx).gap(7) + |cx| {
-            row(cx).min_height(28.).align(Align::Center).gap(8) + |cx| {
-                text(cx, tr!(lang, "控制码", "Control code")).font_size(11).weight(650).color(Color::Muted).grow(1.);
+        column().gap(7.).show(cx, |cx| {
+            row().min_height(28.).align(Align::Center).gap(8.).show(cx, |cx| {
+                text(tr!(lang, "控制码", "Control code")).font_size(11.).weight(650).color(Color::Muted).grow(1.).show(cx);
                 if !app.code.is_empty() && !target_locked
-                    && button(cx)
-                        .text(tr!(lang, "清空", "Clear"))
+                    && button(tr!(lang, "清空", "Clear"))
                         .aria_label(tr!(lang, "清空连接信息", "Clear connection details"))
-                        .height(28.)
+                        .height(28.).show(cx)
                         .clicked()
                 {
                     clear_draft = true;
                 }
-            };
-            response = text_input_string(cx, tr!(lang, "控制码", "Control code"), &mut app.code).placeholder("000 000")
+            });
+            response = text_input(tr!(lang, "控制码", "Control code"), &mut app.code).placeholder("000 000")
                 .autofocus(!needs_pairing && app.editing_device.is_none())
                 .navigation(app.server_panel_open)
                 .disabled(target_locked)
-                .width_percent(100.).radius(14.).font_size(26).height(58.).response();
-            text(cx, hint).width_percent(100.).font_size(12)
-                .color(if app.remote.phase == RemotePhase::Failed { Color::Danger } else { Color::Muted });
+                .width_percent(100.).radius(14.).font_size(26.).height(58.).show(cx);
+            column().width_percent(100.).show(cx, |cx| text(hint).font_size(12.).color(if app.remote.phase == RemotePhase::Failed { Color::Danger } else { Color::Muted }).show(cx));
             if app.remote.phase == RemotePhase::Idle {
-                text(cx, tr!(lang,
+                column().width_percent(100.).show(cx, |cx| text(tr!(lang,
                     "在远端电脑上右键 Windows 托盘里的 Airhand 图标，或点击 macOS 菜单栏图标，即可查看 6 位控制码",
                     "Open the Airhand icon menu on the remote computer—right-click it in the Windows system tray or click it in the macOS menu bar—to find its 6-digit control code"
-                )).width_percent(100.).font_size(11).color(Color::Muted);
+                )).font_size(11.).color(Color::Muted).show(cx));
             }
-        };
+        });
         let mut submit_requested = response.submitted();
         if response.navigation() == Some(InputNavigation::Cancel) && app.server_panel_open {
             app.server_panel_open = false;
@@ -4512,106 +4633,103 @@ fn controller_view(cx: &mut UiContext, app: &mut Application, side_by_side: bool
         let known_device = app.saved_devices.iter().find(|device| device.code == app.code)
             .map(device_title);
         if let Some(name) = &known_device {
-            text(cx, tr!(lang, format!("我的设备：{name}"), format!("My devices: {name}"))).font_size(10).color(Color::AccentHover);
+            text(tr!(lang, format!("我的设备：{name}"), format!("My devices: {name}"))).font_size(10.).color(Color::AccentHover).show(cx);
         }
 
         if !app.pairing.is_empty() || needs_pairing {
-            text(cx, tr!(lang, "对方当前的配对码", "Current pairing code"))
-                .width_percent(100.).font_size(11).weight(650).color(Color::Muted);
-            let pairing = text_input_string(cx, tr!(lang, "对方当前的配对码", "Current pairing code"), &mut app.pairing)
+            column().width_percent(100.).show(cx, |cx| text(tr!(lang, "对方当前的配对码", "Current pairing code")).font_size(11.).weight(650).color(Color::Muted).show(cx));
+            let pairing = text_input(tr!(lang, "对方当前的配对码", "Current pairing code"), &mut app.pairing)
                 .placeholder("000 000").autofocus(needs_pairing).disabled(target_locked)
-                .width_percent(100.).font_size(18).height(48.).response();
+                .width_percent(100.).font_size(18.).height(48.).show(cx);
             if pairing.changed() { app.pairing = sanitize_code(&app.pairing); }
             submit_requested |= pairing.submitted();
-            text(cx, tr!(lang,
+            column().width_percent(100.).show(cx, |cx| text(tr!(lang,
                 "输入远端电脑 Airhand 菜单中当前显示的 6 位配对码；配对成功后，对方会记住这台电脑",
                 "Enter the current 6-digit pairing code from the Airhand menu on the remote computer. After pairing, it remembers this computer"
-            )).width_percent(100.).font_size(9).color(Color::Muted);
+            )).font_size(9.).color(Color::Muted).show(cx));
         }
 
-        column(cx).gap(9) + |cx| {
-            text(cx, tr!(lang, "画质", "Quality")).font_size(11).weight(650).color(Color::Muted);
-            row(cx).padding(3).gap(2).radius(10.).background(Color::Surface).border(1., Color::Border) + |cx| {
+        column().gap(9.).show(cx, |cx| {
+            text(tr!(lang, "画质", "Quality")).font_size(11.).weight(650).color(Color::Muted).show(cx);
+            row().padding(3.).gap(2.).radius(10.).background(Color::Surface).border(1., Color::Border).show(cx, |cx| {
                 let selected = Quality::from_settings(&app.quality);
                 for quality in [Quality::Saver, Quality::Balanced, Quality::Smooth, Quality::Hd, Quality::Native] {
                     let label = quality.label(lang);
                     cx.keyed(label, |cx| {
                         let active = selected == Some(quality);
-                        if button_base(cx, label).width(0.).grow(1.).height(28.).radius(7.).selected(active)
+                        if button_base(label).width(0.).grow(1.).height(28.).radius(7.).selected(active)
                             .background(if active { Color::Selection } else { Color::Surface }).hover_background(Color::Control)
                             .disabled(quality_locked)
-                            .children(|cx| {
-                                row(cx).width_percent(100.).height_percent(100.).align(Align::Center)
-                                    .justify(Justify::Center) + |cx| {
-                                    text(cx, label).font_size(12).color(if active { Color::Foreground } else { Color::Muted });
-                                };
+                            .show_children(cx, |cx| {
+                                row().width_percent(100.).height_percent(100.).align(Align::Center)
+                                    .justify(Justify::Center).show(cx, |cx| {
+                                    text(label).font_size(12.).color(if active { Color::Foreground } else { Color::Muted }).show(cx);
+                                });
                             }).response.clicked() {
                             app.set_quality(quality.apply(app.quality));
                         }
                     });
                 }
-            };
-            text(cx, quality_summary(&app.quality, lang)).font_size(10).color(Color::Muted);
-        };
+            });
+            text(quality_summary(&app.quality, lang)).font_size(10.).color(Color::Muted).show(cx);
+        });
 
         if let Some(problem) = &app.remote.problem {
             let failed = app.remote.phase == RemotePhase::Failed;
-            row(cx).min_height(44.).padding_x(12).padding_y(9).gap(10).align(Align::Center)
-                .radius(11.).background(Color::Control).border(1., if failed { Color::Danger } else { Color::Warning }) + |cx| {
-                text(cx, if failed { tr!(lang, "连接提示", "Connection") } else { tr!(lang, "正在恢复", "Recovering") }).font_size(10).weight(680)
-                    .color(if failed { Color::Danger } else { Color::Warning });
-                text(cx, connection_problem_text(problem, lang)).width(0.).grow(1.).font_size(10)
-                    .color(if failed { Color::Danger } else { Color::Warning });
-            };
+            row().min_height(44.).padding_x(12.).padding_y(9.).gap(10.).align(Align::Center)
+                .radius(11.).background(Color::Control).border(1., if failed { Color::Danger } else { Color::Warning }).show(cx, |cx| {
+                text(if failed { tr!(lang, "连接提示", "Connection") } else { tr!(lang, "正在恢复", "Recovering") }).font_size(10.).weight(680)
+                    .color(if failed { Color::Danger } else { Color::Warning }).show(cx);
+                column().width(0.).grow(1.).show(cx, |cx| text(connection_problem_text(problem, lang)).font_size(10.).color(if failed { Color::Danger } else { Color::Warning }).show(cx));
+            });
         }
 
         if !app.remote.server_online && let Some(problem) = &app.remote.server_problem {
-            row(cx).min_height(44.).padding_x(12).padding_y(9).gap(10).align(Align::Center)
-                .radius(11.).background(Color::Control).border(1., Color::Warning) + |cx| {
-                text(cx, tr!(lang, "中转服务器", "Relay server")).font_size(10).weight(680).color(Color::Warning);
-                column(cx).width(0.).grow(1.).gap(2) + |cx| {
-                    text(cx, connection_problem_text(problem, lang)).width_percent(100.).font_size(10).color(Color::Warning);
-                    text(cx, tr!(lang, "Airhand 正在自动重试，无需反复点击连接", "Airhand is retrying automatically; you don't need to click Connect repeatedly"))
-                        .width_percent(100.).font_size(9).color(Color::Muted);
-                };
-            };
+            row().min_height(44.).padding_x(12.).padding_y(9.).gap(10.).align(Align::Center)
+                .radius(11.).background(Color::Control).border(1., Color::Warning).show(cx, |cx| {
+                text(tr!(lang, "中转服务器", "Relay server")).font_size(10.).weight(680).color(Color::Warning).show(cx);
+                column().width(0.).grow(1.).gap(2.).show(cx, |cx| {
+                    column().width_percent(100.).show(cx, |cx| text(connection_problem_text(problem, lang)).font_size(10.).color(Color::Warning).show(cx));
+                    column().width_percent(100.).show(cx, |cx| text(tr!(lang, "Airhand 正在自动重试，无需反复点击连接", "Airhand is retrying automatically; you don't need to click Connect repeatedly")).font_size(9.).color(Color::Muted).show(cx));
+                });
+            });
         }
 
         let disabled = !valid_control_code(&app.code)
             || !app.remote.server_online
             || matches!(intent, ConnectIntent::Busy(_))
             || (intent == ConnectIntent::Pair && app.pairing.len() != 6);
-        row(cx).gap(10) + |cx| {
-            let clicked = button(cx).text(intent.label(lang)).primary().grow(1.).height(48.).disabled(disabled).clicked();
+        row().gap(10.).show(cx, |cx| {
+            let clicked = button(intent.label(lang)).primary().grow(1.).height(48.).disabled(disabled).show(cx).clicked();
             if clicked || (submit_requested && !disabled) {
                 app.start_connection();
             }
             let terminal_disabled = disabled || app.controller_hub.is_none();
-            if button(cx).icon(&TERMINAL_ICON).text(tr!(lang, "终端", "Terminal")).height(48.).disabled(terminal_disabled).clicked() {
+            if button(tr!(lang, "终端", "Terminal")).icon(&TERMINAL_ICON).height(48.).disabled(terminal_disabled).show(cx).clicked() {
                 let code = app.code.clone();
                 let pairing = (!app.pairing.is_empty()).then(|| app.pairing.clone());
                 app.start_terminal_for(&code, pairing);
                 cx.request_rebuild();
             }
-        };
-    };
+        });
+    });
 }
 
 #[component]
-fn home_icon_button(cx: &mut UiContext, label: &str, icon: &'static SvgAsset) -> bool {
-    button_base(cx, label)
+fn home_icon_button(cx: &mut Ui, label: &str, icon: &'static SvgAsset) -> bool {
+    button_base(label)
         .width(28.)
         .height(28.)
         .radius(8.)
         .hover_background(Color::Selection)
-        .children(|cx| {
-            row(cx)
+        .show_children(cx, |cx| {
+            row()
                 .width_percent(100.)
                 .height_percent(100.)
                 .align(Align::Center)
                 .justify(Justify::Center)
-                .children(|cx| {
-                    svg(cx, icon).size(15., 15.).color(Color::Foreground);
+                .show(cx, |cx| {
+                    svg(icon).size(15., 15.).color(Color::Foreground).show(cx);
                 });
         })
         .response
@@ -4620,7 +4738,7 @@ fn home_icon_button(cx: &mut UiContext, label: &str, icon: &'static SvgAsset) ->
 
 #[component]
 #[rustfmt::skip]
-fn my_devices_view(cx: &mut UiContext, app: &mut Application) {
+fn my_devices_view(cx: &mut Ui, app: &mut Application) {
     let lang = app.details.lang;
     enum DeviceAction {
         Connect(String),
@@ -4644,65 +4762,65 @@ fn my_devices_view(cx: &mut UiContext, app: &mut Application) {
         .removed_device
         .as_ref()
         .map(|removed| device_title(&removed.device));
-    column(cx).gap(9) + |cx| {
-        row(cx).height(38.).align(Align::Center).gap(10) + |cx| {
-            text(cx, tr!(lang, "我的设备", "My devices")).font_size(16).weight(650);
+    column().gap(9.).show(cx, |cx| {
+        row().height(38.).align(Align::Center).gap(10.).show(cx, |cx| {
+            text(tr!(lang, "我的设备", "My devices")).font_size(16.).weight(650).show(cx);
             if !app.saved_devices.is_empty() {
-                text(cx, app.saved_devices.len().to_string()).font_size(10).color(Color::Muted);
+                text(app.saved_devices.len().to_string()).font_size(10.).color(Color::Muted).show(cx);
             }
-            row(cx).grow(1.).end();
+            row().grow(1.).show(cx, |_| {});
             if app.saved_devices.len() >= 7 {
-                column(cx).width(230.) + |cx| {
+                column().width(230.).show(cx, |cx| {
                     device_search_field(cx, &mut app.device_query, lang);
-                };
+                });
             } else if !app.saved_devices.is_empty() {
-                text(cx, tr!(lang, "连接过的电脑会自动保存在这里", "Computers you connect to are saved here")).font_size(10).color(Color::Muted);
+                text(tr!(lang, "连接过的电脑会自动保存在这里", "Computers you connect to are saved here")).font_size(10.).color(Color::Muted).show(cx);
             }
-        };
+        });
         if let Some(error) = &app.device_error {
-            row(cx).min_height(36.).padding_x(12).padding_y(8).gap(10).align(Align::Center)
-                .radius(10.).background(Color::Control).border(1., Color::Danger) + |cx| {
-                text(cx, error.as_str()).width(0.).grow(1.).font_size(10).color(Color::Danger);
-            };
+            row().min_height(36.).padding_x(12.).padding_y(8.).gap(10.).align(Align::Center)
+                .radius(10.).background(Color::Control).border(1., Color::Danger).show(cx, |cx| {
+                column().width(0.).grow(1.).show(cx, |cx| text(error.as_str()).font_size(10.).color(Color::Danger).show(cx));
+            });
         }
         if let Some(name) = &removed_name {
-            row(cx).height(38.).padding_x(12).gap(10).align(Align::Center)
-                .radius(10.).background(Color::Selection).border(1., Color::AccentHover) + |cx| {
-                text(cx, tr!(lang, format!("已移除 {name}"), format!("Removed {name}"))).width(0.).grow(1.).font_size(11);
-                if button(cx).text(tr!(lang, "撤销", "Undo")).height(28.).clicked() {
+            row().height(38.).padding_x(12.).gap(10.).align(Align::Center)
+                .radius(10.).background(Color::Selection).border(1., Color::AccentHover).show(cx, |cx| {
+                column().width(0.).grow(1.).show(cx, |cx| text(tr!(lang, format!("已移除 {name}"), format!("Removed {name}"))).font_size(11.).show(cx));
+                if button(tr!(lang, "撤销", "Undo")).height(28.).show(cx).clicked() {
                     device_action = Some(DeviceAction::UndoRemove);
                 }
-            };
+            });
         }
         if app.saved_devices.is_empty() {
-            row(cx).min_height(54.).padding(14).align(Align::Center).justify(Justify::Center)
-                .radius(12.).background(Color::Panel).border(1., Color::Border) + |cx| {
-                text(cx, tr!(lang, "连接过的电脑会出现在这里，下次点一下就能连接", "Computers you connect to appear here, so next time it is one click")).font_size(11).color(Color::Muted);
-            };
+            row().min_height(54.).padding(14.).align(Align::Center).justify(Justify::Center)
+                .radius(12.).background(Color::Panel).border(1., Color::Border).show(cx, |cx| {
+                text(tr!(lang, "连接过的电脑会出现在这里，下次点一下就能连接", "Computers you connect to appear here, so next time it is one click")).font_size(11.).color(Color::Muted).show(cx);
+            });
         } else if devices.is_empty() {
-            row(cx).min_height(54.).align(Align::Center).justify(Justify::Center) + |cx| {
-                text(cx, tr!(lang, "没有匹配的设备", "No matching devices")).font_size(11).color(Color::Muted);
-            };
+            row().min_height(54.).align(Align::Center).justify(Justify::Center).show(cx, |cx| {
+                text(tr!(lang, "没有匹配的设备", "No matching devices")).font_size(11.).color(Color::Muted).show(cx);
+            });
         } else {
-            column(cx).display(Display::Grid).grid_columns(vec![Track::Fr(1.); columns]).gap(10) + |cx| {
+            grid().grid_columns(vec![Track::Fr(1.); columns]).gap(10.).show(cx, |cx| {
                 for (index, device) in devices.iter().enumerate() {
                     let editing = app.editing_device.as_deref() == Some(device.code.as_str());
                     let open_session = open_device_session(app, &device.code, lang);
                     let metadata = saved_device_metadata(device, open_session.as_ref(), devices_now_ms, lang);
                     let key = device.code.parse::<usize>().unwrap_or(index);
                     cx.keyed(key, |cx| {
-                        row(cx).min_width(0.).height(62.).padding_x(10).gap(5).align(Align::Center)
-                            .radius(14.).background(Color::Panel).border(1., if editing { Color::AccentHover } else { Color::Border }) + |cx| {
-                            column(cx).width(30.).height(30.).radius(10.).background(Color::Selection)
-                                .align(Align::Center).justify(Justify::Center) + |cx| {
-                                text(cx, device_title(device).chars().next().unwrap_or('远').to_uppercase().to_string())
-                                    .font_size(12).weight(750).color(Color::AccentHover);
-                            };
+                        row().min_width(0.).height(62.).padding_x(10.).gap(5.).align(Align::Center)
+                            .radius(14.).background(Color::Panel).border(1., if editing { Color::AccentHover } else { Color::Border }).show(cx, |cx| {
+                            column().width(30.).height(30.).radius(10.).background(Color::Selection)
+                                .align(Align::Center).justify(Justify::Center).show(cx, |cx| {
+                                text(device_title(device).chars().next().unwrap_or('远').to_uppercase().to_string())
+                                    .font_size(12.).weight(750).color(Color::AccentHover).show(cx);
+                            });
                             if editing {
-                                let response = text_input(cx, tr!(lang, format!("{} 的名称", device.code), format!("Name for {}", device.code)), &app.device_name_buffer)
+                                let response = text_input(tr!(lang, format!("{} 的名称", device.code), format!("Name for {}", device.code)), &mut app.device_name_buffer)
                                     .placeholder(device.name.as_str()).height(36.).width(0.).grow(1.)
-                                    .autofocus(true).navigation(true).response();
-                                rename_blurred |= app.device_rename_blurred(response.focused());
+                                    .autofocus(true).navigation(true).rebuild_on_focus(true).show(cx);
+                                rename_blurred |= app.device_rename_blurred(response.focused);
                                 if response.submitted() {
                                     device_action = Some(DeviceAction::CommitRename);
                                 } else if response.navigation() == Some(InputNavigation::Cancel) {
@@ -4722,21 +4840,21 @@ fn my_devices_view(cx: &mut UiContext, app: &mut Application) {
                                 } else {
                                     tr!(lang, format!("连接 {}", device_title(device)), format!("Connect to {}", device_title(device)))
                                 };
-                                let response = button_base(cx, action_label)
-                                    .width(0.).grow(1.).height(48.).padding_x(7).gap(2)
+                                let response = button_base(action_label)
+                                    .width(0.).grow(1.).height(48.).padding_x(7.).gap(2.)
                                     .radius(8.).hover_background(Color::Control).pressed_background(Color::Selection)
                                     .disabled(unavailable)
-                                    .children(|cx| {
-                                        column(cx).width_percent(100.).gap(2).clip(true) + |cx| {
-                                            text(cx, device_title(device)).font_size(13).weight(650).ellipsis(true);
-                                            row(cx).align(Align::Center).gap(5).clip(true) + |cx| {
+                                    .show_children(cx, |cx| {
+                                        column().width_percent(100.).gap(2.).clip(true).show(cx, |cx| {
+                                            text(device_title(device)).font_size(13.).weight(650).ellipsis(true).show(cx);
+                                            row().align(Align::Center).gap(5.).clip(true).show(cx, |cx| {
                                                 if let Some(session) = &open_session {
-                                                    column(cx).width(6.).height(6.).radius(3.)
-                                                        .background(session_phase_color(session.phase)).shrink(0.).end();
+                                                    column().width(6.).height(6.).radius(3.)
+                                                        .background(session_phase_color(session.phase)).shrink(0.).show(cx, |_| {});
                                                 }
-                                                text(cx, metadata.as_str()).font_size(10).color(Color::Muted).ellipsis(true);
-                                            };
-                                        };
+                                                text(metadata.as_str()).font_size(10.).color(Color::Muted).ellipsis(true).show(cx);
+                                            });
+                                        });
                                     });
                                 if response.response.clicked() {
                                     device_action = Some(if open_session.is_some() {
@@ -4750,8 +4868,8 @@ fn my_devices_view(cx: &mut UiContext, app: &mut Application) {
                                 let terminal_label = tr!(lang,
                                     format!("打开 {} 的终端", device_title(device)),
                                     format!("Open terminal for {}", device_title(device)));
-                                if button(cx).icon(&TERMINAL_ICON).aria_label(terminal_label)
-                                    .ghost().width(28.).height(28.).disabled(terminal_unavailable).clicked() {
+                                if button("").icon(&TERMINAL_ICON).aria_label(terminal_label)
+                                    .ghost().width(28.).height(28.).disabled(terminal_unavailable).show(cx).clicked() {
                                     device_action = Some(DeviceAction::Terminal(device.code.clone()));
                                 }
                                 if home_icon_button(cx, tr!(lang, "改名", "Rename"), &RENAME_ICON) {
@@ -4761,12 +4879,12 @@ fn my_devices_view(cx: &mut UiContext, app: &mut Application) {
                                     device_action = Some(DeviceAction::Remove(device.code.clone()));
                                 }
                             }
-                        };
+                        });
                     });
                 }
-            };
+            });
         }
-    };
+    });
     // Match the Tauri editor's onBlur behavior. If the same click also starts
     // another action, persist the old name first and then honor that action.
     if rename_blurred
@@ -4798,8 +4916,8 @@ const SESSION_POPOVER_TOP: f32 = TITLE_BAR_HEIGHT + SESSION_BAR_HEIGHT + 4.;
 
 #[component]
 #[rustfmt::skip]
-fn remote_view(cx: &mut UiContext, app: &mut Application) {
-    let bar = appearance::chrome(cx.theme());
+fn remote_view(cx: &mut Ui, app: &mut Application) {
+    let bar = appearance::chrome(*cx.theme());
     let lang = app.details.lang;
     let compact = cx.viewport_width() < 1_280.;
     // Immersive chrome is capped at 1100 px like Tauri's floating toolbar,
@@ -4807,6 +4925,7 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
     // Keep panel layout tied to the viewport: conflating the two made a wide
     // fullscreen quality panel disappear behind the native video surface.
     let toolbar_compact = remote_toolbar_compact(cx.viewport_width(), app.fullscreen);
+    let short_labels = toolbar_compact || cx.viewport_width() < 1_440.;
     let displays = app.remote.displays.clone();
     if displays.len() < 2 {
         app.displays_open = false;
@@ -4838,7 +4957,7 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
         || app.mic_open
         || app.sessions_open
         || app.connection_open;
-    let pointer_y = cx.pointer_position().map(|(_, y)| y);
+    let pointer_y = cx.pointer_position().map(|p| p.y);
     let viewport_height = cx.viewport_size()[1];
     let chrome_visible = remote_chrome_visible(
         app.fullscreen,
@@ -4850,17 +4969,17 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
         viewport_height,
     );
     if !app.fullscreen {
-        column(cx).height(SESSION_BAR_HEIGHT).shrink(0.).end();
+        column().height(SESSION_BAR_HEIGHT).shrink(0.).show(cx, |_| {});
     }
-    column(cx).width_percent(100.).height(0.).grow(1.)
+    column().width_percent(100.).height(0.).grow(1.)
         .min_height(if app.quality_open { 180. } else if panel_open { 220. } else { 320. })
-        .background(Color::Literal(0x000000)).clip(true) + |cx| {
-        column(cx).key("video").width_percent(100.).height_percent(100.)
-            .background(Color::Literal(0x000000)).end();
+        .background(Color::Literal(0x000000)).clip(true).show(cx, |cx| {
+        column().key("video").width_percent(100.).height_percent(100.)
+            .background(Color::Literal(0x000000)).show(cx, |cx| { if let Some(surface) = &app.surface { hosted(surface).width_full().height_full().show(cx); } });
         if app.remote.phase != RemotePhase::Connected {
             remote_session_overlay(cx, app);
         }
-    };
+    });
     if !chrome_visible {
         if app.mouse_lock_hint_visible() {
             remote_mouse_lock_hint(cx, lang);
@@ -4885,17 +5004,17 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
     let mut av_sync_setting = None;
     let mut mic_setting = None;
     if let Some(notice) = &app.remote.notice {
-        let _ = row(cx).min_height(44.).shrink(0.)
-            .padding_x(14).padding_y(7).gap(10).align(Align::Center)
-            .background(Color::Panel).border(1., Color::Warning) + |cx| {
-            text(cx, tr!(lang, "远端提示", "Remote notice")).font_size(10).color(Color::Warning);
-            text(cx, notice.text(lang)).width(0.).grow(1.).font_size(10).color(Color::Warning);
-            if button(cx).text(tr!(lang, "关闭", "Dismiss"))
+        let _ = row().min_height(44.).shrink(0.)
+            .padding_x(14.).padding_y(7.).gap(10.).align(Align::Center)
+            .background(Color::Panel).border(1., Color::Warning).show(cx, |cx| {
+            text(tr!(lang, "远端提示", "Remote notice")).font_size(10.).color(Color::Warning).show(cx);
+            column().width(0.).grow(1.).show(cx, |cx| text(notice.text(lang)).font_size(10.).color(Color::Warning).show(cx));
+            if button(tr!(lang, "关闭", "Dismiss"))
                 .aria_label(tr!(lang, "关闭远端提示", "Dismiss remote notice"))
-                .height(28.).clicked() {
+                .height(28.).show(cx).clicked() {
                 dismiss_notice = true;
             }
-        };
+        });
     }
     if dismiss_notice {
         app.remote.notice = None;
@@ -4974,39 +5093,30 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
     }
     let floating_bar = app.fullscreen;
     let (floating_left, floating_width) = immersive_toolbar_geometry(cx.viewport_width());
-    let control_bar = row(cx).height(if floating_bar { 38. } else { SESSION_BAR_HEIGHT }).shrink(0.)
-        .padding_x(if toolbar_compact { 8 } else { 14 })
-        .gap(if toolbar_compact { 6 } else { 10 })
+    let control_bar = row().height(if floating_bar { 38. } else { SESSION_BAR_HEIGHT }).shrink(0.)
+        .padding_x(if toolbar_compact { 8. } else { 14. })
+        .gap(if toolbar_compact { 6. } else { 10. })
         .align(Align::Center).background(bar);
     let control_bar = if floating_bar {
-        control_bar.position(Position::Absolute).inset_left(floating_left)
-            .inset_top(8.).width(floating_width).radius(14.)
+        control_bar.absolute(floating_left,8.).width(floating_width).radius(14.)
             .border(1., Color::Border).elevation(Elevation::PANEL)
     } else {
-        control_bar.position(Position::Absolute).inset_left(0.).inset_top(TITLE_BAR_HEIGHT)
+        control_bar.absolute(0.,TITLE_BAR_HEIGHT)
             .width_percent(100.).border(1., Color::Border)
     };
-    control_bar + |cx| {
+    control_bar.show(cx, |cx| {
         let local_error = app.remote.mic_error.as_deref().or(app.remote.audio_error.as_deref());
         let remote_mic_error = app.mic_enabled.then_some(app.remote.mic_detail.as_deref()).flatten();
         let visible_error = local_error.or(remote_mic_error);
-        if cx.viewport_width() >= 1_440. || visible_error.is_some() {
-            text(cx, i18n::runtime_text(lang, visible_error.unwrap_or(app.remote.status.as_str())))
-                .font_size(10).color(if visible_error.is_some() { Color::Danger } else { Color::Success }).grow(1.);
-        } else if cx.viewport_width() >= 980. && !app.fullscreen {
-            row(cx).width(0.).grow(1.).clip(true) + |cx| {
-                session_stats(cx, &app.remote, lang);
-            };
-        } else {
-            row(cx).grow(1.).end();
-        }
+        let title = controller_session_title(&app.code, &app.remote, &app.saved_devices, lang);
+        session_stats(cx, &app.remote, &title, visible_error, lang);
         if let Some((position, count)) = session_position {
             let label = if toolbar_compact {
                 format!("▦ {position}/{count}")
             } else {
                 tr!(lang, format!("会话 {position}/{count}"), format!("Session {position}/{count}"))
             };
-            if button(cx).text(label).height(28.).primary_if(app.sessions_open).clicked() {
+            if button(label).height(28.).primary_if(app.sessions_open).show(cx).clicked() {
                 app.sessions_open = !app.sessions_open;
                 app.quality_open = false;
                 app.shortcuts_open = false;
@@ -5031,7 +5141,7 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
                     }
                 },
             );
-            if button(cx).text(label).height(28.).primary_if(app.displays_open).clicked() {
+            if button(label).height(28.).primary_if(app.displays_open).show(cx).clicked() {
                 app.displays_open = !app.displays_open;
                 app.quality_open = false;
                 app.shortcuts_open = false;
@@ -5044,8 +5154,8 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
         }
         let preset = Quality::from_settings(&app.quality);
         let quality_name = preset.map(|preset| preset.label(lang)).unwrap_or(tr!(lang, "自定义", "Custom"));
-        let quality_label = if toolbar_compact { tr!(lang, "画质", "Quality").into() } else { tr!(lang, format!("画质：{quality_name}"), format!("Quality: {quality_name}")) };
-        if button(cx).text(quality_label).height(28.).primary_if(app.quality_open).clicked() {
+        let quality_label = if short_labels { tr!(lang, "画质", "Quality").into() } else { tr!(lang, format!("画质：{quality_name}"), format!("Quality: {quality_name}")) };
+        if button(quality_label).height(28.).primary_if(app.quality_open).show(cx).clicked() {
             app.quality_open = !app.quality_open;
             app.shortcuts_open = false;
             app.displays_open = false;
@@ -5059,13 +5169,13 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
             ViewMode::Fit => tr!(lang, "适应", "Fit"),
             ViewMode::Original => "100%",
         };
-        if button(cx).text(view_label).height(28.).primary_if(app.view_mode == ViewMode::Original).clicked() {
+        if button(view_label).height(28.).primary_if(app.view_mode == ViewMode::Original).show(cx).clicked() {
             dismiss_panel = true;
             toggle_view_mode = true;
         }
-        let clipboard_label = if toolbar_compact { tr!(lang, "剪贴板", "Clipboard") } else if app.clipboard_sync { tr!(lang, "剪贴板：同步", "Clipboard: Sync") } else { tr!(lang, "剪贴板：关闭", "Clipboard: Off") };
-        if button(cx).text(clipboard_label)
-            .height(28.).primary_if(app.clipboard_open).clicked() {
+        let clipboard_label = if short_labels { tr!(lang, "剪贴板", "Clipboard") } else if app.clipboard_sync { tr!(lang, "剪贴板：同步", "Clipboard: Sync") } else { tr!(lang, "剪贴板：关闭", "Clipboard: Off") };
+        if button(clipboard_label)
+            .height(28.).primary_if(app.clipboard_open).show(cx).clicked() {
             app.clipboard_open = !app.clipboard_open;
             app.quality_open = false;
             app.shortcuts_open = false;
@@ -5075,7 +5185,7 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
             app.sessions_open = false;
             app.connection_open = false;
         }
-        if button(cx).text(tr!(lang, "快捷键", "Shortcuts")).height(28.).primary_if(app.shortcuts_open).clicked() {
+        if button(tr!(lang, "快捷键", "Shortcuts")).height(28.).primary_if(app.shortcuts_open).show(cx).clicked() {
             app.shortcuts_open = !app.shortcuts_open;
             app.quality_open = false;
             app.displays_open = false;
@@ -5093,8 +5203,8 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
             toolbar_compact,
             lang,
         );
-        if button(cx).text(audio_label)
-            .height(28.).primary_if(app.audio_open).clicked() {
+        if button(audio_label)
+            .height(28.).primary_if(app.audio_open).show(cx).clicked() {
             app.audio_open = !app.audio_open;
             app.quality_open = false;
             app.shortcuts_open = false;
@@ -5110,8 +5220,8 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
             app.remote.mic_error.is_some(),
             toolbar_compact,
             lang,
-        ) && button(cx).text(mic_label)
-            .height(28.).primary_if(app.mic_open).clicked() {
+        ) && button(mic_label)
+            .height(28.).primary_if(app.mic_open).show(cx).clicked() {
             app.mic_open = !app.mic_open;
             app.quality_open = false;
             app.shortcuts_open = false;
@@ -5127,31 +5237,29 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
             } else {
                 tr!(lang, "锁定鼠标", "Lock mouse")
             };
-            if button(cx)
-                .text(mouse_label)
+            if button(mouse_label)
                 .height(28.)
-                .primary_if(app.remote.mouse_locked)
+                .primary_if(app.remote.mouse_locked).show(cx)
                 .clicked()
             {
                 dismiss_panel = true;
                 toggle_mouse_lock = true;
             }
         }
-        if button(cx).text(if app.fullscreen { tr!(lang, "退出全屏", "Exit full screen") } else { tr!(lang, "全屏", "Full screen") })
-            .height(28.).primary_if(app.fullscreen).clicked() {
+        if button(if app.fullscreen { tr!(lang, "退出全屏", "Exit full screen") } else { tr!(lang, "全屏", "Full screen") })
+            .height(28.).primary_if(app.fullscreen).show(cx).clicked() {
             dismiss_panel = true;
             toggle_fullscreen = true;
         }
-        if button(cx)
-            .text(if toolbar_compact { "⏻" } else { tr!(lang, "断开", "Disconnect") })
+        if button(if toolbar_compact { "⏻" } else { tr!(lang, "断开", "Disconnect") })
             .aria_label(tr!(lang, "断开并关闭当前会话", "Disconnect and close this session"))
-            .height(28.).clicked() {
+            .height(28.).show(cx).clicked() {
             dismiss_panel = true;
             close_session = true;
         }
         if !toolbar_compact && app.remote.phase == RemotePhase::Connected {
             if cx.viewport_width() >= 1_440. {
-                text(cx, format!("{} × {}", app.remote.width, app.remote.height)).font_size(10).color(Color::Muted);
+                text(format!("{} × {}", app.remote.width, app.remote.height)).font_size(10.).color(Color::Muted).show(cx);
             }
             let route = if app.remote.direct { tr!(lang, "直连", "Direct") } else { tr!(lang, "中转", "Relayed") };
             let label = tr!(lang,
@@ -5162,8 +5270,8 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
                 format!("连接详情：{route}，安全码 {}", app.remote.safety),
                 format!("Connection details: {route}, safety code {}", app.remote.safety)
             );
-            if button(cx).text(label).aria_label(accessibility_label)
-                .height(28.).primary_if(app.connection_open).clicked() {
+            if button(label).aria_label(accessibility_label)
+                .height(28.).primary_if(app.connection_open).show(cx).clicked() {
                 app.connection_open = !app.connection_open;
                 app.quality_open = false;
                 app.shortcuts_open = false;
@@ -5174,7 +5282,7 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
                 app.sessions_open = false;
             }
         }
-    };
+    });
     if app.mouse_lock_hint_visible() {
         remote_mouse_lock_hint(cx, lang);
     }
@@ -5247,53 +5355,46 @@ fn remote_view(cx: &mut UiContext, app: &mut Application) {
 
 #[component]
 #[rustfmt::skip]
-fn remote_mouse_lock_hint(cx: &mut UiContext, lang: Lang) {
-    row(cx).position(Position::Absolute)
-        .inset_left(0.).inset_right(0.).inset_bottom(54.)
-        .padding_x(16).justify(Justify::Center)
-        .elevation(Elevation::PANEL) + |cx| {
-        text(cx, tr!(lang,
+fn remote_mouse_lock_hint(cx: &mut Ui, lang: Lang) {
+    row().absolute_bottom_right(0.,54.).width_full()
+        .padding_x(16.).justify(Justify::Center)
+        .elevation(Elevation::PANEL).show(cx, |cx| {
+        column().width_percent(100.).max_width(650.).padding_x(16.).padding_y(10.).radius(10.).background(Color::Panel).border(1., Color::Border).show(cx, |cx| text(tr!(lang,
             "鼠标已锁定在画面上，长按 Esc 或按 Ctrl + Alt + Shift + M 解除",
             "The mouse is locked to the picture. Hold Esc or press Ctrl + Alt + Shift + M to unlock"
-        ))
-            .width_percent(100.).max_width(650.)
-            .padding_x(16).padding_y(10)
-            .radius(10.).background(Color::Panel).border(1., Color::Border)
-            .font_size(12).weight(650);
-    };
+        )).font_size(12.).weight(650).show(cx));
+    });
 }
 
 #[component]
 #[rustfmt::skip]
-fn connection_panel(cx: &mut UiContext, remote: &RemoteSnapshot, fullscreen: bool, lang: Lang) {
+fn connection_panel(cx: &mut Ui, remote: &RemoteSnapshot, fullscreen: bool, lang: Lang) {
     let route = if remote.direct { tr!(lang, "直连", "Direct") } else { tr!(lang, "中转", "Relayed") };
     let width = (cx.viewport_width() - 16.).min(430.);
     let right = remote_panel_right(cx.viewport_width(), fullscreen);
-    let panel = column(cx).position(Position::Absolute).inset_right(right);
-    let panel = if fullscreen { panel.inset_top(54.) } else { panel.inset_top(SESSION_POPOVER_TOP) };
+    let panel = scroll().absolute_right(right, if fullscreen {54.} else {SESSION_POPOVER_TOP});
     let _ = panel
-        .width(width).max_height(360.).scroll_y(true).padding(14).gap(12).radius(14.)
-        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL) + |cx| {
-            text(cx, tr!(lang, "连接与安全", "Connection & security"))
-                .width_percent(100.).font_size(12).weight(720);
-            column(cx).width_percent(100.).gap(5) + |cx| {
-                row(cx).width_percent(100.).align(Align::Center).gap(8) + |cx| {
-                    text(cx, tr!(lang, "画面路径", "Video route")).font_size(10).color(Color::Muted).grow(1.);
-                    text(cx, route).font_size(11).weight(700).color(if remote.direct { Color::Success } else { Color::Warning });
-                };
-                text(cx, tr!(lang,
+        .width(width).height(256.).padding(14.).gap(12.).radius(14.)
+        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL).show(cx, |cx| {
+            column().width_percent(100.).show(cx, |cx| text(tr!(lang, "连接与安全", "Connection & security")).font_size(12.).weight(720).show(cx));
+            column().width_percent(100.).gap(5.).show(cx, |cx| {
+                row().width_percent(100.).align(Align::Center).gap(8.).show(cx, |cx| {
+                    text(tr!(lang, "画面路径", "Video route")).font_size(10.).color(Color::Muted).grow(1.).show(cx);
+                    text(route).font_size(11.).weight(700).color(if remote.direct { Color::Success } else { Color::Warning }).show(cx);
+                });
+                column().width_percent(100.).show(cx, |cx| text(tr!(lang,
                     "直连表示两台设备直接传输、不经过服务器；中转表示画面经过服务器。两条路径都可用时，Airhand 自动选择延迟更低的一条。",
                     "Direct sends video between the two devices without going through the server. Relayed sends it through the server. When both paths work, Airhand automatically uses the one with lower latency."
-                )).width_percent(100.).font_size(10).color(Color::Muted);
-            };
-            column(cx).width_percent(100.).gap(5) + |cx| {
-                row(cx).width_percent(100.).align(Align::Center).gap(8) + |cx| {
-                    text(cx, tr!(lang, "安全码", "Safety code")).font_size(10).color(Color::Muted).grow(1.);
-                    text(cx, remote.safety.as_str()).font_size(12).weight(720);
-                };
-                text(cx, remote_safety_hint(lang)).width_percent(100.).font_size(10).color(Color::Muted);
-            };
-        };
+                )).font_size(10.).color(Color::Muted).show(cx));
+            });
+            column().width_percent(100.).gap(5.).show(cx, |cx| {
+                row().width_percent(100.).align(Align::Center).gap(8.).show(cx, |cx| {
+                    text(tr!(lang, "安全码", "Safety code")).font_size(10.).color(Color::Muted).grow(1.).show(cx);
+                    text(remote.safety.as_str()).font_size(12.).weight(720).show(cx);
+                });
+                column().width_percent(100.).show(cx, |cx| text(remote_safety_hint(lang)).font_size(10.).color(Color::Muted).show(cx));
+            });
+        });
 }
 
 fn remote_safety_hint(lang: Lang) -> &'static str {
@@ -5306,7 +5407,7 @@ fn remote_safety_hint(lang: Lang) -> &'static str {
 
 #[component]
 #[rustfmt::skip]
-fn remote_session_overlay(cx: &mut UiContext, app: &mut Application) {
+fn remote_session_overlay(cx: &mut Ui, app: &mut Application) {
     let lang = app.details.lang;
     let phase = app.remote.phase;
     let problem = app.remote.problem.clone();
@@ -5358,67 +5459,64 @@ fn remote_session_overlay(cx: &mut UiContext, app: &mut Application) {
     let mut retry = false;
     let mut close = false;
 
-    column(cx).position(Position::Absolute).inset(0.)
-        .background(Color::Surface).opacity(0.78).end();
-    column(cx).position(Position::Absolute).inset(0.)
-        .padding(24).align(Align::Center).justify(Justify::Center) + |cx| {
-        column(cx).width_percent(100.).max_width(440.).padding(22).gap(13)
+    column().absolute(0.,0.).width_full().height_full()
+        .background(Color::Surface).opacity(0.78).show(cx, |_| {});
+    column().absolute(0.,0.).width_full().height_full()
+        .padding(24.).align(Align::Center).justify(Justify::Center).show(cx, |cx| {
+        column().width_percent(100.).max_width(440.).padding(22.).gap(13.)
             .radius(18.).background(Color::Panel).border(1., if failed { Color::Danger } else { Color::Border })
-            .elevation(Elevation::PANEL) + |cx| {
-            row(cx).align(Align::Center).gap(11) + |cx| {
+            .elevation(Elevation::PANEL).show(cx, |cx| {
+            row().align(Align::Center).gap(11.).show(cx, |cx| {
                 if failed {
-                    column(cx).width(30.).height(30.).radius(10.).background(Color::Control)
-                        .align(Align::Center).justify(Justify::Center) + |cx| {
-                        text(cx, "!").font_size(16).weight(800).color(Color::Danger);
-                    };
+                    column().width(30.).height(30.).radius(10.).background(Color::Control)
+                        .align(Align::Center).justify(Justify::Center).show(cx, |cx| {
+                        text("!").font_size(16.).weight(800).color(Color::Danger).show(cx);
+                    });
                 } else {
-                    column(cx).width(30.).height(30.).align(Align::Center).justify(Justify::Center) + |cx| {
-                        spinner(cx);
-                    };
+                    column().width(30.).height(30.).align(Align::Center).justify(Justify::Center).show(cx, |cx| {
+                        spinner(cx,18.);
+                    });
                 }
-                column(cx).width(0.).grow(1.).gap(3) + |cx| {
-                    text(cx, title).font_size(17).weight(700);
-                    text(cx, hint).width_percent(100.).font_size(10).color(Color::Muted);
-                };
-            };
+                column().width(0.).grow(1.).gap(3.).show(cx, |cx| {
+                    text(title).font_size(17.).weight(700).show(cx);
+                    column().width_percent(100.).show(cx, |cx| text(hint).font_size(10.).color(Color::Muted).show(cx));
+                });
+            });
             if let Some(problem) = &problem {
-                text(cx, connection_problem_text(problem, lang)).width_percent(100.)
-                    .padding(11).radius(10.).background(Color::Surface)
-                    .font_size(10).color(if failed { Color::Danger } else { Color::Warning });
+                column().width_percent(100.).padding(11.).radius(10.).background(Color::Surface).show(cx, |cx| text(connection_problem_text(problem, lang)).font_size(10.).color(if failed { Color::Danger } else { Color::Warning }).show(cx));
             }
             if phase == RemotePhase::Reconnecting && app.retry_count > 0 {
-                text(cx, tr!(lang,
+                column().width_percent(100.).show(cx, |cx| text(tr!(lang,
                     format!("第 {} 次尝试", app.retry_count),
                     format!("Attempt {}", app.retry_count)
-                )).width_percent(100.).font_size(10).color(Color::Muted);
+                )).font_size(10.).color(Color::Muted).show(cx));
             }
             if phase == RemotePhase::AwaitingApproval && !app.remote.safety.trim().is_empty() {
-                column(cx).width_percent(100.).gap(3) + |cx| {
-                    text(cx, tr!(lang,
+                column().width_percent(100.).gap(3.).show(cx, |cx| {
+                    column().width_percent(100.).show(cx, |cx| text(tr!(lang,
                         format!("安全码 {}", app.remote.safety),
                         format!("Safety code {}", app.remote.safety)
-                    )).width_percent(100.).font_size(11).weight(680);
-                    text(cx, remote_safety_hint(lang)).width_percent(100.).font_size(9).color(Color::Muted);
-                };
+                    )).font_size(11.).weight(680).show(cx));
+                    column().width_percent(100.).show(cx, |cx| text(remote_safety_hint(lang)).font_size(9.).color(Color::Muted).show(cx));
+                });
             }
             if failed && needs_pairing {
-                let response = text_input_string(cx, tr!(lang, "对方当前的配对码", "Current pairing code"), &mut app.pairing)
-                    .placeholder("000 000").font_size(18).height(46.).autofocus(true).response();
+                let response = text_input(tr!(lang, "对方当前的配对码", "Current pairing code"), &mut app.pairing)
+                    .placeholder("000 000").font_size(18.).height(46.).autofocus(true).show(cx);
                 if response.changed() { app.pairing = sanitize_code(&app.pairing); }
                 if response.submitted() && app.pairing.len() == 6 { retry = true; }
             }
-            row(cx).justify(Justify::End).gap(9).wrap(true) + |cx| {
-                if button(cx).text(tr!(lang, "关闭会话", "Close session")).height(34.).clicked() {
+            row().justify(Justify::End).gap(9.).wrap(true).show(cx, |cx| {
+                if button(tr!(lang, "关闭会话", "Close session")).height(34.).show(cx).clicked() {
                     close = true;
                 }
-                if failed && button(cx)
-                    .text(if needs_pairing { tr!(lang, "配对并重新连接", "Pair and reconnect") } else { tr!(lang, "重新连接", "Reconnect") })
-                    .height(34.).primary().disabled(needs_pairing && app.pairing.len() != 6).clicked() {
+                if failed && button(if needs_pairing { tr!(lang, "配对并重新连接", "Pair and reconnect") } else { tr!(lang, "重新连接", "Reconnect") })
+                    .height(34.).primary().disabled(needs_pairing && app.pairing.len() != 6).show(cx).clicked() {
                     retry = true;
                 }
-            };
-        };
-    };
+            });
+        });
+    });
     if close {
         app.close_tab(app.active_tab_id);
     } else if retry {
@@ -5431,7 +5529,7 @@ fn remote_session_overlay(cx: &mut UiContext, app: &mut Application) {
 
 #[rustfmt::skip]
 fn fullscreen_session_panel(
-    cx: &mut UiContext,
+    cx: &mut Ui,
     sessions: &[FullscreenSessionChoice],
     fullscreen: bool,
     lang: Lang,
@@ -5439,17 +5537,16 @@ fn fullscreen_session_panel(
     let mut selected = None;
     let width = (cx.viewport_width() - 16.).min(420.);
     let right = remote_panel_right(cx.viewport_width(), fullscreen);
-    let panel = column(cx).position(Position::Absolute).inset_right(right);
-    let panel = if fullscreen { panel.inset_top(54.) } else { panel.inset_top(SESSION_POPOVER_TOP) };
+    let panel = scroll().absolute_right(right, if fullscreen {54.} else {SESSION_POPOVER_TOP});
     let _ = panel
-        .width(width).max_height(300.)
-        .scroll_y(true).padding(12).gap(7).radius(14.)
-        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL) + |cx| {
-            let _ = row(cx).align(Align::Center).gap(8) + |cx| {
-                text(cx, tr!(lang, "切换远程会话", "Switch remote session"))
-                    .font_size(11).weight(700).grow(1.);
-                text(cx, format!("{}", sessions.len())).font_size(10).color(Color::Muted);
-            };
+        .width(width).height(300.)
+        .padding(12.).gap(7.).radius(14.)
+        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL).show(cx, |cx| {
+            let _ = row().align(Align::Center).gap(8.).show(cx, |cx| {
+                text(tr!(lang, "切换远程会话", "Switch remote session"))
+                    .font_size(11.).weight(700).grow(1.).show(cx);
+                text(format!("{}", sessions.len())).font_size(10.).color(Color::Muted).show(cx);
+            });
             for session in sessions {
                 cx.keyed(session.id as usize, |cx| {
                     let marker = match session.phase {
@@ -5459,19 +5556,19 @@ fn fullscreen_session_panel(
                     };
                     let current = if session.active { tr!(lang, "当前 · ", "Current · ") } else { "" };
                     let label = format!("{marker} {current}{}    {}", session.title, session.detail);
-                    if button(cx).text(label).width_percent(100.).height(34.)
-                        .primary_if(session.active).clicked() {
+                    if button(label).width_percent(100.).height(34.)
+                        .primary_if(session.active).show(cx).clicked() {
                         selected = Some(session.id);
                     }
                 });
             }
-    };
+    });
     selected
 }
 
 #[rustfmt::skip]
 fn display_panel(
-    cx: &mut UiContext,
+    cx: &mut Ui,
     displays: &[DisplayInfo],
     current: u8,
     compact: bool,
@@ -5481,18 +5578,16 @@ fn display_panel(
     let mut selected = None;
     let width = (cx.viewport_width() - 16.).min(if compact { 360. } else { 660. });
     let right = remote_panel_right(cx.viewport_width(), fullscreen);
-    let panel = column(cx).position(Position::Absolute).inset_right(right);
-    let panel = if fullscreen { panel.inset_top(54.) } else { panel.inset_top(SESSION_POPOVER_TOP) };
+    let panel = scroll().absolute_right(right, if fullscreen {54.} else {SESSION_POPOVER_TOP});
     let _ = panel
-        .width(width).max_height(if compact { 230. } else { 180. })
-        .padding_x(14).padding_y(10).gap(7).scroll_y(true).radius(14.)
-        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL) + |cx| {
-        let _ = row(cx).min_height(18.).align(Align::Center).gap(8) + |cx| {
-            text(cx, tr!(lang, "切换显示器", "Switch display")).font_size(10).weight(700);
-            text(cx, tr!(lang, "选择后立即切换远端画面", "Select a display to switch the remote picture immediately"))
-                .width(0.).grow(1.).font_size(9).color(Color::Muted).ellipsis(true);
-        };
-        let _ = row(cx).gap(6).wrap(true) + |cx| {
+        .width(width).height(if compact { 230. } else { 180. })
+        .padding_x(14.).padding_y(10.).gap(7.).radius(14.)
+        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL).show(cx, |cx| {
+        let _ = row().min_height(18.).align(Align::Center).gap(8.).show(cx, |cx| {
+            text(tr!(lang, "切换显示器", "Switch display")).font_size(10.).weight(700).show(cx);
+            column().width(0.).grow(1.).show(cx, |cx| text(tr!(lang, "选择后立即切换远端画面", "Select a display to switch the remote picture immediately")).font_size(9.).color(Color::Muted).ellipsis(true).show(cx));
+        });
+        let _ = row().gap(6.).wrap(true).show(cx, |cx| {
             for display in displays {
                 cx.keyed(display.index as usize, |cx| {
                     let active = display.index == current;
@@ -5507,31 +5602,31 @@ fn display_panel(
                         format!("{name}{primary}，{} × {}", display.width, display.height),
                         format!("{name}{primary}, {} × {}", display.width, display.height)
                     );
-                    let response = button_base(cx, accessible)
+                    let response = button_base(accessible)
                         .width(if compact { 155. } else { 190. }).height(48.)
-                        .padding_x(11).padding_y(6).align(Align::Center).radius(10.)
+                        .padding_x(11.).padding_y(6.).align(Align::Center).radius(10.)
                         .background(if active { Color::Selection } else { Color::Control })
                         .border(1., if active { Color::AccentHover } else { Color::Border })
                         .selected(active)
-                        .children(|cx| {
-                            let _ = column(cx).width(0.).grow(1.).gap(2) + |cx| {
-                                text(cx, format!("{name}{primary}")).width_percent(100.).font_size(10).weight(650).ellipsis(true);
-                                text(cx, format!("{} × {}", display.width, display.height)).font_size(9).color(Color::Muted);
-                            };
+                        .show_children(cx, |cx| {
+                            let _ = column().width(0.).grow(1.).gap(2.).show(cx, |cx| {
+                                column().width_percent(100.).show(cx, |cx| text(format!("{name}{primary}")).font_size(10.).weight(650).ellipsis(true).show(cx));
+                                text(format!("{} × {}", display.width, display.height)).font_size(9.).color(Color::Muted).show(cx);
+                            });
                         });
                     if response.response.clicked() {
                         selected = Some(display.index);
                     }
                 });
             }
-        };
-    };
+        });
+    });
     selected
 }
 
 #[rustfmt::skip]
 fn clipboard_panel(
-    cx: &mut UiContext,
+    cx: &mut Ui,
     current: bool,
     fullscreen: bool,
     lang: Lang,
@@ -5540,31 +5635,30 @@ fn clipboard_panel(
     let mut type_clipboard = false;
     let width = (cx.viewport_width() - 16.).min(360.);
     let right = remote_panel_right(cx.viewport_width(), fullscreen);
-    let panel = column(cx).position(Position::Absolute).inset_right(right);
-    let panel = if fullscreen { panel.inset_top(54.) } else { panel.inset_top(SESSION_POPOVER_TOP) };
+    let panel = column().absolute_right(right, if fullscreen {54.} else {SESSION_POPOVER_TOP});
     let _ = panel
-        .width(width).padding(10).gap(7).radius(14.)
-        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL) + |cx| {
-        let _ = row(cx).min_height(44.).align(Align::Center).gap(10).padding_x(4) + |cx| {
-            let _ = column(cx).width(0.).grow(1.).gap(2) + |cx| {
-                text(cx, tr!(lang, "同步剪贴板", "Clipboard sync")).font_size(11).weight(680);
-                text(cx, tr!(lang,
+        .width(width).padding(10.).gap(7.).radius(14.)
+        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL).show(cx, |cx| {
+        let _ = row().min_height(44.).align(Align::Center).gap(10.).padding_x(4.).show(cx, |cx| {
+            let _ = column().width(0.).grow(1.).gap(2.).show(cx, |cx| {
+                text(tr!(lang, "同步剪贴板", "Clipboard sync")).font_size(11.).weight(680).show(cx);
+                column().width_percent(100.).show(cx, |cx| text(tr!(lang,
                     "自动在本机与远端之间同步文本剪贴板",
                     "Automatically sync text clipboard between this device and the remote"
-                )).width_percent(100.).font_size(9).color(Color::Muted);
-            };
-            switch(cx, tr!(lang, "同步剪贴板", "Clipboard sync"), &mut next);
-        };
-        if button(cx).text(tr!(lang, "把本机剪贴板输入远端", "Type local clipboard on remote"))
+                )).font_size(9.).color(Color::Muted).show(cx));
+            });
+            switch(tr!(lang, "同步剪贴板", "Clipboard sync"), &mut next).show(cx);
+        });
+        if button(tr!(lang, "把本机剪贴板输入远端", "Type local clipboard on remote"))
             .aria_label(tr!(lang, "把本机剪贴板文本输入远端", "Type local clipboard text on the remote"))
-            .width_percent(100.).height(34.).clicked() {
+            .width_percent(100.).height(34.).show(cx).clicked() {
             type_clipboard = true;
         }
-        text(cx, tr!(lang,
+        column().padding_x(4.).show(cx, |cx| text(tr!(lang,
             "适合密码框或不允许直接粘贴的应用",
             "Useful for password fields and apps that block paste"
-        )).padding_x(4).font_size(9).color(Color::Muted);
-    };
+        )).font_size(9.).color(Color::Muted).show(cx));
+    });
     ((next != current).then_some(next), type_clipboard)
 }
 
@@ -5600,7 +5694,7 @@ fn audio_panel_hint(remote: &RemoteSnapshot, enabled: bool, lang: Lang) -> Strin
 
 #[rustfmt::skip]
 fn audio_panel(
-    cx: &mut UiContext,
+    cx: &mut Ui,
     current_audio: bool,
     current_sync: bool,
     remote: &RemoteSnapshot,
@@ -5611,31 +5705,28 @@ fn audio_panel(
     let mut next_sync = current_sync;
     let width = (cx.viewport_width() - 16.).min(390.);
     let right = remote_panel_right(cx.viewport_width(), fullscreen);
-    let panel = column(cx).position(Position::Absolute).inset_right(right);
-    let panel = if fullscreen { panel.inset_top(54.) } else { panel.inset_top(SESSION_POPOVER_TOP) };
+    let panel = column().absolute_right(right, if fullscreen {54.} else {SESSION_POPOVER_TOP});
     let _ = panel
-        .width(width).padding(10).gap(7).radius(14.)
-        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL) + |cx| {
-        let _ = row(cx).min_height(48.).align(Align::Center).gap(10).padding_x(4) + |cx| {
-            let _ = column(cx).width(0.).grow(1.).gap(2) + |cx| {
-                text(cx, tr!(lang, "播放远端声音", "Play remote sound")).font_size(11).weight(680);
-                text(cx, audio_panel_hint(remote, next_audio, lang)).width_percent(100.)
-                    .font_size(9).color(if remote.audio_error.is_some() || remote.remote_audio_error.is_some() { Color::Danger } else { Color::Muted });
-            };
-            switch(cx, tr!(lang, "播放远端声音", "Play remote sound"), &mut next_audio);
-        };
-        row(cx).height(1.).background(Color::Border).end();
-        let _ = row(cx).min_height(52.).align(Align::Center).gap(10).padding_x(4) + |cx| {
-            let _ = column(cx).width(0.).grow(1.).gap(2) + |cx| {
-                text(cx, tr!(lang, "自适应音画同步", "Adaptive A/V sync")).font_size(11).weight(680)
-                    .color(if next_audio { Color::Foreground } else { Color::Muted });
-                text(cx, av_sync_button_label(next_audio, next_sync, remote, false, lang))
-                    .width_percent(100.).font_size(9).color(Color::Muted);
-            };
-            switch(cx, tr!(lang, "自适应音画同步", "Adaptive A/V sync"), &mut next_sync)
-                .disabled(!next_audio);
-        };
-    };
+        .width(width).padding(10.).gap(7.).radius(14.)
+        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL).show(cx, |cx| {
+        let _ = row().min_height(48.).align(Align::Center).gap(10.).padding_x(4.).show(cx, |cx| {
+            let _ = column().width(0.).grow(1.).gap(2.).show(cx, |cx| {
+                text(tr!(lang, "播放远端声音", "Play remote sound")).font_size(11.).weight(680).show(cx);
+                column().width_percent(100.).show(cx, |cx| text(audio_panel_hint(remote, next_audio, lang)).font_size(9.).color(if remote.audio_error.is_some() || remote.remote_audio_error.is_some() { Color::Danger } else { Color::Muted }).show(cx));
+            });
+            switch(tr!(lang, "播放远端声音", "Play remote sound"), &mut next_audio).show(cx);
+        });
+        row().height(1.).background(Color::Border).show(cx, |_| {});
+        let _ = row().min_height(52.).align(Align::Center).gap(10.).padding_x(4.).show(cx, |cx| {
+            let _ = column().width(0.).grow(1.).gap(2.).show(cx, |cx| {
+                text(tr!(lang, "自适应音画同步", "Adaptive A/V sync")).font_size(11.).weight(680)
+                    .color(if next_audio { Color::Foreground } else { Color::Muted }).show(cx);
+                column().width_percent(100.).show(cx, |cx| text(av_sync_button_label(next_audio, next_sync, remote, false, lang)).font_size(9.).color(Color::Muted).show(cx));
+            });
+            switch(tr!(lang, "自适应音画同步", "Adaptive A/V sync"), &mut next_sync)
+                .disabled(!next_audio).show(cx);
+        });
+    });
     (
         (next_audio != current_audio).then_some(next_audio),
         (next_sync != current_sync).then_some(next_sync),
@@ -5697,7 +5788,7 @@ fn mic_panel_hint(remote: &RemoteSnapshot, enabled: bool, lang: Lang) -> String 
 
 #[rustfmt::skip]
 fn mic_panel(
-    cx: &mut UiContext,
+    cx: &mut Ui,
     current: bool,
     remote: &RemoteSnapshot,
     fullscreen: bool,
@@ -5707,21 +5798,19 @@ fn mic_panel(
     let width = (cx.viewport_width() - 16.).min(390.);
     let unavailable = remote.mic_state != Some(MicState::Ready);
     let right = remote_panel_right(cx.viewport_width(), fullscreen);
-    let panel = column(cx).position(Position::Absolute).inset_right(right);
-    let panel = if fullscreen { panel.inset_top(54.) } else { panel.inset_top(SESSION_POPOVER_TOP) };
+    let panel = column().absolute_right(right, if fullscreen {54.} else {SESSION_POPOVER_TOP});
     let _ = panel
-        .width(width).padding(10).gap(7).radius(14.)
-        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL) + |cx| {
-        let _ = row(cx).min_height(52.).align(Align::Center).gap(10).padding_x(4) + |cx| {
-            let _ = column(cx).width(0.).grow(1.).gap(2) + |cx| {
-                text(cx, tr!(lang, "发送本机麦克风", "Send this microphone")).font_size(11).weight(680);
-                text(cx, mic_panel_hint(remote, next, lang)).width_percent(100.)
-                    .font_size(9).color(if remote.mic_error.is_some() || (next && unavailable) { Color::Danger } else { Color::Muted });
-            };
-            switch(cx, tr!(lang, "发送本机麦克风", "Send this microphone"), &mut next)
-                .disabled(unavailable);
-        };
-    };
+        .width(width).padding(10.).gap(7.).radius(14.)
+        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL).show(cx, |cx| {
+        let _ = row().min_height(52.).align(Align::Center).gap(10.).padding_x(4.).show(cx, |cx| {
+            let _ = column().width(0.).grow(1.).gap(2.).show(cx, |cx| {
+                text(tr!(lang, "发送本机麦克风", "Send this microphone")).font_size(11.).weight(680).show(cx);
+                column().width_percent(100.).show(cx, |cx| text(mic_panel_hint(remote, next, lang)).font_size(9.).color(if remote.mic_error.is_some() || (next && unavailable) { Color::Danger } else { Color::Muted }).show(cx));
+            });
+            switch(tr!(lang, "发送本机麦克风", "Send this microphone"), &mut next)
+                .disabled(unavailable).show(cx);
+        });
+    });
     (next != current).then_some(next)
 }
 
@@ -5761,7 +5850,7 @@ struct PanelContext {
 
 #[rustfmt::skip]
 fn quality_panel(
-    cx: &mut UiContext,
+    cx: &mut Ui,
     current: QualitySettings,
     current_enhance: EnhanceLevel,
     current_local_cursor: bool,
@@ -5781,16 +5870,14 @@ fn quality_panel(
     let width = (cx.viewport_width() - 16.).min(620.);
     let height = (cx.viewport_size()[1] - 100.).clamp(220., 396.);
     let right = remote_panel_right(cx.viewport_width(), fullscreen);
-    let panel = column(cx).position(Position::Absolute).inset_right(right);
-    let panel = if fullscreen { panel.inset_top(54.) } else { panel.inset_top(SESSION_POPOVER_TOP) };
+    let panel = scroll().absolute_right(right, if fullscreen {54.} else {SESSION_POPOVER_TOP});
     let _ = panel
         .width(width).height(height)
-        .padding_x(14).padding_y(9).gap(8).scroll_y(true).radius(14.)
-        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL) + |cx| {
-        let _ = row(cx).min_height(22.).align(Align::Center).gap(10) + |cx| {
-            text(cx, tr!(lang, "画质设置", "Quality settings")).font_size(11).weight(700);
-            text(cx, tr!(lang, "只改变远端编码；100% 显示在底栏单独设置", "Controls remote encoding; 100% view remains a separate toolbar setting"))
-                .width(0.).grow(1.).font_size(9).color(Color::Muted).ellipsis(true);
+        .padding_x(14.).padding_y(9.).gap(8.).radius(14.)
+        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL).show(cx, |cx| {
+        let _ = row().min_height(22.).align(Align::Center).gap(10.).show(cx, |cx| {
+            text(tr!(lang, "画质设置", "Quality settings")).font_size(11.).weight(700).show(cx);
+            column().width(0.).grow(1.).show(cx, |cx| text(tr!(lang, "只改变远端编码；100% 显示在底栏单独设置", "Controls remote encoding; 100% view remains a separate toolbar setting")).font_size(9.).color(Color::Muted).ellipsis(true).show(cx));
             if !remote.codec.is_empty() {
                 let kind = match remote.encoder_hardware {
                     Some(true) => tr!(lang, "硬件编码", "Hardware"),
@@ -5805,98 +5892,96 @@ fn quality_panel(
                     (true, Some(size)) => format!("{} · {size}", remote.codec),
                     (false, Some(size)) => format!("{} · {kind} · {size}", remote.codec),
                 };
-                text(cx, detail)
-                    .max_width(230.).font_size(9).color(Color::Muted).ellipsis(true);
+                column().max_width(230.).show(cx, |cx| text(detail).font_size(9.).color(Color::Muted).ellipsis(true).show(cx));
             }
-        };
+        });
 
-        let _ = row(cx).min_height(32.).align(Align::Center).gap(8) + |cx| {
-            text(cx, tr!(lang, "预设", "Preset")).width(70.).font_size(10).color(Color::Muted);
+        let _ = row().min_height(32.).align(Align::Center).gap(8.).show(cx, |cx| {
+            column().width(70.).show(cx, |cx| text(tr!(lang, "预设", "Preset")).font_size(10.).color(Color::Muted).show(cx));
             for preset in [Quality::Saver, Quality::Balanced, Quality::Smooth, Quality::Hd, Quality::Native] {
                 cx.keyed(preset.label(lang), |cx| {
-                    if button(cx).text(preset.label(lang)).height(28.).grow(1.)
-                        .primary_if(Quality::from_settings(&next) == Some(preset)).clicked() {
+                    if button(preset.label(lang)).height(28.).grow(1.)
+                        .primary_if(Quality::from_settings(&next) == Some(preset)).show(cx).clicked() {
                         next = preset.apply(next);
                     }
                 });
             }
-        };
+        });
 
-        let _ = row(cx).min_height(32.).align(Align::Center).gap(8) + |cx| {
-            text(cx, tr!(lang, "分辨率", "Resolution")).width(70.).font_size(10).color(Color::Muted);
+        let _ = row().min_height(32.).align(Align::Center).gap(8.).show(cx, |cx| {
+            column().width(70.).show(cx, |cx| text(tr!(lang, "分辨率", "Resolution")).font_size(10.).color(Color::Muted).show(cx));
             for (value, label) in [(720, "720p"), (1080, "1080p"), (1440, "1440p"), (2160, "4K"), (0, tr!(lang, "原画", "Native"))] {
                 cx.keyed(value as usize, |cx| {
-                    if button(cx).text(label).height(28.).primary_if(next.max_short == value).clicked() {
+                    if button(label).height(28.).primary_if(next.max_short == value).show(cx).clicked() {
                         next.max_short = value;
                     }
                 });
             }
-        };
-        let _ = row(cx).min_height(32.).align(Align::Center).gap(8) + |cx| {
-            text(cx, tr!(lang, "帧率", "Frame rate")).font_size(10).color(Color::Muted);
+        });
+        let _ = row().min_height(32.).align(Align::Center).gap(8.).show(cx, |cx| {
+            text(tr!(lang, "帧率", "Frame rate")).font_size(10.).color(Color::Muted).show(cx);
             for value in [15, 24, 30, 60, 90, 120] {
                 cx.keyed(10_000 + value as usize, |cx| {
-                    if button(cx).text(format!("{value}")).height(28.).primary_if(next.fps == value).clicked() {
+                    if button(format!("{value}")).height(28.).primary_if(next.fps == value).show(cx).clicked() {
                         next.fps = value;
                     }
                 });
             }
-        };
+        });
 
-        let _ = row(cx).min_height(34.).align(Align::Center).gap(10).clip(true) + |cx| {
-            text(cx, tr!(lang, "码率上限", "Bitrate cap")).width(70.).font_size(10).color(Color::Muted);
+        let _ = row().min_height(34.).align(Align::Center).gap(10.).clip(true).show(cx, |cx| {
+            column().width(70.).show(cx, |cx| text(tr!(lang, "码率上限", "Bitrate cap")).font_size(10.).color(Color::Muted).show(cx));
             // Plico normalizes controlled sliders during declaration. Feed it
             // an already quantized position so a custom bitrate does not ask
             // for another rebuild on every settling pass.
             let mut slider_position = (bitrate_slider_position(next.bitrate_kbps) * 2.).round() / 2.;
-            if slider(cx, tr!(lang, "码率上限", "Bitrate cap"), &mut slider_position, 0.0..=100.0).step(0.5).width(220.).changed() {
+            if slider(tr!(lang, "码率上限", "Bitrate cap"), &mut slider_position, 0.0..=100.0).step(0.5).width(220.).show(cx).changed() {
                 next.bitrate_kbps = bitrate_from_slider(slider_position);
             }
-            text(cx, quality_bitrate_label(next.bitrate_kbps)).width(74.).font_size(10).weight(650);
-            switch(cx, tr!(lang, "自适应网络", "Adaptive"), &mut next.adaptive);
-        };
+            column().width(74.).show(cx, |cx| text(quality_bitrate_label(next.bitrate_kbps)).font_size(10.).weight(650).show(cx));
+            switch(tr!(lang, "自适应网络", "Adaptive"), &mut next.adaptive).show(cx);
+        });
 
-        let _ = row(cx).min_height(32.).align(Align::Center).gap(8) + |cx| {
-            text(cx, tr!(lang, "编码", "Codec")).width(70.).font_size(10).color(Color::Muted);
+        let _ = row().min_height(32.).align(Align::Center).gap(8.).show(cx, |cx| {
+            column().width(70.).show(cx, |cx| text(tr!(lang, "编码", "Codec")).font_size(10.).color(Color::Muted).show(cx));
             for (index, (codec, label)) in [(Codec::AV1, "AV1"), (Codec::H265, "H.265 / HEVC"), (Codec::H264, "H.264")].into_iter().enumerate() {
                 cx.keyed(20_000 + index, |cx| {
-                    if button(cx).text(label).height(28.)
+                    if button(label).height(28.)
                         .disabled(!remote::codec_supported_by_both(codec, &supported, &remote.host_codecs))
-                        .primary_if(active_codec == codec).clicked() {
+                        .primary_if(active_codec == codec).show(cx).clicked() {
                         next.codec = codec;
                     }
                 });
             }
-        };
-        row(cx).height(1.).shrink(0.).background(Color::Border).end();
-        let _ = row(cx).min_height(18.).align(Align::Center).gap(8) + |cx| {
-            text(cx, tr!(lang, "本机显示", "On this device")).font_size(10).weight(700);
-            text(cx, tr!(lang, "由本机 GPU 放大并锐化，不增加网络带宽", "GPU upscale and sharpening; no extra network bandwidth"))
-                .width(0.).grow(1.).font_size(9).color(Color::Muted).ellipsis(true);
-        };
-        let _ = row(cx).min_height(32.).align(Align::Center).gap(8) + |cx| {
-            text(cx, tr!(lang, "画面增强", "Enhancement")).width(70.).font_size(10).color(Color::Muted);
+        });
+        row().height(1.).shrink(0.).background(Color::Border).show(cx, |_| {});
+        let _ = row().min_height(18.).align(Align::Center).gap(8.).show(cx, |cx| {
+            text(tr!(lang, "本机显示", "On this device")).font_size(10.).weight(700).show(cx);
+            column().width(0.).grow(1.).show(cx, |cx| text(tr!(lang, "由本机 GPU 放大并锐化，不增加网络带宽", "GPU upscale and sharpening; no extra network bandwidth")).font_size(9.).color(Color::Muted).ellipsis(true).show(cx));
+        });
+        let _ = row().min_height(32.).align(Align::Center).gap(8.).show(cx, |cx| {
+            column().width(70.).show(cx, |cx| text(tr!(lang, "画面增强", "Enhancement")).font_size(10.).color(Color::Muted).show(cx));
             for (index, level) in EnhanceLevel::ALL.into_iter().enumerate() {
                 cx.keyed(40_000 + index, |cx| {
-                    if button(cx).text(level.label(lang)).height(28.).grow(1.)
-                        .primary_if(next_enhance == level).clicked() {
+                    if button(level.label(lang)).height(28.).grow(1.)
+                        .primary_if(next_enhance == level).show(cx).clicked() {
                         next_enhance = level;
                     }
                 });
             }
-        };
-        let _ = row(cx).min_height(32.).align(Align::Center).gap(8) + |cx| {
-            text(cx, tr!(lang, "本地光标", "Local cursor")).width(70.).font_size(10).color(Color::Muted);
-            text(cx, tr!(lang,
+        });
+        let _ = row().min_height(32.).align(Align::Center).gap(8.).show(cx, |cx| {
+            column().width(70.).show(cx, |cx| text(tr!(lang, "本地光标", "Local cursor")).font_size(10.).color(Color::Muted).show(cx));
+            column().width(0.).grow(1.).show(cx, |cx| text(tr!(lang,
                 "画面含光标时仍显示跟手的本机光标",
                 "Keep the responsive local cursor when it is also in the frame"
-            )).width(0.).grow(1.).font_size(9).color(Color::Muted).ellipsis(true);
-            switch(cx, tr!(lang, "本地光标", "Local cursor"), &mut next_local_cursor);
-        };
+            )).font_size(9.).color(Color::Muted).ellipsis(true).show(cx));
+            switch(tr!(lang, "本地光标", "Local cursor"), &mut next_local_cursor).show(cx);
+        });
         if let Some(error) = display_error {
-            text(cx, error).font_size(9).color(Color::Danger);
+            text(error).font_size(9.).color(Color::Danger).show(cx);
         }
-    };
+    });
     (
         (next != current).then_some(next),
         (next_enhance != current_enhance).then_some(next_enhance),
@@ -5910,7 +5995,7 @@ fn active_quality_codec(requested: Codec, encoder: Option<Codec>) -> Codec {
 
 #[rustfmt::skip]
 fn shortcut_panel(
-    cx: &mut UiContext,
+    cx: &mut Ui,
     platform: Option<Platform>,
     os: &str,
     actions: &[SystemAction],
@@ -5922,22 +6007,21 @@ fn shortcut_panel(
     let title = if actions.is_empty() { tr!(lang, "远端快捷键", "Remote shortcuts") } else { tr!(lang, "远端系统操作", "Remote system actions") };
     let width = (cx.viewport_width() - 16.).min(if compact { 360. } else { 720. });
     let right = remote_panel_right(cx.viewport_width(), fullscreen);
-    let panel = column(cx).position(Position::Absolute).inset_right(right);
-    let panel = if fullscreen { panel.inset_top(54.) } else { panel.inset_top(SESSION_POPOVER_TOP) };
+    let panel = scroll().absolute_right(right, if fullscreen {54.} else {SESSION_POPOVER_TOP});
     let _ = panel
-        .width(width).max_height(if compact { 260. } else { 190. })
-        .padding_x(14).padding_y(9).gap(6).scroll_y(true).radius(14.)
-        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL) + |cx| {
-        let _ = row(cx).height(16.).align(Align::Center) + |cx| {
-            text(cx, title).font_size(10).color(Color::Muted);
-            row(cx).grow(1.).end();
-            text(cx, tr!(lang, "选择后立即发送；组合键会自动释放", "Sent immediately; key combinations are released automatically")).font_size(9).color(Color::Muted);
-        };
-        let _ = row(cx).grow(1.).gap(6).wrap(true).clip(true) + |cx| {
+        .width(width).height(if compact { 260. } else { 190. })
+        .padding_x(14.).padding_y(9.).gap(6.).radius(14.)
+        .background(Color::Panel).border(1., Color::Border).elevation(Elevation::PANEL).show(cx, |cx| {
+        let _ = row().height(16.).align(Align::Center).show(cx, |cx| {
+            text(title).font_size(10.).color(Color::Muted).show(cx);
+            row().grow(1.).show(cx, |_| {});
+            text(tr!(lang, "选择后立即发送；组合键会自动释放", "Sent immediately; key combinations are released automatically")).font_size(9.).color(Color::Muted).show(cx);
+        });
+        let _ = row().grow(1.).gap(6.).wrap(true).clip(true).show(cx, |cx| {
             if actions.is_empty() {
                 for (index, shortcut) in shortcuts_for(platform, os).iter().enumerate() {
                     cx.keyed(index, |cx| {
-                        if button(cx).text(shortcut.label(lang)).height(26.).clicked() {
+                        if button(shortcut.label(lang)).height(26.).show(cx).clicked() {
                             selected = Some(ShortcutCommand::Combo(shortcut.keys));
                         }
                     });
@@ -5945,40 +6029,35 @@ fn shortcut_panel(
             } else {
                 for (index, action) in actions.iter().copied().enumerate() {
                     cx.keyed(index, |cx| {
-                        if button(cx).text(system_action_label(action, lang)).height(26.).clicked() {
+                        if button(system_action_label(action, lang)).height(26.).show(cx).clicked() {
                             selected = Some(ShortcutCommand::System(action));
                         }
                     });
                 }
             }
-        };
-    };
+        });
+    });
     selected
 }
 
 #[component]
 #[rustfmt::skip]
-fn session_stats(cx: &mut UiContext, remote: &RemoteSnapshot, lang: Lang) {
-    row(cx).height(32.).padding_x(11).gap(11).align(Align::Center).radius(16.).background(Color::Panel) + |cx| {
+fn session_stats(cx: &mut Ui, remote: &RemoteSnapshot, title: &str, error: Option<&str>, lang: Lang) {
+    let wide = cx.viewport_width() >= 1_440.;
+    row().width(0.).grow(1.).height(30.).padding_x(8.).gap(7.).align(Align::Center)
+        .radius(15.).background(Color::Panel).clip(true).show(cx, |cx| {
         let live = remote.phase == RemotePhase::Connected;
-        column(cx).width(7.).height(7.).radius(4.).background(if live { Color::Success } else if remote.phase == RemotePhase::Failed { Color::Danger } else { Color::Warning }).end();
-        if live {
-            text(cx, if remote.direct { tr!(lang, "直连", "Direct") } else { tr!(lang, "中转", "Relayed") }).font_size(10).color(Color::Muted);
-            text(cx, format!("{:.0} fps", remote.fps)).font_size(10).color(Color::Muted);
-            if cx.viewport_width() >= 800. {
-                text(cx, format_bitrate(remote.kbps)).font_size(10).color(Color::Muted);
+        column().width(6.).height(6.).shrink(0.).radius(3.).background(if live { Color::Success } else if remote.phase == RemotePhase::Failed { Color::Danger } else { Color::Warning }).show(cx, |_| {});
+        column().width(0.).grow(1.).show(cx, |cx| text(title).font_size(11.).weight(650).ellipsis(true).show(cx));
+        if let Some(error) = error {
+            if wide {
+                column().max_width(180.).show(cx, |cx| text(i18n::runtime_text(lang, error)).font_size(10.).color(Color::Danger).ellipsis(true).show(cx));
             }
-            text(cx, remote.rtt_ms.map(|v| format!("{v:.0} ms")).unwrap_or_else(|| "— ms".into())).font_size(10).color(Color::Muted);
-            if cx.viewport_width() >= 900. && !remote.codec.is_empty() {
-                let kind = match remote.encoder_hardware {
-                    Some(true) => tr!(lang, "硬件", "HW"),
-                    Some(false) => tr!(lang, "软件", "SW"),
-                    None => "",
-                };
-                text(cx, if kind.is_empty() { remote.codec.clone() } else { format!("{} · {kind}", remote.codec) })
-                    .max_width(190.).font_size(10).color(Color::Muted).ellipsis(true);
-            }
-        } else {
+        } else if live && wide {
+            text(format!("{:.0} fps", remote.fps)).font_size(10.).color(Color::Muted).show(cx);
+            text(format_bitrate(remote.kbps)).font_size(10.).color(Color::Muted).show(cx);
+            text(remote.rtt_ms.map(|v| format!("{v:.0} ms")).unwrap_or_else(|| "— ms".into())).font_size(10.).color(Color::Muted).show(cx);
+        } else if !live {
             let label = match remote.phase {
                 RemotePhase::Waiting => tr!(lang, "等待上线", "Waiting"),
                 RemotePhase::AwaitingApproval => tr!(lang, "等待同意", "Approval"),
@@ -5987,9 +6066,9 @@ fn session_stats(cx: &mut UiContext, remote: &RemoteSnapshot, lang: Lang) {
                 RemotePhase::Failed | RemotePhase::Idle => tr!(lang, "已中断", "Interrupted"),
                 RemotePhase::Connected => unreachable!(),
             };
-            text(cx, label).font_size(10).weight(650).color(if remote.phase == RemotePhase::Failed { Color::Danger } else { Color::Warning });
+            text(label).font_size(10.).weight(650).color(if remote.phase == RemotePhase::Failed { Color::Danger } else { Color::Warning }).show(cx);
         }
-    };
+    });
 }
 
 fn format_bitrate(kbps: f32) -> String {
@@ -6392,7 +6471,7 @@ fn remote_chrome_visible(
     // the pointer remains near it. This renderer has no persistent hover
     // latch, so one 80 px top region covers the edge, the inset toolbar, and
     // the same small travel margin without revealing on ordinary remote use.
-    const TOP_REVEAL_REGION: f64 = 80.;
+
     if !fullscreen || phase != RemotePhase::Connected || panel_open || has_notice {
         return true;
     }
@@ -6485,6 +6564,8 @@ fn connection_problem_text(problem: &Problem, lang: Lang) -> String {
         Problem::SessionEnded => tr!(lang, "远程会话已经结束", "Session ended").into(),
         Problem::NoSession => tr!(lang, "远程会话已经不存在", "Session not found").into(),
         Problem::NoClipboardText => tr!(lang, "本机剪贴板里没有文本", "No text on the local clipboard").into(),
+        Problem::ApplicationUnavailable => tr!(lang, "远端应用不可用", "The remote application is unavailable").into(),
+        Problem::ExtensionUnavailable => tr!(lang, "远端无法提供扩展屏", "The remote host cannot provide an extended display").into(),
         Problem::Failed { detail } => tr!(lang, format!("连接出错：{detail}"), format!("Connection error: {detail}")),
     }
 }
@@ -6651,21 +6732,21 @@ fn unix_time_ms() -> i64 {
 
 #[component]
 #[rustfmt::skip]
-fn device_search_field(cx: &mut UiContext, query: &mut String, lang: Lang) {
+fn device_search_field(cx: &mut Ui, query: &mut String, lang: Lang) {
     let mut clear = false;
-    row(cx).height(34.).padding_x(8).gap(6).align(Align::Center).radius(9.).background(Color::Surface).border(1., Color::Border) + |cx| {
-        let response = text_input_string(cx, tr!(lang, "搜索我的设备", "Search My devices"), query)
+    row().height(34.).padding_x(8.).gap(6.).align(Align::Center).radius(9.).background(Color::Surface).border(1., Color::Border).show(cx, |cx| {
+        let response = text_input(tr!(lang, "搜索我的设备", "Search My devices"), query)
             .placeholder(tr!(lang, "搜索名称或控制码", "Search by name or code"))
-            .navigation(true).unstyled().height(28.).width(0.).grow(1.).response();
+            .navigation(true).borderless().padding_zero().height(28.).width(0.).grow(1.).show(cx);
         if response.navigation() == Some(InputNavigation::Cancel) {
             clear = true;
         }
-        if !query.is_empty() && button(cx).text("×")
+        if !query.is_empty() && button("×")
             .aria_label(tr!(lang, "清空设备搜索", "Clear device search"))
-            .width(26.).height(26.).clicked() {
+            .width(26.).height(26.).show(cx).clicked() {
             clear = true;
         }
-    };
+    });
     if clear {
         query.clear();
     }
@@ -6762,13 +6843,13 @@ trait ButtonSelectionExt: Sized {
     fn primary_if(self, selected: bool) -> Self;
 }
 
-impl<'u, 'e, 't> ButtonSelectionExt for plico::Button<'u, 'e, 't> {
+impl<'t> ButtonSelectionExt for plico_tree::widgets::Button<'t> {
     fn primary_if(self, selected: bool) -> Self {
         if selected { self.primary() } else { self }
     }
 }
 
-impl HostView for Application {
+impl Application {
     fn on_unhandled_key(&mut self, key: &plico_renderer::KeyEvent) -> bool {
         if key.phase == plico_renderer::KeyPhase::Down
             && !key.repeat
@@ -6780,6 +6861,8 @@ impl HostView for Application {
         if key.phase != plico_renderer::KeyPhase::Down
             || key.repeat
             || !key.modifiers.primary_shortcut()
+            || self.to_host_confirm
+            || self.host_command_confirm
             // A live remote surface owns the keyboard, but the device grid does
             // not. Match the Tauri console: tab shortcuts remain available while
             // the grid is visible even when the selected session is connected.
@@ -6788,8 +6871,18 @@ impl HostView for Application {
         {
             return false;
         }
+        #[cfg(target_os = "macos")]
+        if self.uninstall_confirm {
+            return false;
+        }
         let name = key.key_without_modifiers.to_ascii_lowercase();
         match name.as_str() {
+            "," if !key.modifiers.shift() => {
+                self.close_app_menu();
+                self.server_panel_open = false;
+                self.config_path_copy_expires_at = None;
+                self.settings_open = true;
+            }
             "t" if key.modifiers.shift() => self.reopen_last_tab(),
             "t" => self.new_tab(),
             // The grid is a pinned view rather than a remote-session tab. Like
@@ -6821,9 +6914,30 @@ impl HostView for Application {
     }
 
     fn take_host_action(&mut self) -> Option<HostAction> {
-        self.pending_host_actions.pop_front()
+        let action = self.pending_host_actions.pop_front();
+        // An old exit notification must not undo a new fullscreen request.
+        if matches!(
+            action,
+            Some(HostAction::Window(WindowCommand::SetFullscreen(false)))
+        ) {
+            self.native_fullscreen_seen = false;
+        }
+        action
     }
+}
 
+impl TreeView for Application {
+    fn on_unhandled_key(&mut self, key: &plico_renderer::KeyEvent, _: std::time::Duration) -> bool {
+        Application::on_unhandled_key(self, key)
+    }
+    fn take_effect(&mut self) -> Option<plico_renderer::EffectRequest> {
+        let payload = match self.take_host_action()? {
+            HostAction::Window(command) => EffectPayload::window(command),
+            HostAction::SetClipboard(text) => EffectPayload::ClipboardWrite { text },
+        };
+        self.effects.push(payload);
+        self.effects.pop()
+    }
     fn set_wake_callback(&mut self, wake: plico_renderer::WakeCallback) {
         self.ui_wake = wake.clone();
         if let Some(activation_wake) = &self.activation_wake {
@@ -6843,7 +6957,10 @@ impl HostView for Application {
     fn poll_updates(&mut self) -> bool {
         let (mut changed, authenticated) = {
             let mut terminal = self.terminal.borrow_mut();
-            (terminal.poll(), terminal.take_authenticated_devices())
+            (
+                terminal.poll(self.details.lang),
+                terminal.take_authenticated_devices(),
+            )
         };
         self.remember_terminal_devices(authenticated);
         let desktop_events = self
@@ -6923,7 +7040,7 @@ impl HostView for Application {
         while let Ok(failures) = self.uninstall_rx.try_recv() {
             self.uninstall_pending = false;
             self.uninstall_failures = Some(failures);
-            self.uninstall_done.open();
+            self.uninstall_done = true;
             changed = true;
         }
         if let Some(backend) = &self.controller_backend {
@@ -7005,12 +7122,12 @@ impl HostView for Application {
         changed
     }
 
-    fn show(&mut self, cx: &mut UiContext<'_>) {
-        plico_dev::App::show(self, cx);
+    fn show(&mut self, cx: &mut Ui<'_>) {
+        self.show_content(cx);
     }
 
     fn theme(&self) -> Theme {
-        plico_dev::App::theme(self)
+        Application::theme(self)
     }
 }
 
@@ -7186,6 +7303,7 @@ fn desktop_options(lang: Lang) -> DesktopOptions {
 }
 
 struct GridPreview {
+    surface: std::rc::Rc<std::cell::RefCell<SwitchingRemoteSurface>>,
     count: usize,
 }
 
@@ -7193,9 +7311,9 @@ struct FullscreenSwitcherPreview {
     lang: Lang,
 }
 
-impl HostView for FullscreenSwitcherPreview {
-    fn show(&mut self, cx: &mut UiContext<'_>) {
-        let bar = appearance::chrome(cx.theme());
+impl TreeView for FullscreenSwitcherPreview {
+    fn show(&mut self, cx: &mut Ui<'_>) {
+        let bar = appearance::chrome(*cx.theme());
         let sessions = vec![
             FullscreenSessionChoice {
                 id: 1,
@@ -7219,39 +7337,39 @@ impl HostView for FullscreenSwitcherPreview {
                 active: false,
             },
         ];
-        let _ = column(cx)
+        let _ = column()
             .width_percent(100.)
             .height_percent(100.)
             .background(Color::Literal(0x000000))
-            + |cx| {
-                row(cx).height(0.).grow(1.).end();
+            .show(cx, |cx| {
+                row().height(0.).grow(1.).show(cx, |_| {});
                 let _ = fullscreen_session_panel(cx, &sessions, false, self.lang);
-                let _ = row(cx)
+                let _ = row()
                     .height(38.)
                     .shrink(0.)
-                    .padding_x(14)
-                    .gap(10)
+                    .padding_x(14.)
+                    .gap(10.)
                     .justify(Justify::End)
                     .align(Align::Center)
                     .background(bar)
-                    + |cx| {
-                        button(cx).text("▦ 1/3").height(28.).primary();
-                        button(cx)
-                            .text(tr!(self.lang, "退出全屏", "Exit full screen"))
+                    .show(cx, |cx| {
+                        button("▦ 1/3").height(28.).primary().show(cx);
+                        button(tr!(self.lang, "退出全屏", "Exit full screen"))
                             .height(28.)
-                            .primary();
-                    };
-            };
+                            .primary()
+                            .show(cx);
+                    });
+            });
     }
 
     fn theme(&self) -> Theme {
-        <Application as plico_dev::App>::theme(&Application::default())
+        Application::default().theme()
     }
 }
 
-impl HostView for GridPreview {
-    fn show(&mut self, cx: &mut UiContext<'_>) {
-        let bar = appearance::chrome(cx.theme());
+impl TreeView for GridPreview {
+    fn show(&mut self, cx: &mut Ui<'_>) {
+        let bar = appearance::chrome(*cx.theme());
         let sessions = (0..self.count.max(1))
             .map(|index| {
                 (
@@ -7263,57 +7381,60 @@ impl HostView for GridPreview {
                 )
             })
             .collect::<Vec<_>>();
-        let _ = column(cx)
+        let _ = column()
             .width_percent(100.)
             .height_percent(100.)
             .background(Color::Surface)
-            + |cx| {
-                let _ = row(cx)
+            .show(cx, |cx| {
+                let _ = row()
                     .height(50.)
                     .shrink(0.)
-                    .padding_x(16)
+                    .padding_x(16.)
                     .align(Align::Center)
-                    .gap(10)
+                    .gap(10.)
                     .background(bar)
                     .border(1., Color::Border)
-                    + |cx| {
-                        svg(cx, &LOGO).size(28., 28.);
-                        text(cx, "Airhand").font_size(17).weight(700);
-                        text(cx, "／").font_size(13).color(Color::Muted);
-                        text(cx, "设备总览").font_size(13).weight(600);
-                    };
-                let _ = row(cx)
+                    .show(cx, |cx| {
+                        svg(&LOGO).size(28., 28.).show(cx);
+                        text("Airhand").font_size(17.).weight(700).show(cx);
+                        text("／").font_size(13.).color(Color::Muted).show(cx);
+                        text("设备总览").font_size(13.).weight(600).show(cx);
+                    });
+                let _ = row()
                     .height(42.)
                     .shrink(0.)
-                    .padding_x(18)
+                    .padding_x(18.)
                     .align(Align::Center)
-                    .gap(10)
+                    .gap(10.)
                     .background(bar)
-                    + |cx| {
-                        text(cx, format!("{} 台设备", self.count))
-                            .font_size(12)
-                            .weight(680);
-                        text(cx, "点击画面进入控制")
-                            .font_size(10)
-                            .color(Color::Muted);
-                    };
-                let _ = column(cx)
+                    .show(cx, |cx| {
+                        text(format!("{} 台设备", self.count))
+                            .font_size(12.)
+                            .weight(680)
+                            .show(cx);
+                        text("点击画面进入控制")
+                            .font_size(10.)
+                            .color(Color::Muted)
+                            .show(cx);
+                    });
+                let _ = column()
                     .key("video")
                     .width_percent(100.)
                     .height(0.)
                     .grow(1.)
-                    .padding(10)
+                    .padding(10.)
                     .background(Color::Panel)
                     .clip(true)
                     .position(Position::Relative)
-                    + |cx| {
+                    .show(cx, |cx| {
+                        hosted(&self.surface).width_full().height_full().show(cx);
                         let _ = grid_action_overlay(cx, &sessions, Lang::Zh);
-                    };
-            };
+                    });
+            });
     }
 
     fn theme(&self) -> Theme {
-        <Application as plico_dev::App>::theme(&Application::default())
+        Application::default().theme()
     }
 }
 
@@ -7343,9 +7464,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             };
             scenario
-                .render_source(|(), _clock| {
-                    plico_desktop::Source::new(FullscreenSwitcherPreview { lang })
-                })?
+                .render_source(|(), _clock| TreeSource::new(FullscreenSwitcherPreview { lang }))?
                 .write_png(path)?;
             return Ok(());
         }
@@ -7365,11 +7484,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             scenario
                 .render_source(|(), _clock| {
-                    SurfaceSource::new(
-                        GridPreview { count: 1 },
-                        remote::SwitchingRemoteSurface::preview_enhanced(level),
-                        "video",
-                    )
+                    TreeSource::new(GridPreview {
+                        count: 1,
+                        surface: std::rc::Rc::new(std::cell::RefCell::new(
+                            remote::SwitchingRemoteSurface::preview_enhanced(level),
+                        )),
+                    })
                 })?
                 .write_png(path)?;
             return Ok(());
@@ -7386,11 +7506,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             scenario
                 .render_source(|(), _clock| {
-                    SurfaceSource::new(
-                        GridPreview { count },
-                        remote::SwitchingRemoteSurface::preview_grid(count),
-                        "video",
-                    )
+                    TreeSource::new(GridPreview {
+                        count,
+                        surface: std::rc::Rc::new(std::cell::RefCell::new(
+                            remote::SwitchingRemoteSurface::preview_grid(count),
+                        )),
+                    })
                 })?
                 .write_png(path)?;
             return Ok(());
@@ -7568,7 +7689,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if path.contains("confirm-host") {
                 state.to_host_session_count = 2;
-                state.to_host_confirm.open();
+                state.to_host_confirm = true;
             }
         } else if path.contains("controller") {
             state.mode = AppMode::Controller;
@@ -7714,7 +7835,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 ..Default::default()
             };
-        scenario.render(plico_desktop::NativeApp)?.write_png(path)?;
+        scenario.render_tree(|app| app)?.write_png(path)?;
         return Ok(());
     }
 
@@ -7763,13 +7884,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         activation_wake,
     );
     apply_initial_activation(&mut application, &activation);
-    plico_desktop::run_source_with_extensions(
-        CloseAwareSurfaceSource::new(application, surface),
-        plico_desktop::WindowOptions::new()
-            .title("Airhand")
-            .initial_inner_size(980, 720)
-            .min_inner_size(720, 560),
-        vec![Box::new(desktop_extension), Box::new(cursor_extension)],
+    plico_desktop::run_windows(
+        vec![(
+            Box::new(CloseAwareSurfaceSource::new(application, surface)),
+            plico_desktop::WindowOptions::new()
+                .title("Airhand")
+                .initial_inner_size(980, 720)
+                .min_inner_size(720, 560),
+        )],
+        plico_desktop::EventLoopOptions {
+            extensions: vec![Box::new(desktop_extension), Box::new(cursor_extension)],
+            ..Default::default()
+        },
     )?;
     Ok(())
 }
@@ -7777,6 +7903,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    trait TestFrame: plico_renderer::FrameSource {
+        fn build_frame(&mut self, text: &mut plico_renderer::TextContext, width: u32, height: u32) {
+            self.set_semantics_enabled(true);
+            self.render_frame(&mut plico_renderer::Scene::new(), text, (width, height), 1.)
+                .unwrap();
+        }
+    }
+    impl<T: plico_renderer::FrameSource> TestFrame for T {}
 
     fn saved_device(code: &str, name: &str, last_used: i64) -> Device {
         Device {
@@ -8131,7 +8266,7 @@ mod tests {
 
     #[test]
     fn fullscreen_is_immersive_but_keeps_a_recoverable_control_edge() {
-        use plico_renderer::{FrameSource, SemanticRole, TextContext};
+        use plico_renderer::{SemanticRole, TextContext};
 
         let mut device = saved_device("482913", "studio", 1);
         device.alias = Some("剪辑主机".into());
@@ -8227,7 +8362,7 @@ mod tests {
             720.,
         ));
 
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 980, 720);
         assert!(
@@ -8271,7 +8406,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 720, 720);
         let dismiss = source
@@ -8539,7 +8674,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 1_280, 900);
         let search = source
@@ -8583,7 +8718,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 1_280, 900);
         let open = source
@@ -8681,6 +8816,43 @@ mod tests {
     }
 
     #[test]
+    fn settings_shortcut_respects_remote_keyboard_ownership() {
+        use plico_renderer::{KeyEvent, KeyPhase, Modifiers};
+
+        let key = KeyEvent::logical(KeyPhase::Down, ",", Modifiers::CONTROL);
+        let mut app = Application::default();
+        assert!(app.on_unhandled_key(&key));
+        assert!(app.settings_open);
+
+        app.settings_open = false;
+        app.session = SessionState::Connected;
+        assert!(!app.on_unhandled_key(&key));
+        assert!(!app.settings_open);
+
+        app.grid_open = true;
+        assert!(app.on_unhandled_key(&key));
+        assert!(app.settings_open);
+    }
+
+    #[test]
+    fn local_shortcuts_do_not_run_behind_confirmation_dialogs() {
+        use plico_renderer::{KeyEvent, KeyPhase, Modifiers};
+
+        let settings = KeyEvent::logical(KeyPhase::Down, ",", Modifiers::CONTROL);
+        let mut app = Application {
+            to_host_confirm: true,
+            ..Default::default()
+        };
+        assert!(!app.on_unhandled_key(&settings));
+        app.to_host_confirm = false;
+        app.host_command_confirm = true;
+        assert!(!app.on_unhandled_key(&settings));
+        app.host_command_confirm = false;
+        assert!(!app.settings_open);
+        assert!(app.on_unhandled_key(&settings));
+    }
+
+    #[test]
     fn numbered_tab_shortcuts_accept_only_one_through_nine() {
         assert_eq!(shortcut_tab_index("Digit1", 5), Some(0));
         assert_eq!(shortcut_tab_index("Digit5", 5), Some(4));
@@ -8714,68 +8886,50 @@ mod tests {
         };
 
         assert!(
-            !HostView::on_unhandled_key(&mut app, &close_tab),
+            !Application::on_unhandled_key(&mut app, &close_tab),
             "a live interactive surface owns controller shortcuts"
         );
         app.grid_open = true;
         assert!(
-            HostView::on_unhandled_key(&mut app, &close_tab),
+            Application::on_unhandled_key(&mut app, &close_tab),
             "the non-interactive grid keeps browser-style tab shortcuts"
         );
         assert_eq!(app.session, SessionState::Connected);
         assert!(app.grid_open, "Ctrl+W must not close a background session");
         app.settings_open = true;
         assert!(
-            !HostView::on_unhandled_key(&mut app, &close_tab),
+            !Application::on_unhandled_key(&mut app, &close_tab),
             "settings still owns its keyboard input"
         );
     }
 
     #[test]
     fn grid_overlay_exposes_open_close_and_add_as_native_buttons() {
-        fn named(engine: &plico::Engine, label: &str) -> plico::Entity {
-            fn walk(
-                engine: &plico::Engine,
-                id: plico::Entity,
-                label: &str,
-            ) -> Option<plico::Entity> {
-                let node = engine.node(id)?;
-                if node.text == label {
-                    return Some(id);
+        struct Overlay(Option<remote::GridAction>);
+        impl TreeView for Overlay {
+            fn show(&mut self, cx: &mut Ui) {
+                if let Some(action) =
+                    grid_action_overlay(cx, &[(7, "Studio · Live".into())], Lang::En)
+                {
+                    self.0 = Some(action);
                 }
-                node.children
-                    .iter()
-                    .find_map(|child| walk(engine, *child, label))
             }
-            walk(engine, engine.root(), label).expect("grid action semantic node")
         }
-        fn frame(engine: &mut plico::Engine) -> Option<remote::GridAction> {
-            let mut action = None;
-            engine
-                .frame_declarations(|cx| {
-                    action = grid_action_overlay(cx, &[(7, "Studio · Live".into())], Lang::En);
-                })
-                .unwrap();
-            action
-        }
-
         assert_eq!(grid_column_count(1), 1);
         assert_eq!(grid_column_count(2), 2);
         assert_eq!(grid_column_count(5), 3);
         assert_eq!(grid_column_count(10), 4);
 
-        let mut engine = plico::Engine::default();
-        assert_eq!(frame(&mut engine), None);
-        let open = named(&engine, "Open Studio · Live");
-        let close = named(&engine, "Disconnect Studio · Live");
-        let add = named(&engine, "Add device");
-
-        engine.queue_click(open);
-        assert_eq!(frame(&mut engine), Some(remote::GridAction::Select(7)));
-        engine.queue_click(close);
-        assert_eq!(frame(&mut engine), Some(remote::GridAction::Close(7)));
-        engine.queue_click(add);
-        assert_eq!(frame(&mut engine), Some(remote::GridAction::Add));
+        let mut tester = plico_tree::TreeTester::new(Overlay(None));
+        assert_eq!(tester.view().0, None);
+        for (label, expected) in [
+            ("Open Studio · Live", remote::GridAction::Select(7)),
+            ("Disconnect Studio · Live", remote::GridAction::Close(7)),
+            ("Add device", remote::GridAction::Add),
+        ] {
+            tester.click_button(label);
+            assert_eq!(tester.view_mut().0.take(), Some(expected));
+        }
     }
 
     #[test]
@@ -8902,7 +9056,7 @@ mod tests {
             }
         ));
 
-        use plico_renderer::{FrameSource, SemanticRole, TextContext};
+        use plico_renderer::{SemanticRole, TextContext};
         let mut app = Application {
             mode: AppMode::Controller,
             code: "482".into(),
@@ -8914,7 +9068,7 @@ mod tests {
         app.close_tab(app.active_tab_id);
         assert_eq!(app.code, "482", "Ctrl+W cannot clear the sole draft");
 
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         source.build_frame(&mut TextContext::new(), 980, 720);
         assert!(
             source
@@ -8972,7 +9126,6 @@ mod tests {
         let tab_label = session_tab_accessibility_label("studio", "482913", "Live", false);
         let tab = source
             .inner
-            .source
             .semantics()
             .node_by_role(SemanticRole::Button, &tab_label, None)
             .expect("connected tab is exposed")
@@ -8994,22 +9147,19 @@ mod tests {
 
         assert!(source.handle_event(pointer(PointerPhase::Down, 1)).handled);
         assert!(source.handle_event(pointer(PointerPhase::Up, 0)).handled);
-        assert!(source.inner.source.view().code.is_empty());
-        assert!(source.inner.source.view().pairing.is_empty());
-        assert_eq!(
-            source.inner.source.view().quality,
-            preferred_quality_settings()
-        );
-        assert_eq!(source.inner.source.view().session, SessionState::Idle);
-        assert!(source.inner.source.view().remembered_session.is_none());
-        assert_eq!(source.inner.source.view().retry_signal_seen, 0);
-        assert!(source.inner.source.view().clipboard_sync);
-        assert!(source.inner.source.view().audio_enabled);
-        assert!(!source.inner.source.view().mic_enabled);
-        assert!(!source.inner.source.view().av_sync_enabled);
-        assert_eq!(source.inner.source.view().view_mode, ViewMode::Fit);
-        assert!(source.inner.source.view().mouse_lock_hinted_tabs.is_empty());
-        assert!(source.inner.source.view().mouse_lock_hint.is_none());
+        assert!(source.inner.view().code.is_empty());
+        assert!(source.inner.view().pairing.is_empty());
+        assert_eq!(source.inner.view().quality, preferred_quality_settings());
+        assert_eq!(source.inner.view().session, SessionState::Idle);
+        assert!(source.inner.view().remembered_session.is_none());
+        assert_eq!(source.inner.view().retry_signal_seen, 0);
+        assert!(source.inner.view().clipboard_sync);
+        assert!(source.inner.view().audio_enabled);
+        assert!(!source.inner.view().mic_enabled);
+        assert!(!source.inner.view().av_sync_enabled);
+        assert_eq!(source.inner.view().view_mode, ViewMode::Fit);
+        assert!(source.inner.view().mouse_lock_hinted_tabs.is_empty());
+        assert!(source.inner.view().mouse_lock_hint.is_none());
     }
 
     #[test]
@@ -9053,63 +9203,42 @@ mod tests {
 
     #[test]
     fn draggable_tab_preserves_clicks_and_reports_real_pointer_drags() {
-        fn named(engine: &plico::Engine, label: &str) -> plico::Entity {
-            fn walk(
-                engine: &plico::Engine,
-                id: plico::Entity,
-                label: &str,
-            ) -> Option<plico::Entity> {
-                let node = engine.node(id)?;
-                if node.text == label {
-                    return Some(id);
-                }
-                node.children
-                    .iter()
-                    .find_map(|child| walk(engine, *child, label))
+        use plico_renderer::{
+            FrameSource, Point, PointerButton, PointerEvent, PointerPhase::*, UiEvent,
+        };
+        struct Tab(TabInteraction);
+        impl TreeView for Tab {
+            fn show(&mut self, cx: &mut Ui) {
+                cx.keyed(7_u64, |cx| {
+                    let event = draggable_tab(cx, "Studio".into(), "Studio".into(), false, true);
+                    if event != TabInteraction::default() {
+                        self.0 = event;
+                    }
+                });
             }
-            walk(engine, engine.root(), label).expect("tab semantic node")
         }
-        fn frame(engine: &mut plico::Engine) -> TabInteraction {
-            let mut interaction = TabInteraction::default();
-            engine
-                .frame_declarations(|cx| {
-                    cx.keyed(7_u64, |cx| {
-                        interaction =
-                            draggable_tab(cx, "Studio".into(), "Studio".into(), false, true);
-                    });
-                })
-                .unwrap();
-            interaction
-        }
-
-        let mut engine = plico::Engine::default();
-        frame(&mut engine);
-        let tab = named(&engine, "Studio");
-
-        engine.set_pressed(Some(tab));
-        engine.set_pointer_position(Some((100., 20.)));
-        assert_eq!(
-            frame(&mut engine),
-            TabInteraction {
-                press_started: true,
-                ..Default::default()
-            }
-        );
-        engine.set_pointer_position(Some((120., 20.)));
-        assert_eq!(frame(&mut engine), TabInteraction::default());
-        engine.set_pressed(None);
-        engine.queue_click(tab);
-        assert!(frame(&mut engine).clicked, "small movement remains a click");
-
-        engine.set_pressed(Some(tab));
-        engine.set_pointer_position(Some((100., 20.)));
-        assert!(frame(&mut engine).press_started);
-        engine.set_pointer_position(Some((140., 20.)));
-        assert_eq!(frame(&mut engine).move_direction, 1);
-        engine.set_pressed(None);
-        engine.queue_click(tab);
+        let mut source = TreeSource::new(Tab(Default::default()));
+        let mut text = plico_renderer::TextContext::new();
+        source.build_frame(&mut text, 150, 28);
+        let mut pointer = |phase, x| {
+            source.handle_event(UiEvent::Pointer(PointerEvent {
+                phase,
+                position: Point { x, y: 12. },
+                button: (phase != Move).then_some(PointerButton::Primary),
+                buttons: if phase == Up { 0 } else { 1 },
+                modifiers: Default::default(),
+                properties: Default::default(),
+            }));
+            source.build_frame(&mut text, 150, 28);
+            std::mem::take(&mut source.view_mut().0)
+        };
+        assert!(pointer(Down, 6.).press_started);
+        assert_eq!(pointer(Move, 26.), TabInteraction::default());
+        assert!(pointer(Up, 26.).clicked, "small movement remains a click");
+        assert!(pointer(Down, 6.).press_started);
+        assert_eq!(pointer(Move, 46.).move_direction, 1);
         assert!(
-            !frame(&mut engine).clicked,
+            !pointer(Up, 46.).clicked,
             "release after reordering cannot activate the tab again"
         );
     }
@@ -9135,6 +9264,7 @@ mod tests {
         let selected = Quality::Hd.apply(QualitySettings {
             codec: Codec::H265,
             draw_cursor: true,
+            video_paused: false,
             ..QualitySettings::default()
         });
         assert_eq!(selected.codec, Codec::H265);
@@ -9171,6 +9301,7 @@ mod tests {
             adaptive: false,
             codec: Codec::H265,
             draw_cursor: true,
+            video_paused: false,
         };
         app.set_quality(custom);
         assert_eq!(app.quality, custom);
@@ -9293,6 +9424,7 @@ mod tests {
             adaptive: false,
             codec: Codec::H265,
             draw_cursor: true,
+            video_paused: false,
         };
         device.quality = Some(custom_quality);
         device.clipboard_sync = false;
@@ -9442,7 +9574,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 1_440, 720);
 
@@ -9544,7 +9676,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 720, 720);
 
@@ -9585,17 +9717,32 @@ mod tests {
         app.toggle_fullscreen();
         assert!(app.fullscreen);
         assert_eq!(
-            HostView::take_host_action(&mut app),
+            Application::take_host_action(&mut app),
             Some(HostAction::Window(WindowCommand::SetFullscreen(true)))
         );
-        assert!(HostView::take_host_action(&mut app).is_none());
+        assert!(Application::take_host_action(&mut app).is_none());
 
         app.toggle_fullscreen();
         assert!(!app.fullscreen);
         assert_eq!(
-            HostView::take_host_action(&mut app),
+            Application::take_host_action(&mut app),
             Some(HostAction::Window(WindowCommand::SetFullscreen(false)))
         );
+    }
+
+    #[test]
+    fn native_fullscreen_exit_dismisses_the_immersive_session_menu() {
+        let mut app = Application {
+            fullscreen: true,
+            sessions_open: true,
+            ..Application::default()
+        };
+        app.observe_window_state(false, false);
+        assert!(app.fullscreen && app.sessions_open);
+        app.observe_window_state(true, false);
+        app.observe_window_state(false, false);
+        assert!(!app.fullscreen && !app.sessions_open);
+        assert!(app.pending_host_actions.is_empty());
     }
 
     #[test]
@@ -9628,7 +9775,7 @@ mod tests {
         assert!(!app.fullscreen);
         assert_eq!(app.mode, AppMode::Controller);
         assert_eq!(
-            HostView::take_host_action(&mut app),
+            Application::take_host_action(&mut app),
             Some(HostAction::Window(WindowCommand::SetFullscreen(false)))
         );
     }
@@ -9663,17 +9810,17 @@ mod tests {
         };
         let focus_epoch = app.remote_focus_epoch;
 
-        assert!(!HostView::on_unhandled_key(
+        assert!(!Application::on_unhandled_key(
             &mut app,
             &escape(KeyPhase::Up, false)
         ));
         assert!(app.quality_open);
-        assert!(!HostView::on_unhandled_key(
+        assert!(!Application::on_unhandled_key(
             &mut app,
             &escape(KeyPhase::Down, true)
         ));
         assert!(app.quality_open);
-        assert!(HostView::on_unhandled_key(
+        assert!(Application::on_unhandled_key(
             &mut app,
             &escape(KeyPhase::Down, false)
         ));
@@ -9687,7 +9834,7 @@ mod tests {
         assert!(!app.sessions_open);
         assert!(!app.connection_open);
         assert_ne!(app.remote_focus_epoch, focus_epoch);
-        assert!(!HostView::on_unhandled_key(
+        assert!(!Application::on_unhandled_key(
             &mut app,
             &escape(KeyPhase::Down, false)
         ));
@@ -9714,7 +9861,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 1280, 720);
 
@@ -9761,7 +9908,6 @@ mod tests {
         source.build_frame(&mut text, 1_280, 720);
         let dismiss = source
             .inner
-            .source
             .semantics()
             .node_by_role(SemanticRole::Button, "Close remote menu", None)
             .unwrap()
@@ -9769,12 +9915,11 @@ mod tests {
 
         assert!(source.handle_semantic_action(SemanticAction::Click { target: dismiss }));
         source.build_frame(&mut text, 1_280, 720);
-        assert!(!source.inner.source.view().quality_open);
+        assert!(!source.inner.view().quality_open);
         assert!(source.remote_keyboard_override);
 
         source
             .inner
-            .source
             .update(|app| app.remote.phase = RemotePhase::Failed);
         source.build_frame(&mut text, 1_280, 720);
         assert!(!source.remote_keyboard_override);
@@ -9855,6 +10000,57 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_toolbar_tracks_pointer_motion_over_the_hosted_surface() {
+        use plico_renderer::{
+            FrameSource, Point, PointerEvent, PointerPhase, SemanticRole, TextContext, UiEvent,
+        };
+        let app = Application {
+            mode: AppMode::Controller,
+            code: "482913".into(),
+            session: SessionState::Connected,
+            remote: RemoteSnapshot {
+                phase: RemotePhase::Connected,
+                ..Default::default()
+            },
+            details: AppDetails {
+                lang: Lang::En,
+                ..Default::default()
+            },
+            fullscreen: true,
+            ..Application::default()
+        };
+        let mut source = CloseAwareSurfaceSource::new(
+            app,
+            SwitchingRemoteSurface::preview_enhanced(EnhanceLevel::Off),
+        );
+        let mut text = TextContext::new();
+        source.build_frame(&mut text, 1280, 720);
+        for (y, visible) in [(10., true), (400., false)] {
+            source.handle_event(UiEvent::Pointer(PointerEvent {
+                phase: PointerPhase::Move,
+                position: Point { x: 500., y },
+                button: None,
+                buttons: 0,
+                modifiers: Default::default(),
+                properties: Default::default(),
+            }));
+            source.build_frame(&mut text, 1280, 720);
+            assert_eq!(
+                source
+                    .inner
+                    .semantics()
+                    .node_by_role(
+                        SemanticRole::Button,
+                        "Disconnect and close this session",
+                        None
+                    )
+                    .is_some(),
+                visible
+            );
+        }
+    }
+
+    #[test]
     fn connected_toolbar_can_disconnect_directly_while_fullscreen() {
         use plico_renderer::{FrameSource, SemanticAction, SemanticRole, TextContext};
 
@@ -9877,7 +10073,7 @@ mod tests {
             quality_open: true,
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 1_280, 720);
         let disconnect = source
@@ -9896,8 +10092,8 @@ mod tests {
         assert!(source.view().code.is_empty());
         assert!(!source.view().fullscreen);
         assert_eq!(
-            source.take_host_action(),
-            Some(HostAction::Window(WindowCommand::SetFullscreen(false)))
+            source.take_effect().map(|e| e.payload),
+            Some(EffectPayload::window(WindowCommand::SetFullscreen(false)))
         );
     }
 
@@ -9921,7 +10117,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 720, 720);
 
@@ -9962,7 +10158,7 @@ mod tests {
 
     #[test]
     fn exhausted_session_recovery_uses_the_tauri_reconnect_failed_state() {
-        use plico_renderer::{FrameSource, SemanticRole, TextContext};
+        use plico_renderer::{SemanticRole, TextContext};
 
         let app = Application {
             mode: AppMode::Controller,
@@ -9981,7 +10177,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 720, 720);
 
@@ -10022,7 +10218,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 720, 720);
 
@@ -10055,7 +10251,7 @@ mod tests {
 
     #[test]
     fn saved_device_waiting_workspace_does_not_publish_live_transport_details() {
-        use plico_renderer::{FrameSource, SemanticRole, TextContext};
+        use plico_renderer::{SemanticRole, TextContext};
 
         let app = Application {
             mode: AppMode::Controller,
@@ -10083,7 +10279,7 @@ mod tests {
             &app.remote,
         ));
 
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 1_280, 720);
 
@@ -10126,7 +10322,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 1_440, 720);
 
@@ -10173,7 +10369,7 @@ mod tests {
 
     #[test]
     fn quality_panel_uses_remote_codec_capabilities_and_encoder_dimensions() {
-        use plico_renderer::{FrameSource, SemanticRole, TextContext};
+        use plico_renderer::{SemanticRole, TextContext};
 
         let app = Application {
             mode: AppMode::Controller,
@@ -10199,7 +10395,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 1_280, 720);
 
@@ -10237,7 +10433,7 @@ mod tests {
 
     #[test]
     fn remote_workspace_distinguishes_connecting_reconnecting_and_approval() {
-        use plico_renderer::{FrameSource, SemanticRole, TextContext};
+        use plico_renderer::{SemanticRole, TextContext};
 
         let render_labels = |phase, safety: &str| {
             let app = Application {
@@ -10259,7 +10455,7 @@ mod tests {
                 },
                 ..Application::default()
             };
-            let mut source = plico_desktop::Source::new(app);
+            let mut source = TreeSource::new(app);
             let mut text = TextContext::new();
             source.build_frame(&mut text, 1_280, 720);
             source
@@ -10327,7 +10523,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 1_280, 720);
         let pairing = source
@@ -10376,7 +10572,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 720, 720);
         let input = source
@@ -10414,21 +10610,24 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 980, 720);
-        assert_eq!(source.theme().surface, Appearance::Dark.theme().surface);
+        assert_eq!(
+            source.view().theme().surface,
+            Appearance::Dark.theme().surface
+        );
 
         for (label, appearance) in [("Light", Appearance::Light), ("Dark", Appearance::Dark)] {
             let target = source
                 .semantics()
-                .node_by_role(SemanticRole::Button, label, None)
+                .node_by_role(SemanticRole::RadioButton, label, None)
                 .expect("the appearance picker exposes both choices")
                 .id;
             assert!(source.handle_semantic_action(SemanticAction::Click { target }));
             source.build_frame(&mut text, 980, 720);
             assert_eq!(source.view().appearance, appearance);
-            assert_eq!(source.theme(), appearance.theme());
+            assert_eq!(source.view().theme(), appearance.theme());
         }
     }
 
@@ -10444,7 +10643,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 980, 900);
         let wide = source.semantics();
@@ -10495,7 +10694,7 @@ mod tests {
 
     #[test]
     fn controller_connect_guidance_matches_the_tauri_recovery_copy() {
-        use plico_renderer::{FrameSource, SemanticRole, TextContext};
+        use plico_renderer::{SemanticRole, TextContext};
 
         let app = Application {
             mode: AppMode::Controller,
@@ -10509,7 +10708,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 720, 900);
         let control = source
@@ -10614,7 +10813,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 720, 720);
 
@@ -10662,13 +10861,13 @@ mod tests {
 
         app.request_mode(AppMode::Host);
         assert_eq!(app.mode, AppMode::Controller);
-        assert!(app.to_host_confirm.is_open());
+        assert!(app.to_host_confirm);
         assert_eq!(app.to_host_session_count, 1);
         assert_eq!(app.code, "482913");
 
         app.switch_to_host();
         assert_eq!(app.mode, AppMode::Host);
-        assert!(!app.to_host_confirm.is_open());
+        assert!(!app.to_host_confirm);
         assert_eq!(app.to_host_session_count, 0);
         assert!(app.code.is_empty());
         assert!(app.pairing.is_empty());
@@ -10695,7 +10894,7 @@ mod tests {
 
         assert!(app.request_close_to_tray());
         assert_eq!(app.mode, AppMode::Controller);
-        assert!(app.to_host_confirm.is_open());
+        assert!(app.to_host_confirm);
         assert!(app.close_after_host_switch);
         assert_eq!(app.to_host_session_count, 1);
         assert!(app.pending_host_actions.is_empty());
@@ -10729,7 +10928,7 @@ mod tests {
         assert_eq!(app.mode, AppMode::Controller);
         assert_eq!(app.session, SessionState::Connected);
         assert_eq!(app.code, "482913");
-        assert!(!app.to_host_confirm.is_open());
+        assert!(!app.to_host_confirm);
         assert!(!app.close_after_host_switch);
         assert!(app.pending_host_actions.is_empty());
     }
@@ -10744,7 +10943,7 @@ mod tests {
 
         assert!(!app.request_close_to_tray());
         assert_eq!(app.mode, AppMode::Host);
-        assert!(!app.to_host_confirm.is_open());
+        assert!(!app.to_host_confirm);
         assert!(app.pending_host_actions.is_empty());
     }
 
@@ -10765,7 +10964,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 720, 720);
         let disconnect = source
@@ -10776,7 +10975,7 @@ mod tests {
 
         source.update(|app| {
             app.to_host_session_count = 2;
-            app.to_host_confirm.open();
+            app.to_host_confirm = true;
         });
         source.build_frame(&mut text, 720, 720);
         assert!(
@@ -10800,7 +10999,7 @@ mod tests {
             synthetic: false,
         }));
         source.build_frame(&mut text, 720, 720);
-        assert!(!source.view().to_host_confirm.is_open());
+        assert!(!source.view().to_host_confirm);
         assert_eq!(source.view().to_host_session_count, 0);
         assert_eq!(source.view().mode, AppMode::Controller);
         assert_eq!(source.view().session, SessionState::Connected);
@@ -10825,7 +11024,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 720, 720);
         let settings = source
@@ -10870,7 +11069,7 @@ mod tests {
         assert!(source.handle_semantic_action(SemanticAction::Click { target: switch }));
         source.build_frame(&mut text, 720, 720);
         assert!(!source.view().app_menu_open);
-        assert!(source.view().to_host_confirm.is_open());
+        assert!(source.view().to_host_confirm);
         assert_eq!(source.view().mode, AppMode::Controller);
         assert!(
             source
@@ -10900,18 +11099,16 @@ mod tests {
 
         let settings = source
             .inner
-            .source
             .semantics()
             .node_by_role(SemanticRole::Button, "Settings", None)
             .unwrap()
             .id;
         assert!(source.handle_semantic_action(SemanticAction::Click { target: settings }));
         source.build_frame(&mut text, 720, 720);
-        assert!(source.inner.source.view().app_menu_open);
+        assert!(source.inner.view().app_menu_open);
         assert!(
             source
                 .inner
-                .source
                 .semantics()
                 .nodes
                 .iter()
@@ -10919,7 +11116,6 @@ mod tests {
         );
         let copy_path = source
             .inner
-            .source
             .semantics()
             .node_by_role(SemanticRole::Button, "Copy path", None)
             .unwrap()
@@ -10927,51 +11123,49 @@ mod tests {
         assert!(source.handle_semantic_action(SemanticAction::Click { target: copy_path }));
         source.build_frame(&mut text, 720, 720);
         assert_eq!(
-            source.take_host_action(),
-            Some(HostAction::SetClipboard("/tmp/airhand/config.toml".into()))
+            source.take_effect().map(|e| e.payload),
+            Some(EffectPayload::ClipboardWrite {
+                text: "/tmp/airhand/config.toml".into()
+            })
         );
         assert!(
             source
                 .inner
-                .source
                 .semantics()
                 .node_by_role(SemanticRole::Button, "Copied", None)
                 .is_some()
         );
-        assert!(source.inner.source.update(|app| {
+        source.inner.update(|app| {
             app.config_path_copy_expires_at =
                 Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
-            HostView::poll_updates(app)
-        }));
+            assert!(TreeView::poll_updates(app));
+        });
         source.build_frame(&mut text, 720, 720);
         assert!(
             source
                 .inner
-                .source
                 .semantics()
                 .node_by_role(SemanticRole::Button, "Copy path", None)
                 .is_some()
         );
         let full = source
             .inner
-            .source
             .semantics()
             .node_by_role(SemanticRole::Button, "Open full Settings & About", None)
             .unwrap()
             .id;
         assert!(source.handle_semantic_action(SemanticAction::Click { target: full }));
         source.build_frame(&mut text, 720, 720);
-        assert!(source.inner.source.view().settings_open);
-        assert!(!source.inner.source.view().app_menu_open);
+        assert!(source.inner.view().settings_open);
+        assert!(!source.inner.view().app_menu_open);
 
-        source.inner.source.update(|app| {
+        source.inner.update(|app| {
             app.settings_open = false;
             app.app_menu_open = true;
         });
         source.build_frame(&mut text, 720, 720);
         let dismiss = source
             .inner
-            .source
             .semantics()
             .node_by_role(
                 SemanticRole::Button,
@@ -10984,18 +11178,17 @@ mod tests {
         source.build_frame(&mut text, 720, 720);
         let settings = source
             .inner
-            .source
             .semantics()
             .node_by_role(SemanticRole::Button, "Settings", None)
             .unwrap()
             .id;
-        assert_eq!(source.inner.source.semantics().focus, Some(settings));
+        assert_eq!(source.inner.semantics().focus, Some(settings));
         source.build_frame(&mut text, 720, 720);
         assert_eq!(
             source.settings_focus_epoch_seen,
-            source.inner.source.view().settings_focus_epoch
+            source.inner.view().settings_focus_epoch
         );
-        assert_eq!(source.inner.source.semantics().focus, Some(settings));
+        assert_eq!(source.inner.semantics().focus, Some(settings));
     }
 
     #[test]
@@ -11019,7 +11212,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 980, 720);
 
@@ -11108,7 +11301,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 720, 720);
 
@@ -11136,14 +11329,14 @@ mod tests {
         app.host.startup = StartupStatus::Off;
         app.startup_pending = true;
         app.startup_tx.send(Ok(StartupStatus::On)).unwrap();
-        assert!(HostView::poll_updates(&mut app));
+        assert!(TreeView::poll_updates(&mut app));
         assert_eq!(app.host.startup, StartupStatus::On);
         assert!(!app.startup_pending);
         assert!(app.startup_error.is_none());
 
         app.startup_pending = true;
         app.startup_tx.send(Err("read-only config".into())).unwrap();
-        assert!(HostView::poll_updates(&mut app));
+        assert!(TreeView::poll_updates(&mut app));
         assert_eq!(app.host.startup, StartupStatus::On);
         assert_eq!(app.startup_error.as_deref(), Some("read-only config"));
         assert!(!app.startup_pending);
@@ -11162,7 +11355,7 @@ mod tests {
         let started = std::time::Instant::now();
         app.copy_config_path();
         assert_eq!(
-            HostView::take_host_action(&mut app),
+            Application::take_host_action(&mut app),
             Some(HostAction::SetClipboard("/tmp/airhand/config.toml".into()))
         );
         assert!(app.config_path_copy_active());
@@ -11173,7 +11366,7 @@ mod tests {
 
         app.config_path_copy_expires_at =
             Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
-        assert!(HostView::poll_updates(&mut app));
+        assert!(TreeView::poll_updates(&mut app));
         assert!(!app.config_path_copy_active());
         assert!(app.config_path_copy_expires_at.is_none());
     }
@@ -11187,7 +11380,7 @@ mod tests {
         }));
         assert_eq!(app.mode, AppMode::Controller);
         assert_eq!(
-            HostView::take_host_action(&mut app),
+            Application::take_host_action(&mut app),
             Some(HostAction::Window(WindowCommand::Show))
         );
 
@@ -11198,7 +11391,7 @@ mod tests {
             checked: None,
         }));
         assert_eq!(
-            HostView::take_host_action(&mut app),
+            Application::take_host_action(&mut app),
             Some(HostAction::SetClipboard("000042".into()))
         );
         assert!(!app.handle_desktop_event(DesktopEvent::Menu {
@@ -11206,7 +11399,7 @@ mod tests {
             checked: None,
         }));
         assert_eq!(
-            HostView::take_host_action(&mut app),
+            Application::take_host_action(&mut app),
             Some(HostAction::SetClipboard("706547".into()))
         );
         assert!(
@@ -11220,7 +11413,7 @@ mod tests {
         }));
         assert_eq!(app.mode, AppMode::Host);
         assert_eq!(
-            HostView::take_host_action(&mut app),
+            Application::take_host_action(&mut app),
             Some(HostAction::Window(WindowCommand::Show))
         );
         assert!(app.pending_host_command.is_none());
@@ -11245,7 +11438,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
 
         source
@@ -11274,7 +11467,7 @@ mod tests {
         assert!(source.handle_semantic_action(SemanticAction::Click { target: cancel }));
         source.build_frame(&mut text, 980, 720);
         assert!(source.view().pending_host_command.is_none());
-        assert!(!source.view().host_command_confirm.is_open());
+        assert!(!source.view().host_command_confirm);
 
         source.update(|app| {
             app.open_host_command_confirmation(HostDestructiveAction::NewControlCode)
@@ -11329,7 +11522,7 @@ mod tests {
             },
             ..Application::default()
         };
-        let mut source = plico_desktop::Source::new(app);
+        let mut source = TreeSource::new(app);
         let mut text = TextContext::new();
         source.build_frame(&mut text, 980, 720);
         assert!(
@@ -11427,8 +11620,8 @@ mod tests {
             single_instance: Some(primary),
             ..Application::default()
         };
-        assert!(!HostView::poll_updates(&mut app));
-        assert_eq!(HostView::take_host_action(&mut app), None);
+        assert!(!TreeView::poll_updates(&mut app));
+        assert_eq!(Application::take_host_action(&mut app), None);
 
         assert!(matches!(
             SingleInstance::acquire(
@@ -11446,9 +11639,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(wakes.load(Ordering::Relaxed) > 1);
-        assert!(HostView::poll_updates(&mut app));
+        assert!(TreeView::poll_updates(&mut app));
         assert_eq!(
-            HostView::take_host_action(&mut app),
+            Application::take_host_action(&mut app),
             Some(HostAction::Window(WindowCommand::Show))
         );
     }
@@ -11470,7 +11663,7 @@ mod tests {
             &AppActivation::from_args([BACKGROUND_ARG.into()], None),
         );
         assert_eq!(
-            HostView::take_host_action(&mut app),
+            Application::take_host_action(&mut app),
             Some(HostAction::Window(WindowCommand::Close))
         );
     }
@@ -11601,6 +11794,30 @@ mod tests {
     }
 
     #[test]
+    fn device_rename_selects_the_existing_name_for_replacement() {
+        use plico_renderer::{FrameSource, TextContext, UiEvent};
+        let mut app = Application {
+            saved_devices: vec![saved_device("482913", "工作室 Studio", 10)],
+            ..Default::default()
+        };
+        app.begin_device_rename("482913");
+        let mut source = CloseAwareSurfaceSource::new(app, SwitchingRemoteSurface::preview_grid(1));
+        let mut text = TextContext::new();
+        source.build_frame(&mut text, 980, 900);
+        assert_eq!(
+            source.inner.selected_text().as_deref(),
+            Some("工作室 Studio")
+        );
+        assert!(
+            source
+                .handle_event(UiEvent::TextInput("Studio".into()))
+                .handled
+        );
+        source.build_frame(&mut text, 980, 900);
+        assert_eq!(source.inner.view().device_name_buffer, "Studio");
+    }
+
+    #[test]
     fn device_rename_only_blurs_after_the_editor_had_focus() {
         let mut app = Application {
             saved_devices: vec![saved_device("482913", "ThinkStation", 10)],
@@ -11608,14 +11825,7 @@ mod tests {
         };
 
         app.begin_device_rename("482913");
-        assert_eq!(
-            app.device_name_buffer.selected_text().as_deref(),
-            Some("ThinkStation"),
-            "Tauri selects the whole existing name when rename starts"
-        );
-        app.device_name_buffer
-            .edit(InputEdit::Insert("Studio".to_owned().into()));
-        assert_eq!(app.device_name_buffer.text().as_deref(), Some("Studio"));
+        assert_eq!(app.device_name_buffer, "ThinkStation");
 
         // Autofocus is asynchronous: the declaration pass must not commit.
         assert!(!app.device_rename_blurred(false));
@@ -11669,7 +11879,7 @@ mod tests {
             }),
             ..Application::default()
         };
-        assert!(HostView::poll_updates(&mut app));
+        assert!(TreeView::poll_updates(&mut app));
         assert!(app.removed_device.is_none());
     }
 

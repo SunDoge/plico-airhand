@@ -11,17 +11,10 @@ mod mf;
 #[cfg(target_os = "macos")]
 mod vt;
 
-use std::sync::OnceLock;
-#[cfg(target_os = "linux")]
-use std::{ffi::CStr, ptr};
-
 use airhand_proto::session::Codec;
-#[cfg(target_os = "linux")]
-use anyhow::anyhow;
 use anyhow::{Context as _, Result, bail};
-#[cfg(target_os = "linux")]
-use ffmpeg_next as ffmpeg;
 use openh264::formats::YUVSource;
+use std::sync::OnceLock;
 
 pub struct DecodedFrame {
     pub width: u32,
@@ -82,8 +75,6 @@ enum Decoder {
     H264(openh264::decoder::Decoder),
     #[cfg(target_os = "linux")]
     Gstreamer(gst::Decoder),
-    #[cfg(target_os = "linux")]
-    Ffmpeg(FfmpegDecoder),
     #[cfg(target_os = "windows")]
     MediaFoundation(mf::MfDecoder),
     #[cfg(target_os = "macos")]
@@ -105,19 +96,12 @@ impl VideoDecoder {
     fn open_fallback(codec: Codec) -> Result<Self> {
         let inner = match codec {
             Codec::H264 => {
-                #[cfg(target_os = "linux")]
-                if let Ok(decoder) = FfmpegDecoder::open_hardware(codec) {
-                    return Ok(Self {
-                        inner: Decoder::Ffmpeg(decoder),
-                        needs_keyframe: false,
-                    });
-                }
                 Decoder::H264(openh264::decoder::Decoder::new().context("opening OpenH264")?)
             }
             Codec::H265 | Codec::AV1 => {
                 #[cfg(target_os = "linux")]
                 {
-                    Decoder::Ffmpeg(FfmpegDecoder::open(codec)?)
+                    bail!("no usable GStreamer decoder for {codec:?}")
                 }
                 #[cfg(target_os = "windows")]
                 {
@@ -189,8 +173,6 @@ impl VideoDecoder {
                 }))
             }
             #[cfg(target_os = "linux")]
-            Decoder::Ffmpeg(decoder) => decoder.decode(payload, key),
-            #[cfg(target_os = "linux")]
             Decoder::Gstreamer(_) => unreachable!("GStreamer is handled before fallback"),
             #[cfg(target_os = "windows")]
             Decoder::MediaFoundation(decoder) => decoder.decode(payload, key),
@@ -249,375 +231,6 @@ pub fn best_codec(local: &[Codec], host: &[Codec]) -> Codec {
         .copied()
         .find(|codec| host.contains(codec))
         .unwrap_or(Codec::H264)
-}
-
-#[cfg(target_os = "linux")]
-fn ffmpeg_ready() -> Result<()> {
-    static INITIALIZED: OnceLock<Result<(), String>> = OnceLock::new();
-    INITIALIZED
-        .get_or_init(|| ffmpeg::init().map_err(|error| error.to_string()))
-        .clone()
-        .map_err(|error| anyhow!(error))
-}
-
-#[cfg(target_os = "linux")]
-struct FfmpegDecoder {
-    decoder: ffmpeg::decoder::Video,
-    scaler: Option<Scaler>,
-    // AVCodecContext.opaque points into this allocation from its get_format callback.
-    // Keep it alive until after the decoder context is dropped.
-    _hardware_format: Option<Box<ffmpeg::ffi::AVPixelFormat>>,
-    _hardware_name: Option<&'static str>,
-    hardware_active: bool,
-}
-
-#[cfg(target_os = "linux")]
-struct Scaler {
-    source: ffmpeg::format::Pixel,
-    width: u32,
-    height: u32,
-    context: ffmpeg::software::scaling::Context,
-}
-
-#[cfg(target_os = "linux")]
-impl FfmpegDecoder {
-    fn open(codec: Codec) -> Result<Self> {
-        Self::open_hardware(codec).or_else(|_| Self::open_software(codec))
-    }
-
-    fn open_hardware(codec: Codec) -> Result<Self> {
-        ffmpeg_ready()?;
-        let id = ffmpeg_codec_id(codec)?;
-        // Prefer FFmpeg's native decoder here. Some distributions register a software-only
-        // wrapper (notably libdav1d) first for an ID even though the native decoder exposes
-        // AVHWDeviceContext configurations for the same codec.
-        let decoder_codec = ffmpeg::decoder::find_by_name(ffmpeg_decoder_name(codec)?)
-            .or_else(|| ffmpeg::decoder::find(id))
-            .ok_or_else(|| anyhow!("the system FFmpeg has no {id:?} decoder"))?;
-        let mut errors = Vec::new();
-        for candidate in hardware_candidates(decoder_codec) {
-            match Self::open_with_hardware(decoder_codec, candidate) {
-                Ok(decoder) => return Ok(decoder),
-                Err(error) => errors.push(format!("{}: {error:#}", candidate.name)),
-            }
-        }
-        if errors.is_empty() {
-            bail!("the FFmpeg {id:?} decoder exposes no supported hardware configuration")
-        }
-        bail!(
-            "no FFmpeg {id:?} hardware device could be opened ({})",
-            errors.join("; ")
-        )
-    }
-
-    fn open_with_hardware(
-        decoder_codec: ffmpeg::Codec,
-        candidate: HardwareCandidate,
-    ) -> Result<Self> {
-        let mut device = ptr::null_mut();
-        let result = unsafe {
-            ffmpeg::ffi::av_hwdevice_ctx_create(
-                &mut device,
-                candidate.device_type,
-                ptr::null(),
-                ptr::null_mut(),
-                0,
-            )
-        };
-        if result < 0 || device.is_null() {
-            bail!(
-                "creating the FFmpeg hardware device failed ({})",
-                ffmpeg::Error::from(result)
-            )
-        }
-
-        let mut context = configured_context(decoder_codec);
-        let mut hardware_format = Box::new(candidate.pixel_format);
-        unsafe {
-            let context = context.as_mut_ptr();
-            (*context).hw_device_ctx = ffmpeg::ffi::av_buffer_ref(device);
-            ffmpeg::ffi::av_buffer_unref(&mut device);
-            if (*context).hw_device_ctx.is_null() {
-                bail!("retaining the FFmpeg hardware device failed")
-            }
-            (*context).opaque = (&mut *hardware_format as *mut ffmpeg::ffi::AVPixelFormat).cast();
-            (*context).get_format = Some(select_hardware_format);
-        }
-        let decoder = context
-            .decoder()
-            .video()
-            .with_context(|| format!("opening the FFmpeg {} hardware decoder", candidate.name))?;
-        Ok(Self {
-            decoder,
-            scaler: None,
-            _hardware_format: Some(hardware_format),
-            _hardware_name: Some(candidate.name),
-            hardware_active: false,
-        })
-    }
-
-    fn open_software(codec: Codec) -> Result<Self> {
-        ffmpeg_ready()?;
-        let id = ffmpeg_codec_id(codec)?;
-        let decoder_codec = ffmpeg::decoder::find(id)
-            .ok_or_else(|| anyhow!("the system FFmpeg has no {id:?} decoder"))?;
-        let context = configured_context(decoder_codec);
-        let decoder = context
-            .decoder()
-            .video()
-            .with_context(|| format!("opening the FFmpeg {id:?} software decoder"))?;
-        Ok(Self {
-            decoder,
-            scaler: None,
-            _hardware_format: None,
-            _hardware_name: None,
-            hardware_active: false,
-        })
-    }
-
-    #[cfg(test)]
-    fn hardware_active(&self) -> bool {
-        self.hardware_active
-    }
-
-    #[cfg(test)]
-    fn hardware_name(&self) -> Option<&'static str> {
-        self._hardware_name
-    }
-
-    fn decode(&mut self, payload: &[u8], key: bool) -> Result<Option<DecodedFrame>> {
-        let mut packet = ffmpeg::Packet::copy(payload);
-        if key {
-            packet.set_flags(ffmpeg::codec::packet::Flags::KEY);
-        }
-        let before = self.drain()?;
-        match self.decoder.send_packet(&packet) {
-            Ok(()) => {}
-            Err(ffmpeg::Error::Other {
-                errno: ffmpeg::error::EAGAIN,
-            }) => {
-                // A frame-threaded decoder may need its pending output consumed first.
-                let pending = self.drain()?.or(before);
-                self.decoder
-                    .send_packet(&packet)
-                    .context("feeding the FFmpeg video decoder")?;
-                return Ok(self.drain()?.or(pending));
-            }
-            Err(error) => return Err(error).context("feeding the FFmpeg video decoder"),
-        }
-        Ok(self.drain()?.or(before))
-    }
-
-    fn drain(&mut self) -> Result<Option<DecodedFrame>> {
-        let mut latest = None;
-        loop {
-            let mut decoded = ffmpeg::frame::Video::empty();
-            match self.decoder.receive_frame(&mut decoded) {
-                Ok(()) => latest = Some(self.convert(&decoded)?),
-                Err(
-                    ffmpeg::Error::Other {
-                        errno: ffmpeg::error::EAGAIN,
-                    }
-                    | ffmpeg::Error::Eof,
-                ) => break,
-                Err(error) => return Err(error).context("receiving an FFmpeg video frame"),
-            }
-        }
-        Ok(latest)
-    }
-
-    fn convert(&mut self, decoded: &ffmpeg::frame::Video) -> Result<DecodedFrame> {
-        let software;
-        let decoded = if is_hardware_pixel_format(decoded.format()) {
-            self.hardware_active = true;
-            software = transfer_hardware_frame(decoded)?;
-            &software
-        } else {
-            decoded
-        };
-        self.convert_software(decoded)
-    }
-
-    fn convert_software(&mut self, decoded: &ffmpeg::frame::Video) -> Result<DecodedFrame> {
-        let (source, width, height) = (decoded.format(), decoded.width(), decoded.height());
-        if width == 0 || height == 0 {
-            bail!("FFmpeg decoded an empty video frame");
-        }
-        let recreate = self.scaler.as_ref().is_none_or(|scaler| {
-            scaler.source != source || scaler.width != width || scaler.height != height
-        });
-        if recreate {
-            self.scaler = Some(Scaler {
-                source,
-                width,
-                height,
-                context: ffmpeg::software::scaling::Context::get(
-                    source,
-                    width,
-                    height,
-                    ffmpeg::format::Pixel::RGBA,
-                    width,
-                    height,
-                    ffmpeg::software::scaling::flag::Flags::BILINEAR,
-                )
-                .context("creating the FFmpeg RGBA converter")?,
-            });
-        }
-        let mut rgba = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGBA, width, height);
-        self.scaler
-            .as_mut()
-            .unwrap()
-            .context
-            .run(decoded, &mut rgba)
-            .context("converting the decoded video to RGBA")?;
-        let pixels = copy_plane(rgba.data(0), rgba.stride(0), width, height)?;
-        Ok(DecodedFrame {
-            width,
-            height,
-            rgba: pixels,
-        })
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn ffmpeg_codec_id(codec: Codec) -> Result<ffmpeg::codec::Id> {
-    match codec {
-        Codec::H264 => Ok(ffmpeg::codec::Id::H264),
-        Codec::H265 => Ok(ffmpeg::codec::Id::HEVC),
-        Codec::AV1 => Ok(ffmpeg::codec::Id::AV1),
-        _ => bail!("FFmpeg was asked to open {codec:?}"),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn ffmpeg_decoder_name(codec: Codec) -> Result<&'static str> {
-    match codec {
-        Codec::H264 => Ok("h264"),
-        Codec::H265 => Ok("hevc"),
-        Codec::AV1 => Ok("av1"),
-        _ => bail!("FFmpeg was asked to open {codec:?}"),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn configured_context(codec: ffmpeg::Codec) -> ffmpeg::codec::context::Context {
-    let mut context = ffmpeg::codec::context::Context::new_with_codec(codec);
-    context.set_flags(ffmpeg::codec::Flags::LOW_DELAY);
-    context.set_threading(ffmpeg::codec::threading::Config {
-        // Frame threading adds one or more frames of latency. Slice threading keeps the
-        // remote desktop interactive while still allowing codecs that support it to parallelize.
-        kind: ffmpeg::codec::threading::Type::Slice,
-        count: 0,
-    });
-    context
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy)]
-struct HardwareCandidate {
-    device_type: ffmpeg::ffi::AVHWDeviceType,
-    pixel_format: ffmpeg::ffi::AVPixelFormat,
-    name: &'static str,
-}
-
-#[cfg(target_os = "linux")]
-fn hardware_candidates(codec: ffmpeg::Codec) -> Vec<HardwareCandidate> {
-    use ffmpeg::ffi::AVHWDeviceType::*;
-    const PREFERENCE: [ffmpeg::ffi::AVHWDeviceType; 5] = [
-        AV_HWDEVICE_TYPE_VAAPI,
-        AV_HWDEVICE_TYPE_CUDA,
-        AV_HWDEVICE_TYPE_QSV,
-        AV_HWDEVICE_TYPE_VDPAU,
-        AV_HWDEVICE_TYPE_VULKAN,
-    ];
-    let mut candidates = Vec::new();
-    for device_type in PREFERENCE {
-        let mut index = 0;
-        loop {
-            let config = unsafe { ffmpeg::ffi::avcodec_get_hw_config(codec.as_ptr(), index) };
-            if config.is_null() {
-                break;
-            }
-            let config = unsafe { &*config };
-            if config.methods & ffmpeg::ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32 != 0
-                && config.device_type == device_type
-            {
-                let name = hardware_device_name(device_type);
-                candidates.push(HardwareCandidate {
-                    device_type,
-                    pixel_format: config.pix_fmt,
-                    name,
-                });
-            }
-            index += 1;
-        }
-    }
-    candidates
-}
-
-#[cfg(target_os = "linux")]
-fn hardware_device_name(device_type: ffmpeg::ffi::AVHWDeviceType) -> &'static str {
-    let name = unsafe { ffmpeg::ffi::av_hwdevice_get_type_name(device_type) };
-    if name.is_null() {
-        return "hardware";
-    }
-    // FFmpeg returns a process-lifetime static device name.
-    unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .unwrap_or("hardware")
-}
-
-#[cfg(target_os = "linux")]
-unsafe extern "C" fn select_hardware_format(
-    context: *mut ffmpeg::ffi::AVCodecContext,
-    formats: *const ffmpeg::ffi::AVPixelFormat,
-) -> ffmpeg::ffi::AVPixelFormat {
-    unsafe {
-        if context.is_null() || formats.is_null() || (*context).opaque.is_null() {
-            return ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE;
-        }
-        let requested = *((*context).opaque as *const ffmpeg::ffi::AVPixelFormat);
-        let mut current = formats;
-        let mut software = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE;
-        while *current != ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE {
-            let format = *current;
-            if format == requested {
-                return requested;
-            }
-            let description = ffmpeg::ffi::av_pix_fmt_desc_get(format);
-            if !description.is_null()
-                && (*description).flags & ffmpeg::ffi::AV_PIX_FMT_FLAG_HWACCEL as u64 == 0
-                && software == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE
-            {
-                software = format;
-            }
-            current = current.add(1);
-        }
-        software
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn is_hardware_pixel_format(format: ffmpeg::format::Pixel) -> bool {
-    let format: ffmpeg::ffi::AVPixelFormat = format.into();
-    let description = unsafe { ffmpeg::ffi::av_pix_fmt_desc_get(format) };
-    !description.is_null()
-        && unsafe { (*description).flags } & ffmpeg::ffi::AV_PIX_FMT_FLAG_HWACCEL as u64 != 0
-}
-
-#[cfg(target_os = "linux")]
-fn transfer_hardware_frame(decoded: &ffmpeg::frame::Video) -> Result<ffmpeg::frame::Video> {
-    let mut software = ffmpeg::frame::Video::empty();
-    let result = unsafe {
-        ffmpeg::ffi::av_hwframe_transfer_data(software.as_mut_ptr(), decoded.as_ptr(), 0)
-    };
-    if result < 0 {
-        bail!(
-            "transferring the FFmpeg hardware frame failed ({})",
-            ffmpeg::Error::from(result)
-        );
-    }
-    Ok(software)
 }
 
 #[cfg(target_os = "linux")]
@@ -810,70 +423,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("{codec:?} produced no decoded frame"));
             assert_eq!((frame.width, frame.height), (64, 48));
             assert_eq!(frame.rgba.len(), 64 * 48 * 4);
-            assert!(frame.rgba.chunks_exact(4).any(|pixel| pixel[..3] != [0; 3]));
-        }
-    }
-
-    /// Optional hardware smoke test. It is ignored because CI runners commonly have no GPU;
-    /// setting AIRHAND_HW_DECODE_TEST makes an explicit local run fail rather than silently skip.
-    #[test]
-    #[ignore]
-    #[cfg(target_os = "linux")]
-    fn decodes_real_hevc_and_av1_frames_through_a_hardware_device() {
-        if std::env::var_os("AIRHAND_HW_DECODE_TEST").is_none() {
-            return;
-        }
-        for (codec, encoder, muxer, extra) in [
-            (
-                Codec::H265,
-                "libx265",
-                "hevc",
-                vec!["-x265-params", "log-level=error:keyint=30:bframes=0"],
-            ),
-            (
-                Codec::AV1,
-                "libaom-av1",
-                "obu",
-                vec!["-cpu-used", "8", "-g", "30"],
-            ),
-        ] {
-            let mut command = std::process::Command::new("ffmpeg");
-            command.args([
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=192x128:rate=5",
-                "-frames:v",
-                "1",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:v",
-                encoder,
-            ]);
-            command.args(extra).args(["-f", muxer, "pipe:1"]);
-            let output = command.output().expect("run ffmpeg fixture encoder");
             assert!(
-                output.status.success(),
-                "{codec:?} fixture: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-
-            let mut decoder = FfmpegDecoder::open_hardware(codec).unwrap_or_else(|error| {
-                panic!("open an FFmpeg {codec:?} hardware decoder: {error:#}")
-            });
-            let device = decoder.hardware_name().expect("hardware device name");
-            let mut frame = None;
-            for _ in 0..3 {
-                frame = decoder.decode(&output.stdout, true).unwrap().or(frame);
-            }
-            let frame =
-                frame.unwrap_or_else(|| panic!("{codec:?} hardware decoder produced no frame"));
-            assert_eq!((frame.width, frame.height), (192, 128));
-            assert!(
-                decoder.hardware_active(),
-                "{device} returned only software {codec:?} frames"
+                frame
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel[..3] != [0; 3])
             );
         }
     }

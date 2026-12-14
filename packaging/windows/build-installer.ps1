@@ -21,7 +21,10 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 
 Push-Location $repo
 try {
-    cargo build --release --target $Target
+    mise exec -- anvix build --release --cargo-native --target $Target :plico-airhand
+    if ($LASTEXITCODE -ne 0) {
+        throw "Airhand dependency preparation or Cargo build failed"
+    }
 } finally {
     Pop-Location
 }

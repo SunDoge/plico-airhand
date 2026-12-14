@@ -1,0 +1,1011 @@
+diff --git a/client/src-tauri/src/config.rs b/client/src-tauri/src/config.rs
+index 9389763..5533566 100644
+--- a/client/src-tauri/src/config.rs
++++ b/client/src-tauri/src/config.rs
+@@ -973,6 +973,10 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
+     if let Some(item) = old.get("paired").filter(|i| i.is_array_of_tables()) {
+         doc["paired"] = item.clone();
+     }
++    // 原生前端的本机显示偏好：配置文件被误删后也接着用。
++    if let Some(item) = old.get("display").filter(|i| i.is_table()) {
++        doc["display"] = item.clone();
++    }
+     // 设备写在最后，前面有自己的说明
+     if let Some(item) = old.get("device").filter(|i| i.is_array_of_tables()) {
+         doc["device"] = item.clone();
+@@ -1156,6 +1160,83 @@ pub fn save_autostart(on: bool) -> Result<()> {
+     })
+ }
+ 
++/// 原生控制端的本机画面增强等级。Tauri 前端仍使用自己的 localStorage；这个值供不带
++/// WebView 的前端使用，写在同一份仅当前账户可读的 config.toml 中。
++pub(crate) fn display_enhancement() -> String {
++    read_text()
++        .as_deref()
++        .and_then(display_enhancement_in)
++        .unwrap_or_else(|| "off".into())
++}
++
++fn display_enhancement_in(text: &str) -> Option<String> {
++    let doc: DocumentMut = text.parse().ok()?;
++    let value = doc.get("display")?.get("enhancement")?.as_str()?;
++    matches!(value, "off" | "low" | "medium" | "high").then(|| value.to_owned())
++}
++
++pub(crate) fn save_display_enhancement(level: &str) -> Result<()> {
++    anyhow::ensure!(
++        matches!(level, "off" | "low" | "medium" | "high"),
++        "unknown display enhancement level {level:?}"
++    );
++    edit(|doc| {
++        put_display_enhancement(doc, level);
++        Ok(())
++    })
++}
++
++/// Whether native controller frontends should keep a responsive local cursor
++/// when the captured frame already contains the remote cursor.
++pub(crate) fn display_local_cursor() -> bool {
++    read_text()
++        .as_deref()
++        .and_then(display_local_cursor_in)
++        .unwrap_or(true)
++}
++
++fn display_local_cursor_in(text: &str) -> Option<bool> {
++    let doc: DocumentMut = text.parse().ok()?;
++    doc.get("display")?.get("local_cursor")?.as_bool()
++}
++
++pub(crate) fn save_display_local_cursor(enabled: bool) -> Result<()> {
++    edit(|doc| {
++        put_display_local_cursor(doc, enabled);
++        Ok(())
++    })
++}
++
++fn put_display_enhancement(doc: &mut DocumentMut, level: &str) {
++    let item = doc.entry("display").or_insert_with(|| {
++        let mut table = toml_edit::Table::new();
++        table.decor_mut().set_prefix(tr!(
++            "\n# 原生控制端在本机显卡上处理远程画面的显示偏好\n",
++            "\n# Local GPU display preferences for native controller frontends\n"
++        ));
++        Item::Table(table)
++    });
++    if !item.is_table() {
++        *item = Item::Table(toml_edit::Table::new());
++    }
++    item["enhancement"] = toml_edit::value(level);
++}
++
++fn put_display_local_cursor(doc: &mut DocumentMut, enabled: bool) {
++    let item = doc.entry("display").or_insert_with(|| {
++        let mut table = toml_edit::Table::new();
++        table.decor_mut().set_prefix(tr!(
++            "\n# 原生控制端在本机显示远程画面的偏好\n",
++            "\n# Local display preferences for native controller frontends\n"
++        ));
++        Item::Table(table)
++    });
++    if !item.is_table() {
++        *item = Item::Table(toml_edit::Table::new());
++    }
++    item["local_cursor"] = toml_edit::value(enabled);
++}
++
+ /// macOS：还没有按默认打开过登录时自动启动（配置文件里还没有 `autostart`）。
+ ///
+ /// macOS 的模板里没有这一项：第一次从"应用程序"文件夹运行时，Airhand 和 Windows 一样默认打开登录时自动启动，
+@@ -1981,6 +2062,51 @@ mod tests {
+         assert!(parse(&again).is_ok());
+     }
+ 
++    #[test]
++    fn native_display_enhancement_roundtrips_and_survives_regeneration() {
++        let mut doc: DocumentMut = template().parse().unwrap();
++        put_display_enhancement(&mut doc, "medium");
++        let text = doc.to_string();
++        assert_eq!(display_enhancement_in(&text).as_deref(), Some("medium"));
++        assert_eq!(text.matches("[display]").count(), 1);
++
++        put_display_enhancement(&mut doc, "high");
++        let text = doc.to_string();
++        assert_eq!(display_enhancement_in(&text).as_deref(), Some("high"));
++        assert_eq!(text.matches("[display]").count(), 1);
++
++        let regenerated = regenerate(Some(&text)).unwrap().to_string();
++        assert_eq!(
++            display_enhancement_in(&regenerated).as_deref(),
++            Some("high")
++        );
++        assert_eq!(
++            display_enhancement_in("[display]\nenhancement = \"bad\""),
++            None
++        );
++        assert_eq!(display_enhancement_in("[display"), None);
++    }
++
++    #[test]
++    fn native_local_cursor_roundtrips_and_survives_regeneration() {
++        let mut doc: DocumentMut = template().parse().unwrap();
++        put_display_local_cursor(&mut doc, false);
++        let text = doc.to_string();
++        assert_eq!(display_local_cursor_in(&text), Some(false));
++        assert_eq!(text.matches("[display]").count(), 1);
++
++        put_display_enhancement(&mut doc, "medium");
++        put_display_local_cursor(&mut doc, true);
++        let text = doc.to_string();
++        assert_eq!(display_local_cursor_in(&text), Some(true));
++        assert_eq!(display_enhancement_in(&text).as_deref(), Some("medium"));
++
++        let regenerated = regenerate(Some(&text)).unwrap().to_string();
++        assert_eq!(display_local_cursor_in(&regenerated), Some(true));
++        assert_eq!(display_local_cursor_in("[display]\nlocal_cursor = 1"), None);
++        assert_eq!(display_local_cursor_in("[display"), None);
++    }
++
+     #[test]
+     fn fingerprint_check_matches_the_parser() {
+         let hex = "ab".repeat(32);
+@@ -2309,6 +2435,11 @@ mod tests {
+             mouse: None,
+             swap_ctrl_command: false,
+             host_key: None,
++            clipboard_sync: true,
++            audio_enabled: true,
++            mic_enabled: false,
++            av_sync_enabled: false,
++            view_original: false,
+         }
+     }
+ 
+@@ -2616,6 +2747,8 @@ mod tests {
+             secret: [3; 16],
+         };
+         save_code(Some(code)).unwrap();
++        save_display_enhancement("high").unwrap();
++        save_display_local_cursor(false).unwrap();
+         let mut d = device("482913");
+         save_devices(&crate::devices::for_file(vec![d.clone()]).unwrap()).unwrap();
+         assert_eq!(crate::devices::load(), vec![d.clone()]);
+@@ -2632,6 +2765,8 @@ mod tests {
+         let text = read_text().unwrap();
+         assert!(text.starts_with("# Airhand"));
+         assert_eq!(parse(&text).unwrap().code(), Some(code));
++        assert_eq!(display_enhancement(), "high");
++        assert!(!display_local_cursor());
+         assert_eq!(crate::devices::load(), vec![d.clone()]);
+ 
+         // 手动给设备起了个名字，然后整个目录被删掉
+@@ -2649,6 +2784,8 @@ mod tests {
+         wait_for("the directory to be recreated", &|| file.exists());
+         assert_eq!(crate::devices::load(), vec![d]);
+         assert_eq!(parse(&read_text().unwrap()).unwrap().code(), Some(code));
++        assert_eq!(display_enhancement(), "high");
++        assert!(!display_local_cursor());
+         #[cfg(unix)]
+         {
+             assert_eq!(mode(&file), 0o600);
+diff --git a/client/src-tauri/src/devices.rs b/client/src-tauri/src/devices.rs
+index 3272546..cfb4795 100644
+--- a/client/src-tauri/src/devices.rs
++++ b/client/src-tauri/src/devices.rs
+@@ -9,6 +9,9 @@
+ //! last_used = 2026-11-08T10:20:30Z
+ //! quality = { fps = 30, bitrate_kbps = 4000, max_short = 1080, adaptive = true, codec = "h264" }
+ //! mouse = "game"
++//! quality = { fps = 30, bitrate_kbps = 4000, max_short = 1080, adaptive = true, codec = "h264", priority = "clarity" }
++//! audio_enabled = false
++//! mic_enabled = true
+ //! resume = "q83vEjRWeJCrze8SNFZ4kA=="
+ //! host_key = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+ //! ```
+@@ -74,6 +77,21 @@ pub struct Device {
+     pub mouse: Option<String>,
+     #[serde(default)]
+     pub swap_ctrl_command: bool,
++    /// 每台设备独立的控制偏好。没有这些字段的旧配置沿用界面原来的默认值。
++    #[serde(default = "enabled")]
++    pub clipboard_sync: bool,
++    #[serde(default = "enabled")]
++    pub audio_enabled: bool,
++    #[serde(default)]
++    pub mic_enabled: bool,
++    #[serde(default)]
++    pub av_sync_enabled: bool,
++    #[serde(default)]
++    pub view_original: bool,
++}
++
++const fn enabled() -> bool {
++    true
+ }
+ 
+ /// 认识的鼠标模式（自动是默认，不记）
+@@ -178,6 +196,26 @@ fn from_table(t: &Table) -> Option<Device> {
+             .map(Into::into),
+         swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true),
+         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
++        clipboard_sync: t
++            .get("clipboard_sync")
++            .and_then(Item::as_bool)
++            .unwrap_or(true),
++        audio_enabled: t
++            .get("audio_enabled")
++            .and_then(Item::as_bool)
++            .unwrap_or(true),
++        mic_enabled: t
++            .get("mic_enabled")
++            .and_then(Item::as_bool)
++            .unwrap_or(false),
++        av_sync_enabled: t
++            .get("av_sync_enabled")
++            .and_then(Item::as_bool)
++            .unwrap_or(false),
++        view_original: t
++            .get("view_original")
++            .and_then(Item::as_bool)
++            .unwrap_or(false),
+     })
+ }
+ 
+@@ -274,6 +312,21 @@ pub fn to_table(d: &Device) -> Option<Table> {
+     if d.swap_ctrl_command {
+         t["swap_ctrl_command"] = toml_edit::value(true);
+     }
++    if !d.clipboard_sync {
++        t["clipboard_sync"] = toml_edit::value(false);
++    }
++    if !d.audio_enabled {
++        t["audio_enabled"] = toml_edit::value(false);
++    }
++    if d.mic_enabled {
++        t["mic_enabled"] = toml_edit::value(true);
++    }
++    if d.av_sync_enabled {
++        t["av_sync_enabled"] = toml_edit::value(true);
++    }
++    if d.view_original {
++        t["view_original"] = toml_edit::value(true);
++    }
+     if let Some(r) = &d.resume {
+         t["resume"] = toml_edit::value(STANDARD.encode(r));
+     }
+@@ -371,6 +424,11 @@ mod tests {
+             mouse: Some("game".into()),
+             swap_ctrl_command: true,
+             host_key: Some("ab".repeat(32)),
++            clipboard_sync: true,
++            audio_enabled: true,
++            mic_enabled: false,
++            av_sync_enabled: false,
++            view_original: false,
+         }
+     }
+ 
+@@ -394,6 +452,11 @@ mod tests {
+     fn table_roundtrip() {
+         let mut d = device("482913", 1_762_597_230_000);
+         d.alias = Some("设计部".into());
++        d.clipboard_sync = false;
++        d.audio_enabled = false;
++        d.mic_enabled = true;
++        d.av_sync_enabled = true;
++        d.view_original = true;
+         let t = to_table(&d).unwrap();
+         assert_eq!(from_table(&t), Some(d.clone()));
+         // 没有可选项的也行
+@@ -449,6 +512,11 @@ name = "no code"
+         let list = entries(&doc);
+         assert_eq!(list.len(), 3);
+         assert_eq!(list[0].code, "123456");
++        assert!(list[0].clipboard_sync);
++        assert!(list[0].audio_enabled);
++        assert!(!list[0].mic_enabled);
++        assert!(!list[0].av_sync_enabled);
++        assert!(!list[0].view_original);
+         assert_eq!(list[1].name, "Mac");
+         assert!(list[1].last_used > 0);
+         // 帧率超出范围：画质整个不要，用控制台的默认
+diff --git a/client/src-tauri/src/host/mod.rs b/client/src-tauri/src/host/mod.rs
+index 4ebbddb..f57936e 100644
+--- a/client/src-tauri/src/host/mod.rs
++++ b/client/src-tauri/src/host/mod.rs
+@@ -193,8 +193,20 @@ pub struct HostService {
+ 
+ impl HostService {
+     /// 启动被控端，状态写进 `hub` 的 [`AppStatus::host`](crate::status::AppStatus::host)。
+-    /// `code`：取回哪个控制码；同一个进程里停下再启动的被控端要用同一个 [`HostCode`]
++    /// `code`：同一个进程里停下再启动的被控端要用同一个控制码。
+     pub fn start(hub: StatusHub, code: HostCode) -> Self {
++        Self::start_impl(hub, code, None)
++    }
++
++    pub fn start_with_link(hub: StatusHub, link: Arc<airhand_link::net::LinkConfig>) -> Self {
++        Self::start_impl(hub, HostCode::default(), Some(link))
++    }
++
++    fn start_impl(
++        hub: StatusHub,
++        code: HostCode,
++        link: Option<Arc<airhand_link::net::LinkConfig>>,
++    ) -> Self {
+         clock::init();
+         let lock_on_end = Some(ending::lock_on_end());
+         // 不自动睡眠只有 macOS 有（菜单里只在知道现在的设置时显示）
+@@ -224,7 +236,7 @@ impl HostService {
+         });
+         let gate = DesktopGate::load(hub.clone());
+         let (cmd, rx) = mpsc::unbounded_channel();
+-        let task = tauri::async_runtime::spawn(run(hub, gate.clone(), code, rx));
++        let task = tauri::async_runtime::spawn(run(hub, gate.clone(), code, rx, link));
+         Self {
+             task,
+             cmd,
+@@ -262,6 +274,7 @@ async fn run(
+     gate: Arc<DesktopGate>,
+     code: HostCode,
+     mut cmds: mpsc::UnboundedReceiver<HostCmd>,
++    link: Option<Arc<airhand_link::net::LinkConfig>>,
+ ) {
+     // 上次意外退出时虚拟显示器还启用着、防窥撤下的本机显示器还没放回来：先恢复，再接会话
+     let _ = tokio::task::spawn_blocking(virtual_display::recover).await;
+@@ -270,7 +283,10 @@ async fn run(
+         gate: gate.clone(),
+         code: code.clone(),
+     });
+-    let mut links = config::watch_link();
++    let fixed_link = link.map(|link| tokio::sync::watch::channel(link).0);
++    let mut links = fixed_link
++        .as_ref()
++        .map_or_else(config::watch_link, |link| link.subscribe());
+     let host_terms = terminal::host();
+     let mut terminals = host_terms.subscribe();
+     loop {
+diff --git a/client/src-tauri/src/lib.rs b/client/src-tauri/src/lib.rs
+index 9badbfc..adea686 100644
+--- a/client/src-tauri/src/lib.rs
++++ b/client/src-tauri/src/lib.rs
+@@ -62,6 +62,544 @@ use host::{HostCmd, HostCode, HostService};
+ use i18n::Lang;
+ use status::StatusHub;
+ 
++/// Native frontends that reuse Airhand's host/controller core can share the
++/// same encrypted controller identity and saved-device file as the Tauri UI.
++/// Keeping this small facade here avoids duplicating security-sensitive config
++/// handling in every frontend.
++pub mod native_frontend {
++    pub use crate::devices::Device;
++    pub use crate::i18n::Lang;
++
++    use std::sync::Arc;
++
++    use airhand_link::net::LinkConfig;
++    use airhand_link::secure::Identity;
++
++    /// Handle command-line roles owned by the native platform integration.
++    ///
++    /// On Windows this dispatches `--service`, `--agent`, installer and upgrade
++    /// commands before a frontend creates any windows. Other platforms have no
++    /// platform command-line role.
++    pub fn platform_cli() -> Option<i32> {
++        #[cfg(windows)]
++        {
++            return crate::winsvc::cli();
++        }
++        #[allow(unreachable_code)]
++        None
++    }
++
++    /// A host reused by a non-Tauri native frontend. Installed Windows builds
++    /// talk to Airhand's SYSTEM service; development builds and other platforms
++    /// keep the host in this process.
++    pub struct HostRuntime {
++        hub: crate::status::StatusHub,
++        backend: HostRuntimeBackend,
++    }
++
++    enum HostRuntimeBackend {
++        InProcess(crate::host::HostService),
++        #[cfg(windows)]
++        Service(crate::winsvc::ipc::AgentLink),
++    }
++
++    impl HostRuntime {
++        pub fn start(
++            link: Arc<LinkConfig>,
++            on_service_stopped: impl FnOnce() + Send + 'static,
++        ) -> Self {
++            let hub = crate::status::new_hub();
++            #[cfg(windows)]
++            if crate::winsvc::installed_here() {
++                hub.send_modify(|status| {
++                    status.service = Some(crate::status::ServiceStatus {
++                        connected: false,
++                        running: false,
++                        elsewhere: false,
++                        autostart: crate::config::settings().autostart,
++                    });
++                });
++                std::thread::spawn(|| {
++                    if let Err(error) = crate::winsvc::start() {
++                        tracing::warn!("can't start the Airhand service: {error:#}");
++                    }
++                });
++                let service = crate::winsvc::ipc::AgentLink::start(hub.clone(), on_service_stopped);
++                return Self {
++                    hub,
++                    backend: HostRuntimeBackend::Service(service),
++                };
++            }
++            let service = crate::host::HostService::start_with_link(hub.clone(), link);
++            let _ = on_service_stopped;
++            Self {
++                hub,
++                backend: HostRuntimeBackend::InProcess(service),
++            }
++        }
++
++        pub fn status(&self) -> crate::status::StatusHub {
++            self.hub.clone()
++        }
++
++        pub fn service_mode(&self) -> bool {
++            #[cfg(windows)]
++            {
++                return matches!(self.backend, HostRuntimeBackend::Service(_));
++            }
++            #[allow(unreachable_code)]
++            false
++        }
++
++        pub fn set_startup(&self, on: bool) -> Result<StartupStatus, String> {
++            match &self.backend {
++                HostRuntimeBackend::InProcess(_) => set_startup(on),
++                #[cfg(windows)]
++                HostRuntimeBackend::Service(link) => {
++                    link.send(crate::winsvc::ipc::ToAgent::SetAutostart { on });
++                    Ok(if on {
++                        StartupStatus::On
++                    } else {
++                        StartupStatus::Off
++                    })
++                }
++            }
++        }
++
++        pub fn kick_all(&self) {
++            match &self.backend {
++                HostRuntimeBackend::InProcess(host) => host.send(crate::host::HostCmd::KickAll),
++                #[cfg(windows)]
++                HostRuntimeBackend::Service(link) => {
++                    link.send(crate::winsvc::ipc::ToAgent::KickAll)
++                }
++            }
++        }
++
++        pub fn new_control_code(&self) {
++            match &self.backend {
++                HostRuntimeBackend::InProcess(host) => host.send(crate::host::HostCmd::NewCode),
++                #[cfg(windows)]
++                HostRuntimeBackend::Service(link) => {
++                    link.send(crate::winsvc::ipc::ToAgent::NewCode)
++                }
++            }
++        }
++
++        pub fn new_pairing_code(&self) {
++            match &self.backend {
++                HostRuntimeBackend::InProcess(host) => host.gate().new_pairing_code(),
++                #[cfg(windows)]
++                HostRuntimeBackend::Service(link) => {
++                    link.send(crate::winsvc::ipc::ToAgent::NewPairingCode)
++                }
++            }
++        }
++
++        pub fn forget_paired(&self) {
++            match &self.backend {
++                HostRuntimeBackend::InProcess(host) => host.gate().forget_paired(),
++                #[cfg(windows)]
++                HostRuntimeBackend::Service(link) => {
++                    link.send(crate::winsvc::ipc::ToAgent::ForgetPaired)
++                }
++            }
++        }
++
++        /// Load the user's controller identity and persist a newly-created key
++        /// through the SYSTEM agent when the install directory is protected.
++        pub fn controller_identity(&self) -> Identity {
++            let (identity, new_key) = crate::config::controller_identity();
++            if let Some(key) = new_key {
++                match &self.backend {
++                    HostRuntimeBackend::InProcess(_) => {
++                        if let Err(error) = crate::config::save_controller_key(&key) {
++                            tracing::warn!("can't save the native frontend identity: {error:#}");
++                        }
++                    }
++                    #[cfg(windows)]
++                    HostRuntimeBackend::Service(link) => {
++                        link.send(crate::winsvc::ipc::ToAgent::SaveControllerKey { key });
++                    }
++                }
++            }
++            identity
++        }
++
++        /// Save normalized devices through the same owner as the host config.
++        pub fn save_devices(&self, devices: Vec<Device>) -> anyhow::Result<Vec<Device>> {
++            let devices = crate::devices::normalize(devices);
++            let stored = crate::devices::for_file(devices.clone())?;
++            match &self.backend {
++                HostRuntimeBackend::InProcess(_) => crate::config::save_devices(&stored)?,
++                #[cfg(windows)]
++                HostRuntimeBackend::Service(link) => {
++                    link.send(crate::winsvc::ipc::ToAgent::SaveDevices { devices: stored });
++                }
++            }
++            Ok(devices)
++        }
++    }
++
++    #[cfg(windows)]
++    impl Drop for HostRuntime {
++        fn drop(&mut self) {
++            if matches!(&self.backend, HostRuntimeBackend::Service(_))
++                && let Err(error) = crate::winsvc::stop()
++            {
++                tracing::warn!("can't stop the Airhand service: {error:#}");
++            }
++        }
++    }
++
++    #[derive(Clone, Debug, PartialEq, Eq)]
++    pub struct AppInfo {
++        pub version: &'static str,
++        pub server: String,
++        pub pinned: bool,
++        pub hostname: String,
++        pub config_path: Option<String>,
++        pub lang: Lang,
++    }
++
++    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++    pub enum HostPermissionStatus {
++        #[default]
++        NotRequired,
++        Mac {
++            screen: bool,
++            input: bool,
++        },
++        Wayland {
++            denied: bool,
++        },
++    }
++
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    pub enum HostPermissionKind {
++        Screen,
++        Input,
++    }
++
++    /// Whether this native frontend will be opened automatically for the
++    /// current desktop user. Windows is deliberately left to Airhand's
++    /// installed service, whose pre-login lifecycle cannot be reproduced by a
++    /// per-user startup shortcut.
++    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++    pub enum StartupStatus {
++        #[default]
++        Unsupported,
++        Off,
++        On,
++        NeedsApproval,
++        NotInstalled,
++        Unavailable,
++    }
++
++    /// The same relay, certificate trust store and computer identity used by
++    /// Airhand's Tauri host and controller.
++    pub fn link_config() -> Arc<LinkConfig> {
++        crate::config::link()
++    }
++
++    pub fn app_info() -> AppInfo {
++        let link = crate::config::link();
++        AppInfo {
++            version: crate::config::VERSION,
++            server: link.server.clone(),
++            pinned: link.pinned(),
++            hostname: link.name.clone(),
++            config_path: crate::config::path().map(|path| path.display().to_string()),
++            lang: crate::i18n::current(),
++        }
++    }
++
++    pub fn set_language(lang: Lang) {
++        crate::i18n::set(lang);
++    }
++
++    /// Local GPU picture-enhancement preference shared by native frontends.
++    pub fn display_enhancement() -> String {
++        crate::config::display_enhancement()
++    }
++
++    pub fn set_display_enhancement(level: &str) -> Result<(), String> {
++        crate::config::save_display_enhancement(level).map_err(|error| error.to_string())
++    }
++
++    /// Whether the native controller draws a responsive local copy of the
++    /// remote cursor while the captured frame already contains one.
++    pub fn display_local_cursor() -> bool {
++        crate::config::display_local_cursor()
++    }
++
++    pub fn set_display_local_cursor(enabled: bool) -> Result<(), String> {
++        crate::config::save_display_local_cursor(enabled).map_err(|error| error.to_string())
++    }
++
++    /// Current host-side permission state for native frontends. Wayland
++    /// authorization is tied to a RemoteDesktop portal session, so it is
++    /// requested when the first controller connects rather than from Settings.
++    pub fn host_permissions() -> HostPermissionStatus {
++        #[cfg(target_os = "macos")]
++        {
++            let permissions = crate::host::macos::permissions();
++            return HostPermissionStatus::Mac {
++                screen: permissions.screen,
++                input: permissions.input,
++            };
++        }
++        #[cfg(target_os = "linux")]
++        if crate::host::wayland::active() {
++            // Portal authorization is negotiated separately for each session.
++            return HostPermissionStatus::Wayland { denied: false };
++        }
++        HostPermissionStatus::NotRequired
++    }
++
++    /// Ask the platform for host permissions where a standalone request is
++    /// supported. Wayland must request through its live portal session.
++    pub fn request_host_permissions() {
++        #[cfg(target_os = "macos")]
++        crate::host::macos::request_permissions();
++    }
++
++    pub fn open_host_permission_settings(kind: HostPermissionKind) {
++        #[cfg(target_os = "macos")]
++        crate::host::macos::open_privacy_settings(match kind {
++            HostPermissionKind::Screen => crate::host::macos::PrivacyPane::ScreenRecording,
++            HostPermissionKind::Input => crate::host::macos::PrivacyPane::Accessibility,
++        });
++        #[cfg(not(target_os = "macos"))]
++        let _ = kind;
++    }
++
++    /// Current per-user startup registration for native frontends.
++    pub fn startup_status() -> StartupStatus {
++        #[cfg(target_os = "macos")]
++        {
++            return match crate::login_item::state() {
++                Some(crate::login_item::State::Off) => StartupStatus::Off,
++                Some(crate::login_item::State::On) => StartupStatus::On,
++                Some(crate::login_item::State::NeedsApproval) => StartupStatus::NeedsApproval,
++                Some(crate::login_item::State::NotInstalled) => StartupStatus::NotInstalled,
++                None => StartupStatus::Unavailable,
++            };
++        }
++        #[cfg(target_os = "linux")]
++        {
++            let Some(path) = linux_autostart_path() else {
++                return StartupStatus::Unavailable;
++            };
++            let Ok(exe) = std::env::current_exe() else {
++                return StartupStatus::Unavailable;
++            };
++            return linux_autostart_status_at(&path, &exe);
++        }
++        #[allow(unreachable_code)]
++        StartupStatus::Unsupported
++    }
++
++    /// Change per-user startup registration. macOS may wait for an XPC reply,
++    /// so callers should run this outside the UI thread.
++    pub fn set_startup(on: bool) -> Result<StartupStatus, String> {
++        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
++        let _ = on;
++        #[cfg(target_os = "macos")]
++        {
++            let state = crate::login_item::set(on, true)?;
++            let status = match state {
++                crate::login_item::State::Off => StartupStatus::Off,
++                crate::login_item::State::On => StartupStatus::On,
++                crate::login_item::State::NeedsApproval => StartupStatus::NeedsApproval,
++                crate::login_item::State::NotInstalled => StartupStatus::NotInstalled,
++            };
++            if state != crate::login_item::State::NotInstalled {
++                let recorded = state == crate::login_item::State::On;
++                if let Err(error) = crate::config::save_autostart(recorded) {
++                    tracing::warn!("can't save the native frontend startup setting: {error:#}");
++                }
++            }
++            return Ok(status);
++        }
++        #[cfg(target_os = "linux")]
++        {
++            let path = linux_autostart_path()
++                .ok_or_else(|| "the desktop configuration directory is unavailable".to_string())?;
++            let exe = std::env::current_exe()
++                .map_err(|error| format!("can't locate the Airhand executable: {error}"))?;
++            set_linux_autostart_at(&path, &exe, on)?;
++            return Ok(if on {
++                StartupStatus::On
++            } else {
++                StartupStatus::Off
++            });
++        }
++        #[allow(unreachable_code)]
++        Err("startup registration is managed by the installed Airhand service".into())
++    }
++
++    /// Prepare a native macOS frontend for complete removal.  Login-item
++    /// registration must be removed while the app bundle still exists, then
++    /// configuration writes are frozen so the keep-file worker cannot recreate
++    /// `config.toml` after the uninstaller deletes it.
++    #[cfg(target_os = "macos")]
++    pub fn prepare_uninstall() -> Result<(), String> {
++        let result = crate::login_item::unregister();
++        crate::config::freeze();
++        result
++    }
++
++    #[cfg(target_os = "linux")]
++    fn linux_autostart_path() -> Option<std::path::PathBuf> {
++        Some(
++            dirs::config_dir()?
++                .join("autostart")
++                .join("app.airhand.plico.desktop"),
++        )
++    }
++
++    #[cfg(target_os = "linux")]
++    fn linux_autostart_status_at(path: &std::path::Path, exe: &std::path::Path) -> StartupStatus {
++        match std::fs::read_to_string(path) {
++            Ok(entry) if entry == linux_autostart_entry(exe) => StartupStatus::On,
++            Ok(entry) if entry.contains("X-Airhand-Plico-Autostart=true") => {
++                if set_linux_autostart_at(path, exe, true).is_ok() {
++                    StartupStatus::On
++                } else {
++                    StartupStatus::Unavailable
++                }
++            }
++            Ok(_) => StartupStatus::Off,
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => StartupStatus::Off,
++            Err(_) => StartupStatus::Unavailable,
++        }
++    }
++
++    #[cfg(target_os = "linux")]
++    fn set_linux_autostart_at(
++        path: &std::path::Path,
++        exe: &std::path::Path,
++        on: bool,
++    ) -> Result<(), String> {
++        if !on {
++            return match std::fs::remove_file(path) {
++                Ok(()) => Ok(()),
++                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
++                Err(error) => Err(format!("can't remove {}: {error}", path.display())),
++            };
++        }
++        let parent = path
++            .parent()
++            .ok_or_else(|| "invalid desktop startup path".to_string())?;
++        std::fs::create_dir_all(parent)
++            .map_err(|error| format!("can't create {}: {error}", parent.display()))?;
++        let temporary = path.with_extension(format!("desktop.{}.tmp", std::process::id()));
++        let result = (|| {
++            std::fs::write(&temporary, linux_autostart_entry(exe))
++                .map_err(|error| format!("can't write {}: {error}", temporary.display()))?;
++            std::fs::rename(&temporary, path)
++                .map_err(|error| format!("can't install {}: {error}", path.display()))
++        })();
++        if result.is_err() {
++            let _ = std::fs::remove_file(temporary);
++        }
++        result
++    }
++
++    #[cfg(target_os = "linux")]
++    fn linux_autostart_entry(exe: &std::path::Path) -> String {
++        let exe = exe.to_string_lossy();
++        let mut quoted = String::with_capacity(exe.len() + 2);
++        quoted.push('"');
++        for character in exe.chars() {
++            if matches!(character, '\\' | '"' | '`' | '$') {
++                quoted.push('\\');
++            }
++            quoted.push(character);
++        }
++        quoted.push('"');
++        format!(
++            "[Desktop Entry]\nType=Application\nName=Airhand\nComment=Allow secure remote access after sign-in\nExec={quoted} --background\nTerminal=false\nX-GNOME-Autostart-enabled=true\nX-Airhand-Plico-Autostart=true\n"
++        )
++    }
++
++    #[cfg(all(test, target_os = "linux"))]
++    mod startup_tests {
++        use super::*;
++        use std::sync::atomic::{AtomicU64, Ordering};
++
++        static NEXT: AtomicU64 = AtomicU64::new(1);
++
++        #[test]
++        fn xdg_autostart_round_trip_is_exact_and_handles_quoted_paths() {
++            let root = std::env::temp_dir().join(format!(
++                "airhand-autostart-test-{}-{}",
++                std::process::id(),
++                NEXT.fetch_add(1, Ordering::Relaxed)
++            ));
++            let path = root.join("autostart/app.airhand.plico.desktop");
++            let exe = std::path::Path::new("/opt/Air hand/$preview`/airhand");
++
++            assert_eq!(linux_autostart_status_at(&path, exe), StartupStatus::Off);
++            set_linux_autostart_at(&path, exe, true).unwrap();
++            assert_eq!(linux_autostart_status_at(&path, exe), StartupStatus::On);
++            let entry = std::fs::read_to_string(&path).unwrap();
++            assert!(entry.contains("Exec=\"/opt/Air hand/\\$preview\\`/airhand\" --background"));
++            assert!(entry.contains("X-Airhand-Plico-Autostart=true"));
++
++            let legacy = entry.replace(" --background\n", "\n");
++            std::fs::write(&path, legacy).unwrap();
++            assert_eq!(linux_autostart_status_at(&path, exe), StartupStatus::On);
++            assert!(
++                std::fs::read_to_string(&path)
++                    .unwrap()
++                    .contains(" --background\n")
++            );
++
++            std::fs::write(&path, "[Desktop Entry]\nExec=/stale/path\n").unwrap();
++            assert_eq!(linux_autostart_status_at(&path, exe), StartupStatus::Off);
++            set_linux_autostart_at(&path, exe, false).unwrap();
++            assert!(!path.exists());
++            set_linux_autostart_at(&path, exe, false).unwrap();
++            let _ = std::fs::remove_dir_all(root);
++        }
++    }
++
++    /// Load (or create) this user's stable controller identity.
++    pub fn controller_identity() -> Identity {
++        let (identity, new_key) = crate::config::controller_identity();
++        if let Some(key) = new_key
++            && let Err(error) = crate::config::save_controller_key(&key)
++        {
++            tracing::warn!("can't save the native frontend identity: {error:#}");
++        }
++        identity
++    }
++
++    pub fn load_devices() -> Vec<Device> {
++        crate::devices::load()
++    }
++
++    pub fn save_devices(devices: Vec<Device>) -> anyhow::Result<Vec<Device>> {
++        let devices = crate::devices::normalize(devices);
++        let stored = crate::devices::for_file(devices.clone())?;
++        crate::config::save_devices(&stored)?;
++        Ok(devices)
++    }
++
++    /// Create the same echo-suppressing system clipboard synchronizer used by
++    /// the Tauri controller.
++    pub fn clipboard_sync() -> Box<dyn airhand_link::controller::ClipboardSync> {
++        Box::new(crate::clipboard::ClipSync::new())
++    }
++
++    /// Read text from this desktop's system clipboard.
++    pub fn clipboard_text() -> anyhow::Result<String> {
++        crate::clipboard::get_text().map_err(Into::into)
++    }
++}
++
+ const CONSOLE: &str = "main";
+ 
+ /// 登录时自动启动用的命令行参数：只在托盘里运行，不打开主窗口（Windows 的 Run 项带着它，见 `winsvc`）
+diff --git a/client/src-tauri/src/winsvc/ipc.rs b/client/src-tauri/src/winsvc/ipc.rs
+index f14463c..f261186 100644
+--- a/client/src-tauri/src/winsvc/ipc.rs
++++ b/client/src-tauri/src/winsvc/ipc.rs
+@@ -7,6 +7,7 @@
+ //! * 被控端 → 托盘：[`AgentStatus`]，连上时发一次，之后有变化就发；终端输出只回答请求它的托盘；
+ //! * 托盘 → 被控端：[`ToAgent`]。
+ 
++use std::collections::VecDeque;
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+@@ -478,6 +479,7 @@ async fn run(
+     let name = pipe_name(my_session());
+     let mut seen_running = false;
+     // 断开期间选的界面语言、外观、更新的设置：连上之后先发，不然就没记进配置文件
++    let mut pending_persistent = VecDeque::new();
+     let mut lang = None;
+     let mut theme = None;
+     let mut update = None;
+@@ -485,8 +487,16 @@ async fn run(
+         match open(&name) {
+             Ok(pipe) => {
+                 let first = [lang.take(), theme.take(), update.take()];
+-                if let Err(e) =
+-                    talk(pipe, &hub, &mut rx, &mut reads, &mut seen_running, first).await
++                if let Err(e) = talk(
++                    pipe,
++                    &hub,
++                    &mut rx,
++                    &mut reads,
++                    &mut pending_persistent,
++                    &mut seen_running,
++                    first,
++                )
++                .await
+                 {
+                     debug!("lost the connection to the host: {e:#}");
+                 }
+@@ -509,6 +519,7 @@ async fn run(
+                 ToAgent::SetLanguage { .. } => lang = Some(msg),
+                 ToAgent::SetTheme { .. } => theme = Some(msg),
+                 ToAgent::SetUpdate { .. } => update = Some(msg),
++                _ if persistent(&msg) => pending_persistent.push_back(msg),
+                 _ => {}
+             }
+         }
+@@ -537,6 +548,15 @@ async fn run(
+     }
+ }
+ 
++fn persistent(message: &ToAgent) -> bool {
++    matches!(
++        message,
++        ToAgent::SetAutostart { .. }
++            | ToAgent::SaveDevices { .. }
++            | ToAgent::SaveControllerKey { .. }
++    )
++}
++
+ /// 管道的所有者是不是 SYSTEM 或管理员（被控端以 SYSTEM 运行；普通用户开的管道属于这个用户）
+ fn owned_by_system(handle: HANDLE) -> bool {
+     unsafe {
+@@ -596,6 +616,7 @@ async fn talk(
+     hub: &StatusHub,
+     rx: &mut mpsc::UnboundedReceiver<ToAgent>,
+     reads: &mut mpsc::Receiver<TerminalRead>,
++    pending_persistent: &mut VecDeque<ToAgent>,
+     seen_running: &mut bool,
+     first: [Option<ToAgent>; 3],
+ ) -> Result<()> {
+@@ -606,6 +627,10 @@ async fn talk(
+     }
+     // 同时只发一个读取请求，断管时丢掉等待中的回复，不把输出混进全局状态。
+     let mut pending: Option<oneshot::Sender<Option<TerminalChunk>>> = None;
++    while let Some(message) = pending_persistent.front() {
++        send_line(&mut w, message).await?;
++        pending_persistent.pop_front();
++    }
+     loop {
+         tokio::select! {
+             line = lines.next_line() => {
+@@ -636,7 +661,12 @@ async fn talk(
+             }
+             msg = rx.recv() => {
+                 let Some(msg) = msg else { return Ok(()) };
+-                send_line(&mut w, &msg).await?;
++                if let Err(error) = send_line(&mut w, &msg).await {
++                    if persistent(&msg) {
++                        pending_persistent.push_front(msg);
++                    }
++                    return Err(error);
++                }
+             }
+             Some(read) = reads.recv(), if pending.is_none() => {
+                 if !read.reply.is_closed() {

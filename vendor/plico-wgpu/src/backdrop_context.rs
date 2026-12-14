@@ -4,29 +4,27 @@
 #[derive(Clone)]
 pub(crate) struct Context {
     pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
     pub origin: [f32; 2],
     pub size: [u32; 2],
 }
 impl Context {
     pub fn new(device: &wgpu::Device, size: [u32; 2], origin: [f32; 2]) -> Self {
+        let texture = crate::texture::create_2d(
+            device,
+            Some("group backdrop context"),
+            crate::texture::extent_2d(size),
+            1,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        let view = texture.create_view(&Default::default());
         Self {
-            texture: device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("group backdrop context"),
-                size: wgpu::Extent3d {
-                    width: size[0],
-                    height: size[1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            }),
+            texture,
+            view,
             origin,
             size,
         }
@@ -37,26 +35,11 @@ impl Context {
     pub fn seed(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::Texture,
+        view: &wgpu::TextureView,
         origin: [f32; 2],
-        size: [u32; 2],
     ) {
-        let view = target.create_view(&Default::default());
-        {
-            let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("initialize group context"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-        }
+        let target = view.texture();
+        let size = [target.width(), target.height()];
         let dx = (origin[0] - self.origin[0]) as i64;
         let dy = (origin[1] - self.origin[1]) as i64;
         let sx = dx.max(0) as u32;
@@ -69,21 +52,21 @@ impl Context {
         let h = self.size[1]
             .saturating_sub(sy)
             .min(size[1].saturating_sub(ty));
+        let covers_target = tx == 0 && ty == 0 && w == size[0] && h == size[1];
+        // A full copy initializes every pixel of the reused target.
+        if !covers_target {
+            let _clear = crate::pass::color(
+                encoder,
+                Some("initialize group context"),
+                view,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            );
+        }
         if w > 0 && h > 0 {
             encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    origin: wgpu::Origin3d { x: sx, y: sy, z: 0 },
-                    ..self.texture.as_image_copy()
-                },
-                wgpu::TexelCopyTextureInfo {
-                    origin: wgpu::Origin3d { x: tx, y: ty, z: 0 },
-                    ..target.as_image_copy()
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
+                crate::texture::copy_at(&self.texture, [sx, sy, 0]),
+                crate::texture::copy_at(target, [tx, ty, 0]),
+                crate::texture::extent_2d([w, h]),
             );
         }
     }

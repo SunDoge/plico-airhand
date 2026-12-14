@@ -1,4 +1,4 @@
-use super::ring::ring_scissors;
+use super::ring::{coverage_ring_scissors, ring_scissors};
 use super::*;
 
 fn rect(rect: [f32; 4], inset: f32) -> Option<[f32; 4]> {
@@ -36,48 +36,75 @@ fn clipped(
 }
 
 fn quad_visible(quad: &Quad, mask: Option<[f32; 4]>) -> Option<[f32; 4]> {
-    clipped(rect(quad.rect, -1.)?, quad.clip, mask)
+    // Rotating the shader's one-pixel fringe can project more than a pixel
+    // onto a screen axis.
+    let fringe = if matches!(quad.geometry, crate::QuadGeometry::Rotated(_)) {
+        2.
+    } else {
+        1.
+    };
+    clipped(rect(quad.rect, -fringe)?, quad.clip, mask)
 }
 
 /// The rectangle whose covered pixel samples are certainly opaque. One pixel
 /// of slack excludes the quad's antialiased edge and any fractional clip edge.
 fn opaque_core(quad: &Quad, masked: bool) -> Option<[f32; 4]> {
     if masked
+        || !matches!(quad.geometry, crate::QuadGeometry::AxisAligned)
         || quad.material
         || quad.shadow_hole.is_some()
         || quad.shadow_sigma != 0.
-        || quad.shadow_smoothing != 0.
         || quad.border_width != 0.
-        || quad.radii != [0.; 4]
         || quad.clip_radii != [0.; 4]
         || quad.colors[0][3] != 1.
         || quad.colors[1][3] != 1.
     {
         return None;
     }
-    let mut core = rect(quad.rect, 1.)?;
+    // Like MyGO's occluderOf/shadowCore, inset beyond the entire corner
+    // before claiming opaque pixels. Plico's continuous contour reaches
+    // 1.528665 radii along a straight side.
+    let radius = quad.radii.into_iter().fold(0., f32::max);
+    let half_short_side = quad.rect[2].min(quad.rect[3]) * 0.5;
+    let radius = radius.min(half_short_side);
+    let extent = if quad.shadow_smoothing > 0. && radius < half_short_side {
+        radius * 1.528665
+    } else {
+        radius
+    };
+    let mut core = rect(quad.rect, extent + 1.)?;
     if let Some(clip) = quad.clip {
         core = intersect(core, rect(clip, 1.)?)?;
     }
     Some(core)
 }
 
-fn draw_clip_radii(draw: crate::Draw<'_>) -> [f32; 4] {
-    let quad = |quad: &Quad| {
-        quad.clip.map_or([0.; 4], |clip| {
-            shrink_radii([clip[2], clip[3]], quad.clip_radii)
+fn draw_clip_contour(draw: crate::Draw<'_>) -> ([f32; 4], Option<[f32; 4]>) {
+    let adjusted = |clip: Option<[f32; 4]>, radii: [f32; 4]| {
+        clip.map_or([0.; 4], |clip| {
+            if radii.iter().any(|radius| *radius < 0.) {
+                // The clip reduction proved that the curves fit their quadrants.
+                radii
+            } else {
+                shrink_radii([clip[2], clip[3]], radii)
+            }
         })
     };
+    let quad = |quad: &Quad| (adjusted(quad.clip, quad.clip_radii), quad.clip_contour);
     match draw {
-        crate::Draw::Quad(value) | crate::Draw::Effect(_, value) => quad(value),
-        crate::Draw::Image(image) => quad(&image.quad),
+        crate::Draw::Quad(value) | crate::Draw::Erase(value) | crate::Draw::Effect(_, value) => {
+            quad(value)
+        }
+        crate::Draw::Image(image)
+        | crate::Draw::PositionedGlyph(crate::image::PositionedGlyph(image)) => quad(&image.quad),
+        crate::Draw::CoveragePath(path) => quad(&path.quad),
         crate::Draw::ExternalImage(image) => quad(&image.quad),
         crate::Draw::Layer(layer) => quad(&layer.quad),
-        crate::Draw::SetMask(_) | crate::Draw::ResetMask => [0.; 4],
+        crate::Draw::SetMask(_) | crate::Draw::SetCoverage(_) | crate::Draw::ResetMask => {
+            ([0.; 4], None)
+        }
         #[cfg(all(target_os = "linux", feature = "system-text"))]
-        crate::Draw::Text(run) => run.clip.map_or([0.; 4], |clip| {
-            shrink_radii([clip[2], clip[3]], run.clip_radii)
-        }),
+        crate::Draw::Text(run) => (adjusted(run.clip, run.clip_radii), run.clip_contour),
     }
 }
 
@@ -89,8 +116,17 @@ fn draw_info(draw: crate::Draw<'_>, mask: Option<[f32; 4]>) -> OcclusionInfo {
             opaque: opaque_core(value, mask.is_some()),
             ..Default::default()
         },
-        crate::Draw::Image(value) => OcclusionInfo {
+        crate::Draw::Erase(value) => OcclusionInfo {
+            visible: quad(value),
+            ..Default::default()
+        },
+        crate::Draw::Image(value)
+        | crate::Draw::PositionedGlyph(crate::image::PositionedGlyph(value)) => OcclusionInfo {
             visible: quad(&value.quad),
+            ..Default::default()
+        },
+        crate::Draw::CoveragePath(path) => OcclusionInfo {
+            visible: quad(&path.quad),
             ..Default::default()
         },
         crate::Draw::ExternalImage(value) => OcclusionInfo {
@@ -113,34 +149,15 @@ fn draw_info(draw: crate::Draw<'_>, mask: Option<[f32; 4]>) -> OcclusionInfo {
             barrier: effect.reads_backdrop(),
             ..Default::default()
         },
-        crate::Draw::SetMask(_) | crate::Draw::ResetMask => OcclusionInfo::default(),
+        crate::Draw::SetMask(_) | crate::Draw::SetCoverage(_) | crate::Draw::ResetMask => {
+            OcclusionInfo::default()
+        }
         #[cfg(all(target_os = "linux", feature = "system-text"))]
         crate::Draw::Text(run) => {
-            let mut visible: Option<[f32; 4]> = None;
-            for glyph in &run.layout.glyphs {
-                let [x, y, width, height] = glyph.ink_bounds;
-                if width <= 0. || height <= 0. {
-                    continue;
-                }
-                let glyph = [
-                    (run.origin[0] + (glyph.x + x) * run.scale - 4.) as f32,
-                    (run.origin[1] + (glyph.y + y) * run.scale - 4.) as f32,
-                    (run.origin[0] + (glyph.x + x + width) * run.scale + 4.) as f32,
-                    (run.origin[1] + (glyph.y + y + height) * run.scale + 4.) as f32,
-                ];
-                if !glyph.iter().all(|value| value.is_finite()) {
-                    return OcclusionInfo::default();
-                }
-                visible = Some(match visible {
-                    None => glyph,
-                    Some(old) => [
-                        old[0].min(glyph[0]),
-                        old[1].min(glyph[1]),
-                        old[2].max(glyph[2]),
-                        old[3].max(glyph[3]),
-                    ],
-                });
-            }
+            let visible = run.ink_bounds().and_then(|bounds| {
+                let bounds = bounds.map(|edge| edge as f32);
+                bounds.iter().all(|edge| edge.is_finite()).then_some(bounds)
+            });
             OcclusionInfo {
                 visible: visible.and_then(|bounds| clipped(bounds, run.clip, mask)),
                 ..Default::default()
@@ -153,61 +170,25 @@ fn contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
     outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3]
 }
 
-fn validate_image_draw(image: &crate::image::ImageQuad) -> Result<()> {
-    image.quad.validate()?;
-    if !image.alpha.is_finite()
-        || !(0. ..=1.).contains(&image.alpha)
-        || !image.uv.iter().all(|value| value.is_finite())
-        || image
-            .uv_transform
-            .is_some_and(|matrix| matrix.iter().any(|value| !value.is_finite()))
-    {
-        return Err(Error::InvalidInput {
-            reason: "invalid image alpha/UV".into(),
-        });
-    }
-    Ok(())
-}
-
 fn validate_culled_draw(renderer: &Renderer, draw: crate::Draw<'_>, _size: [u32; 2]) -> Result<()> {
     match draw {
-        crate::Draw::Quad(quad) | crate::Draw::Effect(_, quad) => quad.validate(),
-        crate::Draw::Image(image) => {
-            validate_image_draw(image)?;
-            crate::image::ImageCache::validate_source(&renderer.device, &image.image).map(|_| ())
+        crate::Draw::Quad(quad) | crate::Draw::Erase(quad) | crate::Draw::Effect(_, quad) => {
+            quad.validate()
+        }
+        crate::Draw::Image(image)
+        | crate::Draw::PositionedGlyph(crate::image::PositionedGlyph(image)) => {
+            image.validate()?;
+            renderer.validate_image_source(&image.image)
+        }
+        crate::Draw::CoveragePath(path) => {
+            path.quad.validate()?;
+            crate::image::ImageCache::validate_coverage(&renderer.device, &path.image)
         }
         crate::Draw::ExternalImage(image) => image.quad.validate(),
         crate::Draw::Layer(layer) => layer.quad.validate(),
-        crate::Draw::SetMask(_) | crate::Draw::ResetMask => Ok(()),
+        crate::Draw::SetMask(_) | crate::Draw::SetCoverage(_) | crate::Draw::ResetMask => Ok(()),
         #[cfg(all(target_os = "linux", feature = "system-text"))]
-        crate::Draw::Text(run) => {
-            if !run.scale.is_finite()
-                || run.scale <= 0.
-                || !run
-                    .origin
-                    .iter()
-                    .all(|value| value.is_finite() && value.abs() < 1e9)
-                || !run
-                    .color
-                    .iter()
-                    .all(|value| value.is_finite() && (0. ..=1.).contains(value))
-                || !run
-                    .clip_radii
-                    .iter()
-                    .all(|radius| radius.is_finite() && *radius >= 0.)
-                || (run.clip.is_none() && run.clip_radii != [0.; 4])
-            {
-                return Err(Error::InvalidInput {
-                    reason: "invalid text origin, color, or clip radii".into(),
-                });
-            }
-            let clip = run
-                .clip
-                .unwrap_or([0., 0., _size[0] as f32, _size[1] as f32]);
-            let mut validation = Quad::new(clip, run.color);
-            validation.clip = Some(clip);
-            validation.validate()
-        }
+        crate::Draw::Text(run) => run.validated_clip(_size).map(|_| ()),
     }
 }
 
@@ -256,27 +237,32 @@ fn mark_occluded(plan: &mut [OcclusionInfo]) -> u64 {
 fn plan_occlusion(items: DrawSource<'_>, plan: &mut Vec<OcclusionInfo>) -> u64 {
     plan.clear();
 
-    // Like MyGO, sprite/glyph-only scenes avoid the bounds pass entirely.
+    // MyGO skips the bounds pass when there is no opaque fill. Also skip
+    // draws after the last cover: none of those can be occluded.
     let mut mask = None;
-    let mut candidate = false;
-    for draw in items.iter() {
+    let mut last_cover = 0;
+    for (index, draw) in items.iter().enumerate() {
         match draw {
             crate::Draw::SetMask(value) => mask = Some(value.rect),
+            crate::Draw::SetCoverage(value) => mask = Some(value.rect),
             crate::Draw::ResetMask => mask = None,
-            crate::Draw::Quad(value) => candidate |= opaque_core(value, mask.is_some()).is_some(),
+            crate::Draw::Quad(value) if opaque_core(value, mask.is_some()).is_some() => {
+                last_cover = index;
+            }
             _ => {}
         }
     }
-    if !candidate {
+    // A cover at the start has no earlier draw to hide.
+    if last_cover == 0 {
         return 0;
     }
 
-    plan.resize(items.len(), OcclusionInfo::default());
     mask = None;
-    for (index, draw) in items.iter().enumerate() {
-        plan[index] = draw_info(draw, mask);
+    for draw in items.iter().take(last_cover + 1) {
+        plan.push(draw_info(draw, mask));
         match draw {
             crate::Draw::SetMask(value) => mask = Some(value.rect),
+            crate::Draw::SetCoverage(value) => mask = Some(value.rect),
             crate::Draw::ResetMask => mask = None,
             _ => {}
         }
@@ -284,41 +270,78 @@ fn plan_occlusion(items: DrawSource<'_>, plan: &mut Vec<OcclusionInfo>) -> u64 {
     mark_occluded(plan)
 }
 
+fn validate_mask_rect(rect: [f32; 4], size: [u32; 2]) -> Result<()> {
+    if !rect.iter().all(|v| v.is_finite() && v.fract() == 0.)
+        || rect[2..] != size.map(|value| value as f32)
+    {
+        return Err(Error::InvalidInput {
+            reason: "invalid mask rectangle".into(),
+        });
+    }
+    Ok(())
+}
+
 impl Renderer {
+    fn pack_mask(&mut self, image: &peniko::ImageData, retain: bool) -> Result<Option<[f32; 4]>> {
+        if !crate::path_atlas::MaskAtlas::accepts(
+            image,
+            self.device.limits().max_texture_dimension_2d,
+        ) {
+            return Ok(None);
+        }
+        crate::image::ImageCache::validate_source(&self.device, image)?;
+        let placed = self.coverage_atlas().place(image, retain);
+        Ok(self.count_mask_hit(placed))
+    }
+
+    fn pack_coverage(
+        &mut self,
+        image: &crate::mask::CoveragePixels,
+        retain: bool,
+    ) -> Option<[f32; 4]> {
+        if !crate::path_atlas::MaskAtlas::accepts_size(
+            [image.width, image.height],
+            self.layer_texture_limit(),
+        ) {
+            return None;
+        }
+        let placed = self.coverage_atlas().place_coverage(image, retain);
+        self.count_mask_hit(placed)
+    }
+
+    fn coverage_atlas(&mut self) -> &mut crate::path_atlas::MaskAtlas {
+        self.path_masks.get_or_insert_with(|| {
+            self.images.count_shared_binding();
+            crate::path_atlas::MaskAtlas::new(&self.device, &self.atlas_texture.layout)
+        })
+    }
+
+    fn count_mask_hit(&mut self, placed: Option<([f32; 4], bool)>) -> Option<[f32; 4]> {
+        placed.map(|(tile, hit)| {
+            self.images.hits += u64::from(hit);
+            tile
+        })
+    }
+
     pub(super) fn prepare_instances(
         &mut self,
         items: DrawSource<'_>,
         size: [u32; 2],
         origin: [f32; 2],
         encoder: &mut wgpu::CommandEncoder,
+        folded_background: bool,
+        partial_frame: bool,
     ) -> Result<PreparedInstances> {
         #[cfg(all(target_os = "linux", feature = "system-text"))]
         {
-            if self.layer_depth == 0
-                && items
-                    .iter()
-                    .any(|item| matches!(item, crate::Draw::Layer(_)))
-            {
-                // Reserve the complete graph's glyphs before submitting any
-                // child. A child must never recycle UVs already prepared in its parent.
-                let mut scratch = std::mem::take(&mut self.instance_scratch);
-                scratch.clear();
-                let warm = self.warm_layer_text(items, size, &mut scratch);
-                if matches!(
-                    warm,
-                    Err(Error::Text {
-                        source: plico_native::text::Error::AtlasFull
-                    })
-                ) {
-                    self.atlas.as_mut().expect("full atlas").clear();
-                    self.text_stats.recycled_frames += 1;
-                    self.warm_layer_text(items, size, &mut scratch)?;
-                } else {
-                    warm?;
-                }
-                self.instance_scratch = scratch;
-            }
-            let result = self.encode_items(items, size, origin, encoder);
+            let result = self.encode_items(
+                items,
+                size,
+                origin,
+                encoder,
+                folded_background,
+                partial_frame,
+            );
             let result = if matches!(
                 result,
                 Err(Error::Text {
@@ -330,7 +353,14 @@ impl Renderer {
                     .expect("atlas full implies atlas exists")
                     .clear();
                 self.text_stats.recycled_frames += 1;
-                self.encode_items(items, size, origin, encoder)
+                self.encode_items(
+                    items,
+                    size,
+                    origin,
+                    encoder,
+                    folded_background,
+                    partial_frame,
+                )
             } else {
                 result
             };
@@ -339,26 +369,62 @@ impl Renderer {
             Ok(instances)
         }
         #[cfg(not(all(target_os = "linux", feature = "system-text")))]
-        self.encode_items(items, size, origin, encoder)
+        self.encode_items(
+            items,
+            size,
+            origin,
+            encoder,
+            folded_background,
+            partial_frame,
+        )
     }
+    #[cfg(all(target_os = "linux", feature = "system-text"))]
+    pub(super) fn prepare_layer_text(
+        &mut self,
+        items: DrawSource<'_>,
+        size: [u32; 2],
+        retained_tiles: &[(usize, [u32; 4])],
+    ) -> Result<()> {
+        let _preflight =
+            tracing::debug_span!(target: "plico::perf", "wgpu.warm_layer_text").entered();
+        // Reserve the drawing graph's glyphs before recording any child pass.
+        self.warm_layer_text(items, size, retained_tiles)?;
+        // Publish the texture before a dirty tile captures its bind group.
+        self.upload_glyphs();
+        Ok(())
+    }
+
     #[cfg(all(target_os = "linux", feature = "system-text"))]
     fn warm_layer_text(
         &mut self,
         items: DrawSource<'_>,
         size: [u32; 2],
-        scratch: &mut Vec<Instance>,
+        mut retained_tiles: &[(usize, [u32; 4])],
     ) -> Result<()> {
-        for item in items.iter() {
+        for (index, item) in items.iter().enumerate() {
             match &item {
                 crate::Draw::Text(run) => {
-                    scratch.clear();
-                    self.encode_text(run, size, scratch)?;
+                    self.encode_text(run, size, |_| {})?;
                 }
                 crate::Draw::Layer(layer)
                     if layer.alpha > 0.
                         && !layer.quad.clip.is_some_and(|r| r[2] <= 0. || r[3] <= 0.) =>
                 {
-                    self.warm_layer_text(DrawSource::Prepared(&layer.scene), size, scratch)?
+                    // Atlas hits arrive in painter order and keep their pixels
+                    // even when dirty tiles require growth or fall back.
+                    if let Some((_, remaining)) = retained_tiles
+                        .split_first()
+                        .filter(|(tile, _)| tile.0 == index)
+                    {
+                        retained_tiles = remaining;
+                        continue;
+                    }
+                    if self
+                        .submitted_layer_raster_slot(layer, layer.raster_filter())
+                        .is_none()
+                    {
+                        self.warm_layer_text(DrawSource::Prepared(&layer.scene), size, &[])?;
+                    }
                 }
                 _ => {}
             }
@@ -412,22 +478,37 @@ impl Renderer {
     pub fn instance_storage_bytes(&self) -> (u64, usize) {
         (
             self.instances.size(),
-            self.instance_scratch.capacity() * std::mem::size_of::<Instance>()
-                + self.scissor_scratch.capacity() * std::mem::size_of::<Option<[u32; 4]>>(),
+            self.pass_scratch.instance_bytes()
+                + self
+                    .layer_pass_scratch
+                    .iter()
+                    .map(PassScratch::instance_bytes)
+                    .sum::<usize>()
+                + self
+                    .layer_atlas
+                    .as_ref()
+                    .map_or(0, |atlas| atlas.staging_bytes())
+                + self.layer_content_scratch.scratch_bytes()
+                + self
+                    .layer_pool
+                    .iter()
+                    .filter_map(|slot| slot.as_ref()?.contents.as_ref()?.local.as_deref())
+                    .map(super::layer_content::Content::bytes)
+                    .sum::<usize>(),
         )
     }
     /// Return the instance stream to startup capacity and release CPU frame scratch.
     /// Retained pixels and pipelines stay valid. Encoded/submitted commands own
     /// their old GPU buffers independently until that work is released.
     pub fn trim_geometry_buffers(&mut self) {
-        self.clear_frame_references();
-        self.instance_scratch = Vec::new();
-        self.scissor_scratch = Vec::new();
+        self.instance_upload = None;
+        self.pass_scratch = PassScratch::default();
+        self.layer_pass_scratch = Vec::new();
         self.occlusion_scratch = Vec::new();
-        self.frame_images = Vec::new();
-        self.frame_image_slots = Default::default();
-        self.backdrop_effects = Vec::new();
-        self.deferred_layers = Vec::new();
+        self.layer_content_scratch = Default::default();
+        if let Some(atlas) = &mut self.layer_atlas {
+            atlas.trim_scratch();
+        }
         if self.capacity > INITIAL_INSTANCE_CAPACITY {
             self.capacity = INITIAL_INSTANCE_CAPACITY;
             self.instances = Self::instance_buffer(&self.device, self.capacity);
@@ -446,43 +527,48 @@ impl Renderer {
         self.batch_stats
     }
     pub(super) fn clear_frame_images(&mut self) {
-        self.frame_image_slots.clear();
-        self.frame_images.clear();
+        self.pass_scratch.clear_images();
     }
     pub(super) fn clear_frame_references(&mut self) {
-        self.clear_frame_images();
-        self.backdrop_effects.clear();
-        self.deferred_layers.clear();
+        self.pass_scratch.clear_references();
     }
-    fn intern_frame_image(&mut self, image: std::rc::Rc<crate::image::GpuImage>) -> usize {
+    pub(super) fn intern_frame_image(
+        &mut self,
+        image: std::rc::Rc<crate::image::GpuImage>,
+    ) -> usize {
         // Pointer identity is local to this pass, and every registered resource
         // is strongly owned by this pass's current/saved frame_images. The
         // map and owners are saved/restored together for nested layers.
         // No pointer is dereferenced or retained as a cross-frame resource ID.
         let identity = std::rc::Rc::as_ptr(&image) as usize;
-        if let Some(slot) = self.frame_image_slots.get(&identity) {
-            return *slot;
-        }
-        let slot = self.frame_images.len();
-        self.frame_images.push(image);
-        self.frame_image_slots.insert(identity, slot);
-        slot
+        *self
+            .pass_scratch
+            .image_slots
+            .entry(identity)
+            .or_insert_with(|| {
+                let slot = self.pass_scratch.images.len();
+                self.pass_scratch.images.push(image);
+                slot
+            })
     }
-    fn encode_items(
+    pub(super) fn encode_items(
         &mut self,
         items: DrawSource<'_>,
         size: [u32; 2],
         origin: [f32; 2],
         encoder: &mut wgpu::CommandEncoder,
+        folded_background: bool,
+        partial_frame: bool,
     ) -> Result<PreparedInstances> {
         let [width, height] = size;
-        let mut instances = std::mem::take(&mut self.instance_scratch);
+        let mut instances = std::mem::take(&mut self.pass_scratch.instances);
         instances.clear();
-        let mut scissors = std::mem::take(&mut self.scissor_scratch);
+        let mut scissors = std::mem::take(&mut self.pass_scratch.scissors);
         scissors.clear();
         self.clear_frame_references();
         let depth = self.layer_depth as usize;
-        self.occlusion_scratch.resize_with(depth + 1, Vec::new);
+        self.occlusion_scratch
+            .resize_with(self.occlusion_scratch.len().max(depth + 1), Vec::new);
         let culled = if self.force_no_occlusion_culling {
             self.occlusion_scratch[depth].clear();
             0
@@ -490,9 +576,34 @@ impl Renderer {
             plan_occlusion(items, &mut self.occlusion_scratch[depth])
         };
         self.batch_stats.occlusion_culled_draws += culled;
-        let mut active_mask: Option<(usize, [f32; 4])> = None;
-        for (index, item) in items.iter().enumerate() {
-            let analytic_clip = draw_clip_radii(item);
+        let mut batched_layers = if depth == 0 {
+            self.encode_atlas_layers(items, size, encoder, partial_frame)?
+        } else {
+            super::layer_atlas::AtlasLayers::default()
+        };
+        // A backend without in-pass timestamp queries can still collect each
+        // filter's endpoints by giving it an individual pass.
+        let mut filters = (self
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+            || self
+                .gpu_timer
+                .as_ref()
+                .is_none_or(|timer| !timer.records_stages()))
+        .then(Vec::new);
+        let mut active_mask: Option<(f32, [f32; 4])> = None;
+        let mut last_image = None;
+        let mut glyph_slot = None;
+        let glyph_atlas_supported = crate::positioned_glyph_atlas::PositionedGlyphAtlas::supported(
+            self.layer_texture_limit(),
+        );
+        for (index, item) in items
+            .iter()
+            .enumerate()
+            .skip(usize::from(folded_background))
+        {
+            let (analytic_clip, contour_rect) = draw_clip_contour(item);
             if analytic_clip != [0.; 4] && active_mask.is_some() {
                 return Err(Error::InvalidInput {
                     reason: "analytic rounded clip cannot share a coverage mask".into(),
@@ -508,49 +619,103 @@ impl Renderer {
             let first = instances.len();
             match &item {
                 crate::Draw::SetMask(mask) => {
-                    let [x, y, w, h] = mask.rect;
-                    if ![x, y, w, h]
-                        .iter()
-                        .all(|v| v.is_finite() && v.fract() == 0.)
-                        || w != mask.image.width as f32
-                        || h != mask.image.height as f32
-                    {
-                        return Err(Error::InvalidInput {
-                            reason: "invalid mask rectangle".into(),
-                        });
-                    }
-                    let image = self.images.get_mask(
-                        &self.device,
-                        &self.queue,
-                        &self.atlas_texture.layout,
-                        &mask.image,
-                    )?;
-                    let slot = self.intern_frame_image(image);
-                    active_mask = Some((slot, mask.rect));
+                    validate_mask_rect(mask.rect, [mask.image.width, mask.image.height])?;
+                    let placement = match self.pack_mask(&mask.image, false)? {
+                        Some(tile) => crate::path_atlas::MaskAtlas::clip_placement(tile),
+                        None => {
+                            let image = self.images.get_mask(
+                                &self.device,
+                                &self.queue,
+                                &self.atlas_texture.layout,
+                                &mask.image,
+                            )?;
+                            self.intern_frame_image(image) as f32 + 1.
+                        }
+                    };
+                    active_mask = Some((placement, mask.rect));
+                }
+                crate::Draw::SetCoverage(mask) => {
+                    validate_mask_rect(mask.rect, [mask.image.width, mask.image.height])?;
+                    let tile = self.pack_coverage(&mask.image, false);
+                    let placement = if let Some(tile) = tile {
+                        crate::path_atlas::MaskAtlas::clip_placement(tile)
+                    } else {
+                        let image = self.images.get_coverage(
+                            &self.device,
+                            &self.queue,
+                            &self.atlas_texture.layout,
+                            &mask.image,
+                        )?;
+                        self.intern_frame_image(image) as f32 + 1.
+                    };
+                    active_mask = Some((placement, mask.rect));
                 }
                 crate::Draw::ResetMask => active_mask = None,
 
-                crate::Draw::Quad(q) => {
+                crate::Draw::Quad(q) | crate::Draw::Erase(q) => {
                     q.validate()?;
                     if q.rect[2] <= 0. || q.rect[3] <= 0. {
                         continue;
                     }
-                    let radii = shrink_radii([q.rect[2], q.rect[3]], q.radii);
+                    let erase = matches!(item, crate::Draw::Erase(_));
+                    if erase {
+                        self.ensure_erase_pipeline();
+                    }
+                    let mut border = q.border_color;
+                    let mut cast_radius = None;
+                    let (orientation, curve) = match q.geometry {
+                        crate::QuadGeometry::AxisAligned => ([0.; 4], None),
+                        crate::QuadGeometry::OuterShadowCutout { rect, radius } => {
+                            border = rect;
+                            cast_radius = Some(radius);
+                            ([0.; 4], None)
+                        }
+                        crate::QuadGeometry::Rotated(values) => (values, None),
+                        crate::QuadGeometry::EllipticalRing { axes, inner_ratio } => {
+                            ([0.; 4], Some((7., inner_ratio, 0., axes)))
+                        }
+                        crate::QuadGeometry::CircularArc {
+                            directions,
+                            center,
+                            radius,
+                            half_width,
+                            round,
+                            long,
+                        } => {
+                            border = [center[0], center[1], radius, 0.];
+                            let flags = f32::from(round) + 2. * f32::from(long);
+                            ([0.; 4], Some((8., half_width, flags, directions)))
+                        }
+                    };
+                    let local_size = if orientation[2] > 0. {
+                        [orientation[2], orientation[3]]
+                    } else {
+                        [q.rect[2], q.rect[3]]
+                    };
+                    let radii = shrink_radii(local_size, q.radii);
                     instances.push(Instance {
                         mask_rect: [0.; 4],
                         radii,
                         rect: q.rect,
                         color: q.colors[0],
                         color2: q.colors[1],
-                        border: q.border_color,
+                        border,
                         config: [
                             q.radii[0],
-                            if q.shadow_hole.is_some() {
+                            if let Some((_, width, _, _)) = curve {
+                                width
+                            } else if let Some(radius) = cast_radius {
+                                radius
+                            } else if q.shadow_hole.is_some() {
                                 q.shadow_sigma
                             } else {
                                 q.border_width
                             },
-                            if q.shadow_hole.is_some() {
+                            if let Some((mode, _, _, _)) = curve {
+                                mode
+                            } else if cast_radius.is_some() {
+                                Instance::OUTER_SHADOW
+                            } else if q.shadow_hole.is_some() {
                                 6.
                             } else if q.shadow_sigma > 0. || q.shadow_smoothing > 0. {
                                 5.
@@ -559,8 +724,11 @@ impl Renderer {
                             } else {
                                 0.
                             },
-                            if q.shadow_sigma > 0.
+                            if let Some((_, _, flags, _)) = curve {
+                                flags
+                            } else if q.shadow_sigma > 0.
                                 || q.shadow_hole.is_some()
+                                || cast_radius.is_some()
                                 || q.shadow_smoothing > 0.
                             {
                                 q.shadow_smoothing
@@ -569,10 +737,15 @@ impl Renderer {
                             },
                         ],
                         clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
-                        uv: [0.; 4],
-                        gradient: if let Some(hole) = q.shadow_hole {
+                        uv: orientation,
+                        gradient: if let Some((_, _, _, geometry)) = curve {
+                            geometry
+                        } else if let Some(hole) = q.shadow_hole {
                             hole
-                        } else if q.shadow_sigma > 0. || q.shadow_smoothing > 0. {
+                        } else if cast_radius.is_some()
+                            || q.shadow_sigma > 0.
+                            || q.shadow_smoothing > 0.
+                        {
                             [
                                 4. * q.shadow_sigma,
                                 q.shadow_sigma,
@@ -586,7 +759,7 @@ impl Renderer {
                             if q.clip_antialias { 1. } else { 0. },
                             if q.gradient_premultiplied { 1. } else { 0. },
                             0.,
-                            0.,
+                            if erase { Instance::ERASE } else { 0. },
                         ],
                     });
                 }
@@ -599,7 +772,7 @@ impl Renderer {
                         // splits the pass at it, copies the target and renders
                         // the effect between the two halves (mygo's Backdrop
                         // step between batches).
-                        self.backdrop_effects.push((*effect).clone());
+                        self.pass_scratch.backdrops.push((*effect).clone());
                         instances.push(Instance {
                             mask_rect: [0.; 4],
                             radii: [0.; 4],
@@ -607,7 +780,7 @@ impl Renderer {
                             color: [0., 0., 0., 2.], // kind: backdrop marker
                             color2: [0.; 4],
                             border: [0.; 4],
-                            config: [6., 0., 0., (self.backdrop_effects.len() - 1) as f32],
+                            config: [6., 0., 0., (self.pass_scratch.backdrops.len() - 1) as f32],
                             clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
                             uv: [0.; 4],
                             gradient: [0.; 4],
@@ -630,15 +803,6 @@ impl Renderer {
                             clip_params: [if q.clip_antialias { 1. } else { 0. }, 0., 0., 0.],
                         });
                     }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let _ = (effect, q);
-                        return Err(Error::Unsupported {
-                            command: 0,
-                            reason: "WGSL surface compilation currently requires the native host"
-                                .into(),
-                        });
-                    }
                 }
                 crate::Draw::Layer(layer) => {
                     if layer.alpha == 0.
@@ -650,12 +814,18 @@ impl Renderer {
                         continue;
                     }
                     let deferred = layer.scene.reads_backdrop();
+                    let mut atlas_tile = [0.; 4];
                     let slot = if deferred {
-                        let slot = self.deferred_layers.len();
-                        self.deferred_layers.push((*layer).clone());
+                        let slot = self.pass_scratch.deferred_layers.len();
+                        self.pass_scratch.deferred_layers.push((*layer).clone());
+                        slot
+                    } else if let Some((slot, tile)) =
+                        batched_layers.at(self.layer_atlas.as_ref(), index)
+                    {
+                        atlas_tile = tile;
                         slot
                     } else {
-                        let resource = self.render_layer(layer, None, encoder)?;
+                        let resource = self.render_layer(layer, None, encoder, filters.as_mut())?;
                         self.intern_frame_image(resource.image)
                     };
                     let q = &layer.quad;
@@ -665,71 +835,231 @@ impl Renderer {
                         rect: q.rect,
                         color: [0., 0., 0., if deferred { 3. } else { layer.alpha }],
                         color2: [0.; 4],
-                        border: [0.; 4],
+                        border: atlas_tile,
                         config: [0., if layer.additive { 1. } else { 0. }, 4., slot as f32],
                         clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
                         uv: [0., 0., 1., 1.],
                         gradient: [0.; 4],
-                        clip_params: [if q.clip_antialias { 1. } else { 0. }, 0., 0., 0.],
+                        clip_params: [
+                            if q.clip_antialias { 1. } else { 0. },
+                            0.,
+                            0.,
+                            if atlas_tile[2] > 0. { -2. } else { 0. },
+                        ],
                     });
                 }
-                crate::Draw::Image(image) => {
+                crate::Draw::Image(image)
+                | crate::Draw::PositionedGlyph(crate::image::PositionedGlyph(image)) => {
                     let q = &image.quad;
-                    validate_image_draw(image)?;
+                    image.validate()?;
                     if q.rect[2] <= 0. || q.rect[3] <= 0. {
                         continue;
                     }
-                    let resource = self.images.get(
-                        &self.device,
-                        &self.queue,
-                        &self.atlas_texture.layout,
-                        &image.image,
-                        crate::image::ImageSampling {
-                            quality: image.quality,
-                            extend: image.extend,
-                            mipmaps: true,
-                        },
-                    )?;
-                    let mip_levels = resource.mip_levels;
+                    let mut atlas_tile = image.transformed_path_atlas_tile();
+                    let mut coverage_channel = 2.;
+                    let glyph_uv = if matches!(item, crate::Draw::PositionedGlyph(_))
+                        && glyph_atlas_supported
+                    {
+                        self.positioned_glyph_atlas
+                            .get_or_insert_with(|| {
+                                crate::positioned_glyph_atlas::PositionedGlyphAtlas::new(
+                                    &self.device,
+                                    &self.atlas_texture.layout,
+                                    self.positioned_glyph_atlas_height,
+                                )
+                            })
+                            .place(&image.image)
+                    } else {
+                        None
+                    };
+                    if let Some(uv) = glyph_uv {
+                        let slot = *glyph_slot.get_or_insert_with(|| {
+                            let binding = self
+                                .positioned_glyph_atlas
+                                .as_ref()
+                                .unwrap()
+                                .binding
+                                .clone();
+                            self.intern_frame_image(binding)
+                        });
+                        // The raster already includes glyph AA and maps to
+                        // whole device pixels. Sample it like a color glyph.
+                        instances.push(Instance {
+                            rect: q.rect,
+                            color: [0., 0., 0., image.alpha],
+                            config: [0., 0., 3., (slot + 1) as f32],
+                            clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
+                            uv,
+                            clip_params: [f32::from(q.clip_antialias), 0., 0., 0.],
+                            ..bytemuck::Zeroable::zeroed()
+                        });
+                    } else {
+                        let path_tint =
+                            matches!(image.tint, Some(crate::image::ImageTint::PathCoverage(_)));
+                        let aligned_mask =
+                            matches!(image.tint, Some(crate::image::ImageTint::Color(_)))
+                                && q.rect[2..]
+                                    == [image.image.width as f32, image.image.height as f32]
+                                && q.rect[0].fract() == 0.
+                                && q.rect[1].fract() == 0.;
+                        let resource = if image.quality == peniko::ImageQuality::Low
+                            && image.extend == [peniko::Extend::Pad; 2]
+                            && image.uv == [0., 0., 1., 1.]
+                            && image.uv_transform.is_none()
+                            && (path_tint || aligned_mask)
+                        {
+                            // Pixel-aligned icon coverage can share the same
+                            // atlas as paths. Leave transient tiles reclaimable.
+                            self.pack_mask(&image.image, path_tint)?.map(|tile| {
+                                atlas_tile = Some(tile);
+                                coverage_channel = 3.;
+                                self.path_masks.as_ref().unwrap().binding.clone()
+                            })
+                        } else {
+                            None
+                        };
+                        let (slot, mip_levels) = if let Some(resource) = resource {
+                            let mip_levels = resource.mip_levels;
+                            (self.intern_frame_image(resource), mip_levels)
+                        } else {
+                            let sampling = crate::image::ImageSampling {
+                                quality: image.quality,
+                                extend: image.extend,
+                                // Packed nearest-sampled subimages have no mip chain.
+                                mipmaps: atlas_tile.is_none()
+                                    && (image.quality != peniko::ImageQuality::Low
+                                        || image.uv == [0., 0., 1., 1.]),
+                                sample_mips: image.quality != peniko::ImageQuality::Low
+                                    && image.may_minify(),
+                            };
+                            let key = sampling.binding_key(&image.image);
+                            // Geometry and text drawn through the native atlas
+                            // don't affect the image LRU. After another access,
+                            // look up the image again to preserve its recency.
+                            if let Some((access, old_key, binding)) = &last_image
+                                && *old_key == key
+                                && *access == self.images.access_count()
+                            {
+                                *binding
+                            } else {
+                                let resource = self.images.get(
+                                    &self.device,
+                                    &self.queue,
+                                    &self.atlas_texture.layout,
+                                    &image.image,
+                                    &key,
+                                )?;
+                                let mip_levels = resource.mip_levels;
+                                let binding = (self.intern_frame_image(resource), mip_levels);
+                                last_image = Some((self.images.access_count(), key, binding));
+                                binding
+                            }
+                        };
+                        let (color, mask_mode) = match image.tint {
+                            Some(crate::image::ImageTint::Color([r, g, b, a])) => {
+                                let mask_mode = if atlas_tile.is_some() { 4. } else { 1. };
+                                ([r, g, b, a * image.alpha], mask_mode)
+                            }
+                            Some(crate::image::ImageTint::PathCoverage(rgba)) => {
+                                (rgba.map(|value| f32::from(value) / 255.), coverage_channel)
+                            }
+                            None => ([0., 0., 0., image.alpha], 0.),
+                        };
+                        instances.push(Instance {
+                            mask_rect: [0.; 4],
+                            radii: shrink_radii([q.rect[2], q.rect[3]], q.radii),
+                            rect: q.rect,
+                            color,
+                            color2: [
+                                mip_levels as f32,
+                                f32::from(image.grayscale),
+                                mask_mode,
+                                image.alpha,
+                            ],
+                            border: atlas_tile.unwrap_or([0.; 4]),
+                            config: [image.mip_lod(mip_levels), 0., 4., slot as f32],
+                            clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
+                            uv: image
+                                .uv_transform
+                                .map_or_else(|| image.uv, |m| [m[0], m[1], m[2], m[3]]),
+                            gradient: {
+                                let mode = |v| match v {
+                                    peniko::Extend::Pad => 0.,
+                                    peniko::Extend::Repeat => 1.,
+                                    peniko::Extend::Reflect => 2.,
+                                };
+                                [
+                                    mode(image.extend[0]),
+                                    mode(image.extend[1]),
+                                    image.uv_transform.map_or(0., |m| m[4]),
+                                    image.uv_transform.map_or(0., |m| m[5]),
+                                ]
+                            },
+                            clip_params: [
+                                if q.clip_antialias { 1. } else { 0. },
+                                if image.uv_transform.is_some() { 1. } else { 0. },
+                                0.,
+                                if image.quality == peniko::ImageQuality::High {
+                                    1.
+                                } else if image.quality == peniko::ImageQuality::Low {
+                                    -1.
+                                } else {
+                                    0.
+                                },
+                            ],
+                        });
+                    }
+                }
+                crate::Draw::CoveragePath(path) => {
+                    let q = &path.quad;
+                    q.validate()?;
+                    if q.rect[2] <= 0. || q.rect[3] <= 0. {
+                        continue;
+                    }
+                    let (colors, mask_mode, retain) = match &path.tint {
+                        crate::image::CoverageTint::Path(bytes) => {
+                            (bytes.map(|byte| f32::from(byte) / 255.), 3., true)
+                        }
+                        crate::image::CoverageTint::Image(color) => (*color, 4., false),
+                        crate::image::CoverageTint::Gradient(_) => ([0.; 4], 0., true),
+                    };
+                    let tile = self.pack_coverage(&path.image, retain);
+                    let resource = if tile.is_some() {
+                        self.path_masks.as_ref().unwrap().binding.clone()
+                    } else {
+                        self.images.get_coverage(
+                            &self.device,
+                            &self.queue,
+                            &self.atlas_texture.layout,
+                            &path.image,
+                        )?
+                    };
                     let slot = self.intern_frame_image(resource);
-                    instances.push(Instance {
+                    let mut instance = Instance {
                         mask_rect: [0.; 4],
                         radii: shrink_radii([q.rect[2], q.rect[3]], q.radii),
                         rect: q.rect,
-                        color: [0., 0., 0., image.alpha],
-                        color2: [mip_levels as f32, 0., 0., 0.],
-                        border: [0.; 4],
-                        config: [q.radii[0], 0., 4., slot as f32],
+                        color: colors,
+                        color2: [1., f32::from(path.grayscale), mask_mode, 1.],
+                        border: tile.unwrap_or([0.; 4]),
+                        config: [0., 0., 4., slot as f32],
                         clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
-                        uv: image
-                            .uv_transform
-                            .map_or(image.uv, |m| [m[0], m[1], m[2], m[3]]),
-                        gradient: {
-                            let mode = |v| match v {
-                                peniko::Extend::Pad => 0.,
-                                peniko::Extend::Repeat => 1.,
-                                peniko::Extend::Reflect => 2.,
-                            };
-                            [
-                                mode(image.extend[0]),
-                                mode(image.extend[1]),
-                                image.uv_transform.map_or(0., |m| m[4]),
-                                image.uv_transform.map_or(0., |m| m[5]),
-                            ]
-                        },
-                        clip_params: [
-                            if q.clip_antialias { 1. } else { 0. },
-                            if image.uv_transform.is_some() { 1. } else { 0. },
-                            0.,
-                            if image.quality == peniko::ImageQuality::High {
-                                1.
-                            } else if image.quality == peniko::ImageQuality::Low {
-                                -1.
-                            } else {
-                                0.
-                            },
-                        ],
-                    });
+                        uv: [0., 0., 1., 1.],
+                        gradient: [0.; 4],
+                        clip_params: [f32::from(q.clip_antialias), 0., 0., -1.],
+                    };
+                    if let crate::image::CoverageTint::Gradient(gradient) = &path.tint {
+                        // Gradient masks derive texture coordinates from the rectangle and
+                        // have no corner radii. Use those slots for the extra stop colors.
+                        [instance.color, instance.color2, instance.uv, instance.radii] =
+                            gradient.colors;
+                        instance.config[0] = gradient.mode;
+                        instance.config[1] = gradient.stops[0];
+                        instance.gradient = gradient.parameters;
+                        instance.clip_params[1] = gradient.stops[2];
+                        instance.clip_params[3] = gradient.stops[3];
+                    }
+                    instances.push(instance);
                 }
                 crate::Draw::ExternalImage(image) => {
                     let q = &image.quad;
@@ -737,66 +1067,124 @@ impl Renderer {
                     if q.rect[2] <= 0. || q.rect[3] <= 0. {
                         continue;
                     }
-                    let texture = image
-                        .surface
-                        .downcast_ref::<crate::ExternalTexture>()
-                        .ok_or_else(|| Error::Unsupported {
-                            command: 0,
-                            reason: "external image is not a wgpu texture".into(),
-                        })?;
-                    let view = texture
-                        .texture()
-                        .create_view(&wgpu::TextureViewDescriptor::default());
-                    let resource = crate::image::GpuImage::from_view(
-                        &self.device,
-                        &self.atlas_texture.layout,
-                        &view,
-                    );
+                    let (resource, colorimetry, chroma_offset, kind) = if let Some(video) =
+                        image.surface.downcast_ref::<crate::ExternalNv12Texture>()
+                    {
+                        let layout = &self.pipelines.video(&self.device).binding_layout;
+                        let (colorimetry, chroma_offset) = video.shader_parameters();
+                        let resource = std::rc::Rc::new(crate::image::GpuImage {
+                            bind: video.binding(&self.device, layout),
+                            mip_levels: 1,
+                        });
+                        (resource, colorimetry, chroma_offset, Instance::VIDEO)
+                    } else {
+                        let texture = image
+                            .surface
+                            .downcast_ref::<crate::ExternalTexture>()
+                            .ok_or_else(|| Error::Unsupported {
+                                command: 0,
+                                reason: "external image is not a wgpu texture".into(),
+                            })?;
+                        let resource = crate::image::GpuImage::from_layer(
+                            &self.device,
+                            &self.atlas_texture.layout,
+                            texture.texture(),
+                        );
+                        (resource, [1., 0., 0., 0.], [0.; 4], 4.)
+                    };
                     let slot = self.intern_frame_image(resource);
                     instances.push(Instance {
                         mask_rect: [0.; 4],
                         radii: shrink_radii([q.rect[2], q.rect[3]], q.radii),
                         rect: q.rect,
                         color: [0., 0., 0., image.alpha],
-                        color2: [1., 0., 0., 0.],
+                        color2: colorimetry,
                         border: [0.; 4],
-                        config: [q.radii[0], 0., 4., slot as f32],
+                        config: [0., 0., kind, slot as f32],
                         clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
                         uv: [0., 0., 1., 1.],
-                        gradient: [0.; 4],
+                        gradient: chroma_offset,
                         clip_params: [if q.clip_antialias { 1. } else { 0. }, 0., 0., 0.],
                     });
                 }
                 #[cfg(all(target_os = "linux", feature = "system-text"))]
-                crate::Draw::Text(run) => self.encode_text(run, size, &mut instances)?,
+                crate::Draw::Text(run) => {
+                    self.encode_text(run, size, |instance| instances.push(instance))?
+                }
             }
             if analytic_clip != [0.; 4] {
                 for instance in &mut instances[first..] {
-                    // clip_params.x=2 selects rounded analytical coverage;
-                    // mask_rect is otherwise unused without a sampled mask.
-                    instance.clip_params[0] = 2.;
-                    instance.mask_rect = analytic_clip;
+                    if let Some(contour) = contour_rect {
+                        // Mode >= 3 stores a continuous radius with a separate
+                        // contour rectangle. The visible clip is independent.
+                        instance.clip_params[0] = 3. - analytic_clip[0];
+                        instance.mask_rect = contour;
+                    } else {
+                        instance.clip_params[0] = 2.;
+                        instance.mask_rect = analytic_clip;
+                    }
                     self.batch_stats.analytic_clip_draws += 1;
                 }
             }
-            if let Some((slot, rect)) = active_mask {
+            if let Some((placement, rect)) = active_mask {
                 for instance in &mut instances[first..] {
-                    instance.clip_params[2] = slot as f32 + 1.;
+                    instance.clip_params[2] = placement;
                     instance.mask_rect = rect;
                 }
             }
-            scissors.resize(instances.len(), None);
+            scissors.resize(instances.len(), InstanceScissor::None);
             if !self.force_no_ring_splitting
-                && let crate::Draw::Quad(quad) = item
-                && instances.len() == first + 1
-                && let Some(strips) = ring_scissors(quad, size, origin)
+                && let Some(instance) = instances.get_mut(first)
+                && instance.config[2] == Instance::OUTER_SHADOW
             {
-                let strips = strips.as_slice();
-                let instance = instances[first];
-                scissors[first] = Some(strips[0]);
-                for strip in &strips[1..] {
-                    instances.push(instance);
-                    scissors.push(Some(*strip));
+                // MyGO shadowCore excludes the caster's fully covered center.
+                // Generate the four remaining strips in one instanced draw.
+                let [x, y, w, h] = instance.border;
+                let margin = 1.7 * instance.config[1] + 2.;
+                let caster = [instance.rect[0] + x, instance.rect[1] + y, w, h];
+                if let Some(bounds) = rect(instance.rect, -1.)
+                    && let Some(core) = rect(caster, margin)
+                    && let Some(core) = intersect(bounds, core)
+                {
+                    let area = (core[2] - core[0]) * (core[3] - core[1]);
+                    let full_area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]);
+                    if area >= 4096. && 4. * area >= full_area {
+                        instance.uv = core;
+                        self.batch_stats.ring_split_quads += 1;
+                    }
+                }
+            }
+            if !self.force_no_ring_splitting
+                && instances.len() == first + 1
+                && let Some(strips) = match item {
+                    crate::Draw::Quad(quad) => ring_scissors(quad, size, origin),
+                    crate::Draw::CoveragePath(path)
+                        if !matches!(path.tint, crate::image::CoverageTint::Gradient(_)) =>
+                    {
+                        coverage_ring_scissors(path, size, origin)
+                    }
+                    _ => None,
+                }
+            {
+                if matches!(item, crate::Draw::CoveragePath(_)) {
+                    // Generate the four strips in the vertex shader so they
+                    // share one mask binding, draw, and instance upload.
+                    let [x, y, w, h] = strips.core;
+                    instances[first].config[1] = Instance::COVERAGE_RING;
+                    instances[first].gradient = [
+                        x as f32 + origin[0],
+                        y as f32 + origin[1],
+                        (x + w) as f32 + origin[0],
+                        (y + h) as f32 + origin[1],
+                    ];
+                } else {
+                    let strips = strips.as_slice();
+                    let instance = instances[first];
+                    scissors[first] = InstanceScissor::Ring(strips[0]);
+                    for strip in &strips[1..] {
+                        instances.push(instance);
+                        scissors.push(InstanceScissor::Ring(*strip));
+                    }
                 }
                 self.batch_stats.ring_split_quads += 1;
             }
@@ -814,6 +1202,14 @@ impl Renderer {
                     reason: "too many visible instances".into(),
                 });
             }
+        }
+        if let Some(filters) = filters.filter(|filters| !filters.is_empty()) {
+            // These layers have independent sources. Their outputs first become
+            // visible to this target at composition, after the batch completes.
+            self.blur
+                .as_ref()
+                .expect("queued foreground filters have a compute pipeline")
+                .encode_many(encoder, &filters);
         }
         Ok(PreparedInstances {
             instances,
@@ -835,12 +1231,43 @@ mod occlusion_tests {
             crate::Draw::Quad(&hidden),
             crate::Draw::Quad(&crossing),
             crate::Draw::Quad(&cover),
+            crate::Draw::Quad(&hidden),
         ];
         let mut plan = Vec::new();
         assert_eq!(plan_occlusion(DrawSource::Borrowed(&draws), &mut plan), 1);
         assert!(plan[0].culled);
         assert!(!plan[1].culled);
         assert!(!plan[2].culled);
+        assert_eq!(plan.len(), 3, "draws after the last cover need no plan");
+        assert_eq!(
+            plan_occlusion(DrawSource::Borrowed(&draws[2..]), &mut plan),
+            0
+        );
+        assert!(
+            plan.is_empty(),
+            "a background alone cannot occlude anything"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a working wgpu adapter"]
+    fn continuous_panel_culls_its_center_without_hiding_content_near_a_corner() {
+        let hidden = Quad::new([36., 36., 20., 20.], [1., 0., 0., 1.]);
+        let corner = Quad::new([2., 2., 14., 14.], [0., 1., 0., 1.]);
+        let mut cover = Quad::new([4.25, 4.25, 96., 96.], [0., 0., 1., 1.]);
+        cover.radii = [18.; 4];
+        cover.shadow_smoothing = 1.;
+        let draws = [hidden, corner, cover];
+        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+        for general in [false, true] {
+            renderer.force_general_pipelines(general);
+            renderer.force_no_occlusion_culling(true);
+            let intended = renderer.render(&draws, [104, 104], [0.; 4], 0.).unwrap();
+            renderer.force_no_occlusion_culling(false);
+            let culled = renderer.render(&draws, [104, 104], [0.; 4], 0.).unwrap();
+            assert!(culled == intended, "general pipelines: {general}");
+            assert_eq!(renderer.batch_stats().occlusion_culled_draws, 1);
+        }
     }
 
     #[test]
@@ -865,7 +1292,7 @@ mod occlusion_tests {
     }
 
     #[test]
-    fn rounded_translucent_and_masked_fills_are_not_occluders() {
+    fn translucent_or_masked_fills_have_no_opaque_core() {
         let mut rounded = Quad::new([0., 0., 100., 100.], [0.; 4]);
         rounded.radii = [8.; 4];
         assert!(opaque_core(&rounded, false).is_none());

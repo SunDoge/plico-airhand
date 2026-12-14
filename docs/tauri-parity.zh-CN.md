@@ -51,7 +51,7 @@
 
 - Windows 系统服务模式：Plico 入口会处理与 Tauri 版相同的 `--service`、`--agent`、`--install`、`--uninstall` 和升级命令；安装目录中的 Plico 客户端识别同路径 Airhand 服务后不再重复启动进程内 Host，而是通过受保护命名管道读取 Host 状态并执行换控制码、换配对码、忘记配对、断开控制端和开关开机自动运行。首次生成的控制端身份、“我的设备”和开机启动设置会在服务尚未连上时保留，连接后交给 SYSTEM Agent 写入受保护的 `config.toml`；Host 页面会区分服务启动中、运行在另一 Windows 用户会话和已停止，并在 IPC 未就绪时禁用瞬时控制命令；退出 Plico 时停止服务。Linux 全量回归及 Windows GNU 交叉构建已通过，仍需在真实 Windows 安装包中验证 UAC、锁屏/登录桌面和升级流程
 - Linux 原生 Wayland 后端：已有 RemoteDesktop/ScreenCast portal、PipeWire 多显示器采集和输入注入实验代码，但当前明确暂缓适配，不列入“已可用”或本阶段验收；Linux 桌面以 X11/XWayland 为准
-- Linux 控制端的 H.264/HEVC/AV1 FFmpeg 硬件优先解码和 AV1 → H.265 → H.264 能力协商：按 VAAPI、CUDA、QSV、VDPAU、Vulkan 顺序建立实际 `AVHWDeviceContext`，硬件 profile/格式不兼容时自动回退 FFmpeg/OpenH264 软件解码；真实 HEVC 与 AV1 微型码流已在 Intel VAAPI 上确认返回硬件帧，仍需用另一台启用对应编码器的 Airhand Host 验证完整网络链路
+- Linux 控制端通过 GStreamer 解码 H.264/HEVC/AV1；仅声明能打开解码器的格式，解码失败时协商可用格式，H.264 保留 OpenH264 兜底。
 - Linux 控制端解码后零拷贝路径：项目内固定的 `plico-video` 通过 `mpv_stream_cb_add_ro` 接收 H.264/HEVC/AV1 原始访问单元，使用 8 MiB/120 帧有界队列；溢出、重连、编码器或尺寸变化会丢到下一关键帧并向 Host 请求新关键帧。libmpv 直接渲染到 Plico/wgpu 持有的 GL 纹理，`RemoteSurface` 以 `ExternalSurface` 保留适应/100% 缩放、平移、光标和输入坐标。GPU/驱动失败会自动回退 CPU 解码；llvmpipe 等软件光栅器也主动回退，避免黑屏。真实 H.264 内存流已在 Mesa Intel GL 上完成解码、外部纹理合成和像素读回探针；两个 Xvfb 实例还完成了 Host/Controller 配对、直连视频、鼠标、文本和回车执行的闭环验证，但按设计走 CPU 回退。仍需真实 GPU 上的网络链路、断线/换屏/换编码器及 1080p60/4K 性能验收
 - Windows 控制端的原生 H.265/AV1 Media Foundation 硬件解码：只枚举 `MFT_ENUM_FLAG_HARDWARE`，能力协商前实际激活 MFT 并配置压缩输入与 NV12 输出；按异步 NeedInput/HaveOutput 事件驱动解码，处理输出格式变化和 MFT 自带/调用方提供的 sample，把 BT.709 有限范围 NV12 转成 RGBA 后交给现有呈现链路。Windows GNU 交叉构建和平台无关颜色转换测试已通过；仍需在安装了对应编解码扩展和硬件驱动的 Windows 真机运行 HEVC/AV1 码流烟测及完整网络链路
 - macOS 控制端的原生 H.265/AV1 VideoToolbox 硬件解码：只有 `VTIsHardwareDecodeSupported` 明确支持对应格式时才参与能力协商。HEVC 接收 Annex-B 访问单元，缓存 VPS/SPS/PPS 并转换为 CoreMedia 长度前缀样本；AV1 从 low-overhead temporal unit 解析 Sequence Header OBU，按 AOM ISOBMFF 规范生成 `av1C` 配置记录和视频尺寸，再把完整 OBU 样本送入硬件专用会话。两者输出 BGRA 后按行转换为现有 RGBA 呈现格式。AV1 配置测试、Apple 框架独立 macOS 目标类型检查和 Clippy 已通过，仍需在支持相应格式的 Intel/Apple Silicon 真机跑 HEVC/AV1 码流及完整网络链路
@@ -61,7 +61,7 @@
 
 ### 远程控制
 
-- Windows/macOS 解码后帧的零拷贝渲染路径；Linux 已接入外部纹理路径，下一步完成真实网络与性能验收。现有 macOS HEVC/AV1 VideoToolbox、Windows Media Foundation、Linux FFmpeg 硬件/软件路径与全平台 OpenH264 软件解码继续保留为兜底
+- Windows/macOS 解码后帧的零拷贝渲染路径；Linux 已接入外部纹理路径，下一步完成真实网络与性能验收。现有 macOS HEVC/AV1 VideoToolbox、Windows Media Foundation、Linux GStreamer 硬件/软件路径与全平台 OpenH264 软件解码继续保留为兜底
 - 原生 Wayland 后续单独恢复：KDE/GNOME/wlroots 发行版矩阵实机验收，以及 portal restore token 可用时的跨进程免重复授权；当前阶段明确暂缓
 
 ### 桌面产品能力
@@ -82,8 +82,6 @@
 Wayland 另有被忽略的 `wayland_portal_capture` 首帧测试；恢复原生 Wayland 工作后，它必须在真实 Wayland 会话中由本机用户完成系统共享/控制授权后通过，不能用 XWayland 截图代替。当前阶段不运行它，也不把它计入发布验收。
 
 Linux 的 `gstreamer_decodes_one_access_unit_without_waiting_for_the_next` 测试默认忽略。系统 `ffmpeg` 生成 H.264、HEVC 和 AV1 样本，每个样本由 GStreamer 单独解码。
-
-Linux 硬件解码另有被忽略的 `decodes_real_hevc_and_av1_frames_through_a_hardware_device` 测试；设置 `AIRHAND_HW_DECODE_TEST=1` 后会要求 HEVC 与 AV1 都实际返回硬件帧，不能用设备枚举成功或软件回退冒充通过。
 
 Windows 硬件解码另有被忽略的 `decodes_real_hevc_and_av1_frames_through_media_foundation` 测试；设置 `AIRHAND_WINDOWS_HW_DECODE_TEST=1` 并用 `AIRHAND_HEVC_FIXTURE`、`AIRHAND_AV1_FIXTURE` 指向完整关键帧后，会要求两个格式都实际打开硬件 MFT 并返回 RGBA 画面，不能用枚举成功冒充通过。
 

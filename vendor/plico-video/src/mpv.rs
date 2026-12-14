@@ -1,3 +1,4 @@
+use crate::memory_input::{Input, MemoryInput};
 use libmpv2::Mpv;
 use libmpv2_sys as ffi;
 use plico_renderer::{PaintContext, WakeCallback, Widget, WidgetChanges, WidgetRasterImage};
@@ -19,6 +20,8 @@ use std::{
 pub enum Error {
     #[snafu(display("video output dimensions must be nonzero, at most 4096 each"))]
     Dimensions,
+    #[snafu(display("video input is empty"))]
+    EmptyInput,
     #[snafu(display("libmpv failed: {source}"))]
     Mpv { source: libmpv2::Error },
     #[snafu(display("libmpv could not load or decode the input"))]
@@ -38,8 +41,8 @@ pub struct PlayerOptions {
     /// Use a null audio device for probes.
     pub muted: bool,
     /// Prefer rendering libmpv directly into the texture sampled by wgpu.
-    /// The Linux GL backend enables this by default; set
-    /// `PLICO_VIDEO_ZERO_COPY=0` to force its staging reference path.
+    /// The Linux GL backend uses it by default. Set this to false to use
+    /// the staging reference path.
     pub prefer_zero_copy: bool,
     pub referrer: Option<String>,
     pub user_agent: Option<String>,
@@ -83,10 +86,7 @@ struct Shared {
     wake: WakeCallback,
 }
 enum Command {
-    Load {
-        video: String,
-        audio: Option<String>,
-    },
+    Load { video: Input, audio: Option<String> },
     Volume(f64),
     Pause(bool),
     Seek(f64),
@@ -114,6 +114,13 @@ impl Player {
             ..Default::default()
         })?;
         player.load(path, None)?;
+        Ok(player)
+    }
+    /// Play in-memory media with libmpv without writing a temporary file.
+    pub fn from_bytes(bytes: impl Into<Arc<[u8]>>, options: PlayerOptions) -> Result<Self, Error> {
+        let input = Input::bytes(bytes)?;
+        let player = Self::with_options(options)?;
+        player.load_input(input, None)?;
         Ok(player)
     }
     /// Create an idle player. Subsequent loads retain the same video surface.
@@ -152,11 +159,15 @@ impl Player {
     }
     /// Replace playback; an optional external audio URL supports DASH streams.
     pub fn load(&self, video: impl Into<String>, audio: Option<String>) -> Result<(), Error> {
+        self.load_input(Input::Location(video.into()), audio)
+    }
+    /// Replace the current source with shared in-memory bytes.
+    pub fn load_bytes(&self, bytes: impl Into<Arc<[u8]>>) -> Result<(), Error> {
+        self.load_input(Input::bytes(bytes)?, None)
+    }
+    fn load_input(&self, video: Input, audio: Option<String>) -> Result<(), Error> {
         self.commands
-            .send(Command::Load {
-                video: video.into(),
-                audio,
-            })
+            .send(Command::Load { video, audio })
             .map_err(|_| Error::Disconnected)
     }
     /// Set output volume in the normalized range 0..=1.
@@ -398,6 +409,7 @@ fn run(
                 .create_client(None)
                 .map_err(|source| Error::Mpv { source })?;
             let mut pending_audio = None;
+            let mut memory = MemoryInput::default();
             let mut last_status = Instant::now();
             loop {
                 if renderer.is_finished() {
@@ -415,9 +427,12 @@ fn run(
                                     state.snapshot.loading = true;
                                     state.snapshot.ended = false;
                                 }
-                                mpv.set_property("pause", false)
-                                    .map_err(|source| Error::Mpv { source })?;
-                                mpv.command("loadfile", &[&video, "replace"])
+                                match memory.resolve(&mpv, video) {
+                                    Ok(url) => mpv
+                                        .set_property("pause", false)
+                                        .and_then(|()| mpv.command("loadfile", &[&url, "replace"])),
+                                    Err(source) => Err(source),
+                                }
                             }
                             Command::Volume(volume) => mpv.set_property("volume", volume * 100.),
                             Command::Pause(paused) => mpv.set_property("pause", paused),

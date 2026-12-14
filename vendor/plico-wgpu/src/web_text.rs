@@ -1,5 +1,6 @@
 //! Canvas-backed ordinary text. Measurement and rasterization use one layout.
 //! Caret geometry currently assumes LTR visual order; full bidi editing is pending.
+use crate::byte_lru::ByteLru;
 use crate::{Error, Renderer, Result};
 use kurbo::Rect;
 use peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
@@ -11,7 +12,7 @@ use plico_renderer::{
     style::TextAlign,
     text::FontAsset,
 };
-use std::{cell::RefCell, num::NonZeroUsize, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
@@ -335,14 +336,12 @@ impl NativeParagraph for Paragraph {
             .collect()
     }
 }
-type Key = (u64, u64);
+type Key = (u64, u64, u8);
 pub(crate) struct Cache {
     canvas: HtmlCanvasElement,
     ctx: CanvasRenderingContext2d,
-    paragraphs: lru::LruCache<u64, Rc<Paragraph>>,
-    images: lru::LruCache<Key, (Arc<ParagraphRequest>, ImageData, [f64; 2])>,
-    bytes: usize,
-    paragraph_bytes: usize,
+    paragraphs: ByteLru<u64, Rc<Paragraph>>,
+    images: ByteLru<Key, (Arc<ParagraphRequest>, ImageData, [f64; 2])>,
 }
 impl Cache {
     fn new() -> std::result::Result<Self, ParagraphError> {
@@ -350,10 +349,8 @@ impl Cache {
         Ok(Self {
             canvas,
             ctx,
-            paragraphs: lru::LruCache::new(NonZeroUsize::new(256).unwrap()),
-            images: lru::LruCache::new(NonZeroUsize::new(256).unwrap()),
-            bytes: 0,
-            paragraph_bytes: 0,
+            paragraphs: ByteLru::new(256),
+            images: ByteLru::new(256),
         })
     }
     fn layout(
@@ -366,27 +363,16 @@ impl Cache {
         }
         let p = Rc::new(Paragraph::new(&self.ctx, r)?);
         let bytes = p.bytes();
-        while self.paragraph_bytes + bytes > 8 * 1024 * 1024 || self.paragraphs.len() >= 256 {
-            if let Some((_, old)) = self.paragraphs.pop_lru() {
-                self.paragraph_bytes -= old.bytes();
-            } else {
-                break;
-            }
-        }
-        if bytes <= 8 * 1024 * 1024 {
-            if let Some(old) = self.paragraphs.put(key, p.clone()) {
-                self.paragraph_bytes -= old.bytes();
-            }
-            self.paragraph_bytes += bytes;
-        }
+        self.paragraphs.put(key, p.clone(), bytes, 8 * 1024 * 1024);
         Ok(p)
     }
     pub(crate) fn image(
         &mut self,
         r: Arc<ParagraphRequest>,
         scale: f64,
+        phase: u8,
     ) -> std::result::Result<Option<(ImageData, [f64; 2])>, ParagraphError> {
-        let key = (r.fingerprint(), scale.to_bits());
+        let key = (r.fingerprint(), scale.to_bits(), phase);
         if let Some((old, image, at)) = self.images.get(&key).filter(|(old, _, _)| *old == r) {
             let _ = old;
             return Ok(Some((image.clone(), *at)));
@@ -395,11 +381,14 @@ impl Cache {
         if p.ink.is_zero_area() {
             return Ok(None);
         }
+        // Rasterize the fractional pen position here so settled text can be
+        // composited at integer device coordinates without softening its coverage.
+        let dx = f64::from(phase) * 0.25;
         let at = [
-            (p.ink.x0 * scale).floor() - 1.,
+            (p.ink.x0 * scale + dx).floor() - 1.,
             (p.ink.y0 * scale).floor() - 1.,
         ];
-        let width = ((p.ink.x1 * scale).ceil() - at[0] + 1.).max(1.) as u32;
+        let width = ((p.ink.x1 * scale + dx).ceil() - at[0] + 1.).max(1.) as u32;
         let height = ((p.ink.y1 * scale).ceil() - at[1] + 1.).max(1.) as u32;
         let bytes = u64::from(width) * u64::from(height) * 4;
         if bytes > 32 * 1024 * 1024 || width > 8192 || height > 8192 {
@@ -409,7 +398,7 @@ impl Cache {
         self.canvas.set_height(height);
         font(&self.ctx, &r)?;
         self.ctx
-            .set_transform(scale, 0., 0., scale, -at[0], -at[1])
+            .set_transform(scale, 0., 0., scale, dx - at[0], -at[1])
             .map_err(|_| error("invalid Canvas text transform"))?;
         self.ctx.set_text_baseline("alphabetic");
         self.ctx.set_fill_style_str(&format!(
@@ -420,8 +409,9 @@ impl Cache {
             f64::from(r.color[3]) / 255.
         ));
         for line in &p.lines {
+            let baseline = (f64::from(line.y) * scale).round() / scale;
             self.ctx
-                .fill_text(&line.draw, f64::from(line.x), f64::from(line.y))
+                .fill_text(&line.draw, f64::from(line.x), baseline)
                 .map_err(|_| error("Canvas text rasterization failed"))?;
         }
         let data = self
@@ -430,13 +420,6 @@ impl Cache {
             .map_err(|_| error("Canvas text readback failed"))?
             .data()
             .0;
-        while self.bytes + bytes as usize > 32 * 1024 * 1024 || self.images.len() >= 256 {
-            if let Some((_, (_, old, _))) = self.images.pop_lru() {
-                self.bytes -= (old.width * old.height * 4) as usize;
-            } else {
-                break;
-            }
-        }
         let image = ImageData {
             data: Blob::new(Arc::new(data)),
             format: ImageFormat::Rgba8,
@@ -444,10 +427,12 @@ impl Cache {
             width,
             height,
         };
-        if let Some((_, old, _)) = self.images.put(key, (r, image.clone(), at)) {
-            self.bytes -= (old.width * old.height * 4) as usize;
-        }
-        self.bytes += bytes as usize;
+        self.images.put(
+            key,
+            (r, image.clone(), at),
+            bytes as usize,
+            32 * 1024 * 1024,
+        );
         Ok(Some((image, at)))
     }
 }
@@ -473,8 +458,6 @@ impl ParagraphEngine for Engine {
         let mut c = self.0.borrow_mut();
         c.paragraphs.clear();
         c.images.clear();
-        c.bytes = 0;
-        c.paragraph_bytes = 0;
     }
 }
 impl Renderer {
@@ -488,6 +471,7 @@ impl Renderer {
             text.set_paragraph_engine(Box::new(Engine(
                 self.web_paragraphs.as_ref().unwrap().clone(),
             )));
+            self.install_positioned_ink_measurer(text);
         }
         Ok(())
     }
@@ -495,6 +479,7 @@ impl Renderer {
         &mut self,
         r: Arc<ParagraphRequest>,
         scale: f64,
+        phase: u8,
     ) -> Result<Option<(ImageData, [f64; 2])>> {
         if self.web_paragraphs.is_none() {
             self.web_paragraphs = Some(Rc::new(RefCell::new(
@@ -505,7 +490,7 @@ impl Renderer {
             .as_ref()
             .unwrap()
             .borrow_mut()
-            .image(r, scale)
+            .image(r, scale, phase)
             .map_err(|source| Error::Paragraph { source })
     }
 }

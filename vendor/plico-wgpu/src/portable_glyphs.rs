@@ -2,64 +2,72 @@
 //!
 //! Parley already selected the exact font, glyph IDs and positions. Native
 //! paragraph APIs cannot reconstruct that run without reshaping it, so the
-//! non-Linux desktop backends raster the retained run directly from its font
+//! non-Linux backends raster the retained run directly from its font
 //! bytes. This is also independent of fonts installed on the host machine.
 
+use crate::byte_lru::ByteLru;
+use crate::glyph_raster::{
+    MAX_RASTER_BYTES, Raster, RasterKey, integer_origin, position_glyphs, translated_bounds,
+    unsupported,
+};
 use crate::{Error, Result};
 use kurbo::Rect;
-use peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
+use peniko::ImageData;
 use plico_renderer::{Glyph, PaintCommand};
-use std::{
-    hash::{Hash, Hasher},
-    num::NonZeroUsize,
-    sync::Arc,
-};
+use std::borrow::Cow;
 use swash::{
     FontRef,
     scale::{Render, ScaleContext, Source, StrikeWith, image::Content},
     zeno::{Format, Transform, Vector},
 };
 
-#[derive(Clone, PartialEq)]
-struct Key {
-    font: u64,
-    index: u32,
-    size: f32,
-    coordinates: Vec<i16>,
-    glyph_transform: [f32; 6],
-    embolden: f32,
-    hint: bool,
-    color: [f32; 4],
-    glyphs: Vec<Glyph>,
-}
+#[cfg(any(
+    test,
+    all(
+        feature = "system-text",
+        any(target_os = "macos", target_os = "windows")
+    ),
+    all(feature = "web", target_arch = "wasm32"),
+))]
+#[path = "portable_glyphs/ink.rs"]
+mod ink;
+#[cfg(test)]
+#[path = "portable_glyphs/tests.rs"]
+mod tests;
 
-struct Raster {
-    key: Key,
-    image: ImageData,
-    origin: [i32; 2],
-    bytes: usize,
-}
+type Key<'a> = RasterKey<'a, f32, f32, Glyph>;
 
 pub(crate) struct GlyphCache {
     context: ScaleContext,
-    rasters: lru::LruCache<u64, Raster>,
-    pixel_bytes: usize,
+    rasters: ByteLru<u64, Raster<Key<'static>>>,
+    glyph_scratch: Vec<Glyph>,
+    #[cfg(any(
+        test,
+        all(
+            feature = "system-text",
+            any(target_os = "macos", target_os = "windows")
+        ),
+        all(feature = "web", target_arch = "wasm32"),
+    ))]
+    ink: ink::InkCache,
 }
 
 impl Default for GlyphCache {
     fn default() -> Self {
         Self {
             context: ScaleContext::new(),
-            rasters: lru::LruCache::new(NonZeroUsize::new(256).unwrap()),
-            pixel_bytes: 0,
+            rasters: ByteLru::sparse(crate::POSITIONED_GLYPH_RASTERS),
+            glyph_scratch: Vec::new(),
+            #[cfg(any(
+                test,
+                all(
+                    feature = "system-text",
+                    any(target_os = "macos", target_os = "windows")
+                ),
+                all(feature = "web", target_arch = "wasm32"),
+            ))]
+            ink: ink::InkCache::default(),
         }
-    }
-}
-
-fn unsupported(reason: &str) -> Error {
-    Error::Unsupported {
-        command: 0,
-        reason: reason.into(),
     }
 }
 
@@ -77,11 +85,28 @@ fn over(dst: &mut [u8], src: [u8; 4]) {
 }
 
 impl GlyphCache {
-    pub fn stats(&self) -> (usize, usize, usize, usize) {
-        (0, 0, self.rasters.len(), self.pixel_bytes)
+    #[cfg(any(
+        test,
+        all(
+            feature = "system-text",
+            any(target_os = "macos", target_os = "windows")
+        ),
+        all(feature = "web", target_arch = "wasm32"),
+    ))]
+    pub(crate) fn measure_ink(&mut self, command: &PaintCommand) -> Option<Rect> {
+        self.ink.measure(&mut self.context, command)
     }
 
-    pub fn raster(&mut self, command: &PaintCommand) -> Result<Option<(ImageData, Rect)>> {
+    pub fn stats(&self) -> (usize, usize, usize, usize) {
+        let (rasters, pixel_bytes) = self.rasters.stats();
+        (0, 0, rasters, pixel_bytes)
+    }
+
+    pub fn raster(
+        &mut self,
+        command: &PaintCommand,
+        clip: Rect,
+    ) -> Result<Option<(Option<ImageData>, Rect)>> {
         let PaintCommand::GlyphRun {
             font,
             font_size,
@@ -119,7 +144,7 @@ impl GlyphCache {
             return Err(unsupported("non-solid positioned glyph brush"));
         };
         let [a, b, c, d, x, y] = transform.as_coeffs();
-        let scale = a.hypot(b);
+        let scale = crate::glyph_transform::glyph_scale(a, b);
         if ![a, b, c, d, x, y, scale, *brush_alpha as f64]
             .iter()
             .all(|value| value.is_finite())
@@ -137,68 +162,50 @@ impl GlyphCache {
                 reason: "invalid positioned glyph transform or alpha".into(),
             });
         }
-        let shift = [x.floor(), y.floor()];
-        let residual = kurbo::Affine::new([a / scale, b / scale, c / scale, d / scale, 0., 0.])
-            * glyph_transform.unwrap_or(kurbo::Affine::IDENTITY);
-        let [ra, rb, rc, rd, re, rf] = residual.as_coeffs();
-        let color = {
-            let mut value = color.components;
-            value[3] *= *brush_alpha;
-            value
-        };
+        let shift = integer_origin([a, b, c, d, x, y], glyphs.first());
+        let [ra, rb, rc, rd, re, rf] = crate::glyph_transform::normalized_glyph_transform(
+            [a, b, c, d],
+            scale,
+            *glyph_transform,
+        );
+        let mut color = color.components;
+        color[3] *= brush_alpha;
+        position_glyphs(
+            &mut self.glyph_scratch,
+            glyphs,
+            [a, b, c, d, x, y],
+            shift,
+            |id, x, y| Glyph {
+                id,
+                x: x as f32,
+                y: y as f32,
+            },
+        );
         let key = Key {
             font: font.data.id(),
             index: font.index,
             size: *font_size * scale as f32,
-            coordinates: normalized_coords.to_vec(),
+            coordinates: Cow::Borrowed(normalized_coords),
             glyph_transform: [
                 ra as f32, rb as f32, rc as f32, rd as f32, re as f32, rf as f32,
             ],
             embolden: ((embolden.x + embolden.y) * 0.5 * scale) as f32,
             hint: *hint,
             color,
-            glyphs: glyphs
-                .iter()
-                .map(|glyph| Glyph {
-                    id: glyph.id,
-                    x: (a * f64::from(glyph.x) + c * f64::from(glyph.y) + x - shift[0]) as f32,
-                    y: (b * f64::from(glyph.x) + d * f64::from(glyph.y) + y - shift[1]) as f32,
-                })
-                .collect(),
+            glyphs: Cow::Borrowed(&self.glyph_scratch),
         };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        key.font.hash(&mut hasher);
-        key.index.hash(&mut hasher);
-        key.size.to_bits().hash(&mut hasher);
-        key.coordinates.hash(&mut hasher);
-        key.hint.hash(&mut hasher);
-        for value in key.glyph_transform.into_iter().chain([key.embolden]) {
-            value.to_bits().hash(&mut hasher);
-        }
-        for value in key.color {
-            value.to_bits().hash(&mut hasher);
-        }
-        for glyph in &key.glyphs {
-            glyph.id.hash(&mut hasher);
-            glyph.x.to_bits().hash(&mut hasher);
-            glyph.y.to_bits().hash(&mut hasher);
-        }
-        let id = hasher.finish();
-        let bounds = |origin: [i32; 2], image: &ImageData| {
-            Rect::new(
-                shift[0] + f64::from(origin[0]),
-                shift[1] + f64::from(origin[1]),
-                shift[0] + f64::from(origin[0]) + f64::from(image.width),
-                shift[1] + f64::from(origin[1]) + f64::from(image.height),
-            )
-        };
+        let id = key.cache_id(
+            key.size.to_bits(),
+            key.glyph_transform
+                .into_iter()
+                .chain([key.embolden])
+                .map(f32::to_bits),
+            |glyph| (glyph.id, glyph.x.to_bits(), glyph.y.to_bits()),
+        );
         if let Some(raster) = self.rasters.get(&id)
             && raster.key == key
         {
-            return Ok(Some((
-                raster.image.clone(),
-                bounds(raster.origin, &raster.image),
-            )));
+            return Ok(Some(raster.clipped_image(shift, clip)));
         }
 
         let font_ref = FontRef::from_index(font.data.as_ref(), font.index as usize)
@@ -225,7 +232,7 @@ impl GlyphCache {
         ];
         let mut rendered = Vec::with_capacity(key.glyphs.len());
         let mut bounds_i = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-        for glyph in &key.glyphs {
+        for glyph in key.glyphs.iter() {
             let base_x = glyph.x.floor() as i32;
             let base_y = glyph.y.floor() as i32;
             let mut render = Render::new(&sources);
@@ -253,10 +260,15 @@ impl GlyphCache {
         let width = (bounds_i[2] - bounds_i[0]) as u32;
         let height = (bounds_i[3] - bounds_i[1]) as u32;
         let bytes = width as usize * height as usize * 4;
-        if width > 16_384 || height > 16_384 || bytes > 64 * 1024 * 1024 {
+        if width > 16_384 || height > 16_384 || bytes > MAX_RASTER_BYTES {
             return Err(Error::InvalidInput {
                 reason: "positioned glyph raster exceeds 64 MiB".into(),
             });
+        }
+        let origin = [bounds_i[0], bounds_i[1]];
+        let ink = translated_bounds(shift, origin, [width, height]);
+        if ink.intersect(clip).is_zero_area() {
+            return Ok(Some((None, ink)));
         }
         let mut rgba = vec![0_u8; bytes];
         for (image, left, top) in rendered {
@@ -293,37 +305,9 @@ impl GlyphCache {
                 }
             }
         }
-        let image = ImageData {
-            data: Blob::new(Arc::new(rgba)),
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-            width,
-            height,
-        };
-        while self.pixel_bytes + bytes > 64 * 1024 * 1024
-            || self.rasters.len() == self.rasters.cap().get()
-        {
-            let Some((_, old)) = self.rasters.pop_lru() else {
-                break;
-            };
-            self.pixel_bytes -= old.bytes;
-        }
-        let origin = [bounds_i[0], bounds_i[1]];
-        let rect = bounds(origin, &image);
-        if bytes <= 64 * 1024 * 1024 {
-            if let Some(old) = self.rasters.put(
-                id,
-                Raster {
-                    key,
-                    image: image.clone(),
-                    origin,
-                    bytes,
-                },
-            ) {
-                self.pixel_bytes -= old.bytes;
-            }
-            self.pixel_bytes += bytes;
-        }
-        Ok(Some((image, rect)))
+        let raster = Raster::new(key.into_owned(), origin, [width, height], rgba);
+        let image = raster.image.clone();
+        self.rasters.put(id, raster, bytes, MAX_RASTER_BYTES);
+        Ok(Some((Some(image), ink)))
     }
 }

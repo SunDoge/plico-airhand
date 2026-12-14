@@ -10,7 +10,7 @@
 - Host：复用 Airhand 的原生平台采集、硬件编码和 OpenH264 回退、音频链路及键鼠注入
 - 直接复用 `airhand-link` 的 QUIC 信令、配对与端到端加密会话
 - 远程终端：输入控制码后选择「终端」，或点击「我的设备」卡片上的终端图标。连接通过 Airhand 的配对和端到端认证建立。支持 ANSI 输出、交互输入、滚动、复制粘贴、尺寸同步和短线重连。关闭终端标签会结束远端 shell。被控端可在共享 Airhand 配置中设置 `remote_terminal = false` 禁用终端。
-- Controller：接收 Airhand 原生媒体包并显示真实远程桌面；Linux 默认走 GStreamer 逐包解码，保留 FFmpeg/OpenH264 回退。H.264/H.265 的 libmpv 外部纹理路径可通过实验性的 `gpu-video` feature 开启。Windows 对 H.265/AV1 使用系统 Media Foundation 硬件 MFT；macOS 对 H.265/AV1 使用硬件 VideoToolbox。只有系统明确支持且能建立对应解码路径的格式才参与能力协商
+- Controller：接收 Airhand 原生媒体包并显示真实远程桌面；Linux 默认走 GStreamer 逐包解码，H.264 保留 OpenH264 兜底。H.264/H.265 的 libmpv 外部纹理路径可通过实验性的 `gpu-video` feature 开启。Windows 对 H.265/AV1 使用系统 Media Foundation 硬件 MFT；macOS 对 H.265/AV1 使用硬件 VideoToolbox。只有系统明确支持且能建立对应解码路径的格式才参与能力协商
 - 远程画面等比缩放、实时分辨率 / FPS / 码率 / RTT / 直连状态，并显示实际编码器名称及软件/硬件编码类型；连接状态可打开与 Tauri 版同等信息的说明，解释直连/中转路径、自动选路和端到端加密安全码的核验方法；窄窗口优先保留会话标签和操控按钮；画质、快捷键、显示器、会话切换、连接安全和中转详情面板均可按 `Esc` 关闭，关闭按键不会误发给远端
 - 鼠标移动与按键、滚轮、W3C 物理键码回传；高精度触控板的小数滚动量会像 Tauri 版一样累计后发送，慢速双指滚动不再被逐帧取整丢失；Plico Shell 的逻辑后退/前进事件会还原为远端鼠标侧键，不再被空物理键码过滤
 - 6 位控制码、首次连接配对码，以及与 Tauri 版一致的省流、均衡、流畅、高清、原画五档预设；空闲连接页会直接说明怎样从远端 Windows 托盘或 macOS 菜单栏找到控制码，需要配对时显示明确字段名和取码位置，中转异常时说明正在自动重试、无需反复点击连接；手动输入控制码始终使用表单选择的画质（已保存设备仍恢复自己的声音、剪贴板等开关），只有点击“我的设备”连接时才用该设备保存的画质覆盖草稿
@@ -48,7 +48,7 @@
 - 已连接时仍可从标题栏进入设置；控制端设置提供“切换为被控端”入口和常用多标签快捷键速查，包括 `Ctrl+1…9` 按位置跳转且 9 始终选择最后一个标签；`Ctrl+0` 不会被误识别，不必依赖系统托盘完成模式切换
 - Controller 多会话标签与实时网格总览：标签和网格项分别标出在线、连接、审批、等待上线、重连和中断，避免后台失败会话看起来仍在线；标签的辅助功能名称同时读出设备名、控制码和本地化状态，各关闭按钮明确读出将断开的目标，新建与重开按钮包含对应快捷键，不再只有无法区分的符号；所有标签复用一条中转服务器连接，各自保持真实远程会话、画面解码和断线恢复；不可见标签自动降到 5 fps，重新显示时恢复用户画质并请求关键帧，网格中的所有会话则保持完整帧率；总览与 Tauri 一样作为会话标签之前的固定首项并显示设备数，提供每台设备的独立进入/断开操作和“添加设备”卡片，三类操作均为可用键盘聚焦和辅助功能调用的原生按钮，焦点所在卡片显示边框；断开后只剩一台时继续保留总览标签及其快捷键顺序，离开总览后才按单会话规则隐藏，最后一台关闭后回到新连接；只有当前单会话播放声音和使用麦克风，误关后可重新打开，当前已有新连接草稿时会原位转换而不是额外留下草稿；标签超过窗口容量时按实际宽度分页，当前标签始终可见，左右导航可进入隐藏标签；与 Tauri 一样只保留一个固定在最右侧的“新连接”草稿，空白、已输入部分控制码、首次连接中或首次失败的草稿都不可参与排序，重复新建会切回它而不会堆出标签，作为唯一标签时关闭按钮、中键和 `Ctrl+W` 均不会清空草稿；若输入或点击的设备已经有真实会话标签，会丢弃草稿并直接切回已有标签，失败标签在原位重连，不会建立重复会话或把草稿记进“最近关闭”；首次连接失败但还没有远端工作区时仍按草稿处理，从“我的设备”重试会恢复该设备保存的画质和开关；关闭最后一个真实会话会彻底清除上一台设备的画质、声音、剪贴板、恢复身份和鼠标锁提示，新建或关闭当前标签时也会按 Tauri 行为退出沉浸全屏；标签像 Tauri 一样在主键按下时立即切换，拖动非当前标签不会等到松开才反馈，并在发生排序后吞掉释放点击；支持中键关闭、鼠标拖动、标签栏箭头与 `Ctrl+Shift+PageUp/PageDown` 左右排序，以及 `Ctrl+T`、`Ctrl+Shift+T`、`Ctrl+W`、`Ctrl+Tab` / `Ctrl+PageUp` / `Ctrl+PageDown`、`Ctrl+1…9`；在线远程画面独占键盘，非交互的设备总览仍可使用这些标签快捷键
 
-Windows 发布机安装 NSIS 后，可生成 per-machine 安装包：
+Windows 发布机按下文安装 mise、Anvix 和构建依赖后，再安装 NSIS，即可生成 per-machine 安装包：
 
 ```powershell
 .\packaging\windows\build-installer.ps1
@@ -57,7 +57,7 @@ Windows 发布机安装 NSIS 后，可生成 per-machine 安装包：
 脚本会构建 MSVC release 可执行文件并输出到 `dist\windows`。安装器原地升级前会停止服务并等待旧进程退出，安装后注册 SYSTEM 服务；卸载时移除服务、开机启动项、配置文件和开始菜单入口。
 - plico 确定性离屏预览，便于无桌面环境下做视觉回归
 
-控制端尊重用户保存的编码选择；只有本机无法解码或对方无法编码时，才按 AV1、H.265、H.264 的能力顺序回退。Linux 将每个视频访问单元通过 `appsrc` 送入 GStreamer，并从 `appsink` 读取 RGBA。AV1 和 HEVC 优先尝试 VA-API 或 NVDEC，H.264 优先使用低延迟的 GStreamer libav 解码器。硬件插件失败时先尝试 GStreamer 软件解码，必要时回退 FFmpeg/OpenH264。当前 RGBA 路径需要上传到 wgpu。Windows 会枚举并实际配置 `MFT_ENUM_FLAG_HARDWARE` 解码器，以异步 NeedInput/HaveOutput 事件驱动 H.265/AV1 解码，把系统内存 NV12 转成渲染器使用的 RGBA；缺少系统编解码扩展、硬件 MFT 无法激活或类型协商失败时不会对远端声明该格式。macOS 先用 `VTIsHardwareDecodeSupported` 判断 HEVC/AV1 硬解能力：HEVC 收到 VPS/SPS/PPS 后把 Annex-B NAL 转成 CoreMedia 样本；AV1 从 low-overhead temporal unit 解析 Sequence Header、生成 AOM `av1C` 配置记录并把完整 OBU 样本交给 VideoToolbox。两者均使用硬件专用会话并输出 RGBA，不支持的机器不会声明相应格式。Windows 与 macOS 路径仍需对应真机码流烟测。本地“适应/100%”不会改写用户保存的画质：适应模式只对本次会话临时采用更严格的显示区域上限，100% 模式解除该临时上限。
+控制端尊重用户保存的编码选择；只有本机无法解码或对方无法编码时，才按 AV1、H.265、H.264 的能力顺序回退。Linux 将每个视频访问单元通过 `appsrc` 送入 GStreamer，并从 `appsink` 读取 RGBA。AV1 和 HEVC 优先尝试 VA-API 或 NVDEC，H.264 优先使用低延迟的 GStreamer libav 解码器。硬件插件失败时先尝试 GStreamer 软件解码，必要时协商回退到 H.264，由 OpenH264 兜底。当前 RGBA 路径需要上传到 wgpu。Windows 会枚举并实际配置 `MFT_ENUM_FLAG_HARDWARE` 解码器，以异步 NeedInput/HaveOutput 事件驱动 H.265/AV1 解码，把系统内存 NV12 转成渲染器使用的 RGBA；缺少系统编解码扩展、硬件 MFT 无法激活或类型协商失败时不会对远端声明该格式。macOS 先用 `VTIsHardwareDecodeSupported` 判断 HEVC/AV1 硬解能力：HEVC 收到 VPS/SPS/PPS 后把 Annex-B NAL 转成 CoreMedia 样本；AV1 从 low-overhead temporal unit 解析 Sequence Header、生成 AOM `av1C` 配置记录并把完整 OBU 样本交给 VideoToolbox。两者均使用硬件专用会话并输出 RGBA，不支持的机器不会声明相应格式。Windows 与 macOS 路径仍需对应真机码流烟测。本地“适应/100%”不会改写用户保存的画质：适应模式只对本次会话临时采用更严格的显示区域上限，100% 模式解除该临时上限。
 
 麦克风功能与 Tauri 版使用同一协议。控制端会根据远端报告的虚拟麦克风能力显示开关和驱动状态。
 
@@ -67,13 +67,36 @@ Plico 的窗口句柄扩展现已用于隐藏系统光标，远端光标由渲�
 
 ## 运行
 
+安装 Git、Rust 和 [mise](https://mise.jdx.dev/) 后，在仓库根目录执行：
+
 ```bash
-cargo run --locked
+mise trust
+mise install github:SunDoge/anvix
+mise exec -- anvix run --debug :plico-airhand
 ```
 
-首次构建会下载固定提交 `96a690b9` 的 plico 源码与 Rust 依赖。
-本项目用路径依赖读取同级目录的 `../airhand`，请使用含有 `native_frontend` 和 Wayland 重连修复的 Airhand v0.4.3 开发分支（本地 `feat/wayland-v10`）。中继和远端客户端须使用兼容的 v10 协议。
-Linux 构建需要 PipeWire、GStreamer 与 FFmpeg 开发文件。Debian/Ubuntu 可安装 `libpipewire-0.3-dev libspa-0.2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libavcodec-dev libavutil-dev libswscale-dev pkg-config libclang-dev`。实验性的 `cargo run --locked --features gpu-video` 还需要 `libmpv-dev`，并会自动选择 OpenGL 后端。
+首次构建会下载 Plico `v0.9.0`（锁定提交 `6255fb15`）的源码与 Rust 依赖。项目保留两个本地补丁，`vendor/plico-wgpu` 在创建 GLES 实例时传入窗口显示句柄，`vendor/plico-video` 在 0.9 的 mpv 后端上增加有界实时码流输入。
+
+### Airhand 依赖
+
+激活 mise 后可直接执行以下命令。Anvix 默认构建 release 版本，日常开发用 `--debug`。
+
+```bash
+anvix build --debug :plico-airhand
+anvix test --debug
+anvix run --debug :plico-airhand -- --background
+anvix build --release :plico-airhand
+```
+
+`BUILD.ts` 的 `cargo_binary` 和 `cargo_test` 均启用 `--locked`，并依赖 `:airhand`。Anvix 按 `WORKSPACE.ts` 中的提交从 [官方 Airhand](https://github.com/sqlpxc/airhand) 拉取源码，应用 `patches/airhand-native-frontend.patch`，再将 `.anvix/airhand` 指向对应快照。无需单独拉取依赖或维护 fork。
+
+单独使用 Cargo 或 rust-analyzer 前，可执行 `anvix build :airhand` 准备路径依赖。切换分支或修改补丁后重新执行该命令，或直接用 Anvix 构建。请在 `patches/` 中维护改动。
+
+升级 Airhand 时，修改 `WORKSPACE.ts` 中的完整提交哈希，按需调整补丁，再执行 `anvix build --debug :plico-airhand` 和 `anvix test --debug`。一并提交补丁和有变化的锁文件。中继和远端客户端须使用兼容的 Airhand 协议版本。
+
+### 系统依赖
+
+Linux 构建需要 PipeWire 和 GStreamer 开发文件。Debian/Ubuntu 可安装 `libpipewire-0.3-dev libspa-0.2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev pkg-config libclang-dev`。实验性的 `cargo run --locked --features gpu-video` 还需要 `libmpv-dev`，并会自动选择 OpenGL 后端。
 Linux 运行时可安装 `gstreamer1.0-plugins-base gstreamer1.0-plugins-bad gstreamer1.0-libav`，以提供视频转换、码流解析与 VA-API/libav 解码插件。
 Linux Controller 只会在真实 GPU 适配器上启用 libmpv 外部纹理路径。Xvfb 常见的 llvmpipe/softpipe/lavapipe 等软件光栅器会自动回退 CPU 解码，避免建立表面后只显示黑屏；`PLICO_VIDEO_ALLOW_SOFTWARE_GPU=1` 仅用于开发诊断，不建议日常运行。
 默认使用官方中继地址和证书指纹。也可以改用支持 v10 的自建服务器：
@@ -81,7 +104,7 @@ Linux Controller 只会在真实 GPU 适配器上启用 libmpv 外部纹理路�
 ```bash
 AIRHAND_SERVER=relay.example.com:4433 \
 AIRHAND_SERVER_FP=<服务器证书指纹> \
-cargo run
+anvix run --debug :plico-airhand
 ```
 
 上面的环境变量是构建时默认值（与 Tauri 版一致）。日常切换服务器可编辑设置页显示的 `config.toml` 中的 `server` 和 `server_fp`，重启后 Host 与 Controller 会一起使用新配置。
@@ -93,59 +116,59 @@ Linux 可在“设置与关于”中开启登录时自动启动。Airhand 会创
 也可以手动使用同样的后台启动方式：
 
 ```bash
-cargo run -- --background
+anvix run --debug :plico-airhand -- --background
 ```
 
 自动化或演示时可在启动后直接连接：
 
 ```bash
-AIRHAND_CONNECT_CODE=608820 AIRHAND_PAIRING=469971 cargo run
+AIRHAND_CONNECT_CODE=608820 AIRHAND_PAIRING=469971 anvix run --debug :plico-airhand
 ```
 
 ## 生成预览
 
 ```bash
-cargo run -- reports/airhand.png
-cargo run -- reports/airhand-home-controller-devices-wide-light.png
-cargo run -- reports/airhand-copy-feedback.png
-cargo run -- reports/airhand-pairing-locked-compact-english.png
-cargo run -- reports/airhand-controller.png
-cargo run -- reports/airhand-controller-compact-english.png
-cargo run -- reports/airhand-controller-devices.png
-cargo run -- reports/airhand-controller-devices-editing.png
-cargo run -- reports/airhand-controller-pairing.png
-cargo run -- reports/airhand-controller-pairing-compact-english.png
-cargo run -- reports/airhand-controller-offline.png
-cargo run -- reports/airhand-controller-server-error.png
-cargo run -- reports/airhand-controller-server-error-compact-english.png
-cargo run -- reports/airhand-connected-app-menu-compact-english.png
-cargo run -- reports/airhand-app-menu-long-content-compact.png
-cargo run -- reports/airhand-connected-app-menu-long-content-compact-english.png
-cargo run -- reports/airhand-settings.png
-cargo run -- reports/airhand-settings-compact.png
-cargo run -- reports/airhand-settings-connected.png
-cargo run -- reports/airhand-settings-connected-compact-english.png
-cargo run -- reports/airhand-connected.png
-cargo run -- reports/airhand-connected-connection-info-wide-english.png
-cargo run -- reports/airhand-connected-fullscreen.png
-cargo run -- reports/airhand-connected-fullscreen-quality.png
-cargo run -- reports/airhand-connected-fullscreen-session-failed.png
-cargo run -- reports/airhand-connected-sync-compact.png
-cargo run -- reports/airhand-connected-sync-compact-english.png
-cargo run -- reports/airhand-fullscreen-switcher-preview-compact.png
-cargo run -- reports/airhand-fullscreen-switcher-preview-compact-english.png
-cargo run -- reports/airhand-connected-shortcuts.png
-cargo run -- reports/airhand-connected-shortcuts-compact.png
-cargo run -- reports/airhand-connected-clipboard-menu-compact.png
-cargo run -- reports/airhand-connected-audio-menu-compact-english.png
-cargo run -- reports/airhand-connected-mic-menu.png
-cargo run -- reports/airhand-connected-quality-enhance-compact.png
-cargo run -- reports/airhand-connected-confirm-host-compact.png
-cargo run -- reports/airhand-connected-reconnecting-compact.png
-cargo run -- reports/airhand-connected-approving-compact-english.png
-cargo run -- reports/airhand-connected-session-failed-pairing-compact-english.png
-cargo run -- reports/airhand-connected-session-failed-retried-compact-english.png
-cargo run -- reports/airhand-enhance-surface-high.png
+anvix run --debug :plico-airhand -- reports/airhand.png
+anvix run --debug :plico-airhand -- reports/airhand-home-controller-devices-wide-light.png
+anvix run --debug :plico-airhand -- reports/airhand-copy-feedback.png
+anvix run --debug :plico-airhand -- reports/airhand-pairing-locked-compact-english.png
+anvix run --debug :plico-airhand -- reports/airhand-controller.png
+anvix run --debug :plico-airhand -- reports/airhand-controller-compact-english.png
+anvix run --debug :plico-airhand -- reports/airhand-controller-devices.png
+anvix run --debug :plico-airhand -- reports/airhand-controller-devices-editing.png
+anvix run --debug :plico-airhand -- reports/airhand-controller-pairing.png
+anvix run --debug :plico-airhand -- reports/airhand-controller-pairing-compact-english.png
+anvix run --debug :plico-airhand -- reports/airhand-controller-offline.png
+anvix run --debug :plico-airhand -- reports/airhand-controller-server-error.png
+anvix run --debug :plico-airhand -- reports/airhand-controller-server-error-compact-english.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-app-menu-compact-english.png
+anvix run --debug :plico-airhand -- reports/airhand-app-menu-long-content-compact.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-app-menu-long-content-compact-english.png
+anvix run --debug :plico-airhand -- reports/airhand-settings.png
+anvix run --debug :plico-airhand -- reports/airhand-settings-compact.png
+anvix run --debug :plico-airhand -- reports/airhand-settings-connected.png
+anvix run --debug :plico-airhand -- reports/airhand-settings-connected-compact-english.png
+anvix run --debug :plico-airhand -- reports/airhand-connected.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-connection-info-wide-english.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-fullscreen.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-fullscreen-quality.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-fullscreen-session-failed.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-sync-compact.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-sync-compact-english.png
+anvix run --debug :plico-airhand -- reports/airhand-fullscreen-switcher-preview-compact.png
+anvix run --debug :plico-airhand -- reports/airhand-fullscreen-switcher-preview-compact-english.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-shortcuts.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-shortcuts-compact.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-clipboard-menu-compact.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-audio-menu-compact-english.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-mic-menu.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-quality-enhance-compact.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-confirm-host-compact.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-reconnecting-compact.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-approving-compact-english.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-session-failed-pairing-compact-english.png
+anvix run --debug :plico-airhand -- reports/airhand-connected-session-failed-retried-compact-english.png
+anvix run --debug :plico-airhand -- reports/airhand-enhance-surface-high.png
 ```
 
 默认渲染 Host；文件名还可包含 `copy-feedback`、`pairing-locked`、`controller`、`devices`、`editing`、`pairing`、`offline`、`server-error`、`settings`、`connected`、`connection-info`、`fullscreen`、`reconnecting`、`session-failed`、`shortcuts`、`quality`、`enhance`、`confirm-host`、`wide`、`compact` 或 `english`，用于覆盖复制反馈、配对暂停、Controller、设备管理、首次连接恢复、已建立会话的连接安全说明、沉浸全屏/重连/失败状态、设置、会话、画质增强、模式切换确认、1280px 宽视图、720px 紧凑视图及英文界面。`enhance-surface-off` / `enhance-surface-high` 会让离屏渲染器实际执行关闭或高档 GPU shader，适合做像素对比。`reports/` 是本地生成目录，不进入版本控制。
@@ -153,9 +176,10 @@ cargo run -- reports/airhand-enhance-surface-high.png
 ## 验证
 
 ```bash
+anvix build :airhand
 cargo fmt -- --check
 cargo check
-cargo test
+anvix test --debug
 cargo clippy --all-targets -- -D warnings
 ```
 
@@ -172,7 +196,8 @@ WGPU_BACKEND=gl PLICO_VIDEO_ZERO_COPY=1 \
 原生 Wayland 测试会验证断开后能再次采集画面。请在真实 Wayland 会话中运行，并在系统弹窗出现时确认授权：
 
 ```bash
-cd ../airhand/client/src-tauri
+anvix build :airhand
+cd .anvix/airhand/client/src-tauri
 cargo test --lib wayland_portal_capture -- --ignored --nocapture
 ```
 

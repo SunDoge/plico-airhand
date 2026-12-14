@@ -103,6 +103,13 @@ impl<T: Send + 'static> Acquire<T> {
             self.shared.changed.notify_one();
         }
     }
+    #[cfg(all(
+        feature = "surface",
+        any(target_os = "macos", all(target_os = "linux", test))
+    ))]
+    pub fn is_fetching(&self) -> bool {
+        self.shared.state.lock().unwrap().fetching
+    }
     /// Whether a request would wait for a result, without starting work or arming a wake.
     #[cfg(test)]
     pub fn needs_result(&self) -> bool {

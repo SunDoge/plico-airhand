@@ -6,18 +6,27 @@ use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle, WindowHandle,
 };
 use std::sync::Arc;
+#[path = "window_gpu.rs"]
+mod gpu;
+pub use gpu::WindowDeviceFactory;
+use gpu::{LossWatch, WindowDevice, WindowGpuPool};
+use std::rc::Rc;
+#[cfg(target_os = "windows")]
+#[path = "windows_composition.rs"]
+mod windows_composition;
+#[cfg(target_os = "windows")]
+use windows_composition::Composition;
+#[cfg(target_os = "windows")]
+pub use windows_composition::WindowsUnderlay;
+
+#[cfg(feature = "window")]
 use winit::window::Window;
 // Partial redraw is the normal policy; retain an explicit full-redraw escape hatch.
 fn damage_enabled(value: Option<&str>) -> bool {
     !matches!(value, Some("0" | "false"))
 }
-// wgpu 30's Metal backend labels non-opaque CAMetalLayer as PostMultiplied,
-// although Core Animation consumes premultiplied pixels. Keep our existing
-// premultiplied output. Restrict this compatibility case to Metal:
-// https://github.com/gfx-rs/wgpu/issues/9896 (upstream fix: #9922).
 fn surface_alpha_mode(
     transparent: bool,
-    backend: wgpu::Backend,
     supported: &[wgpu::CompositeAlphaMode],
 ) -> Option<wgpu::CompositeAlphaMode> {
     use wgpu::CompositeAlphaMode as Alpha;
@@ -27,10 +36,25 @@ fn surface_alpha_mode(
     [Alpha::PreMultiplied, Alpha::Inherit]
         .into_iter()
         .find(|mode| supported.contains(mode))
-        .or_else(|| {
-            (backend == wgpu::Backend::Metal && supported.contains(&Alpha::PostMultiplied))
-                .then_some(Alpha::PostMultiplied)
-        })
+}
+
+#[cfg(any(all(target_os = "linux", feature = "window"), test))]
+fn paced_surface_present_mode(
+    wayland_clock: bool,
+    backend: wgpu::Backend,
+    supported: &[wgpu::PresentMode],
+) -> wgpu::PresentMode {
+    // The Wayland frame clock already paces submissions to the output. When
+    // the compositor is late, keep the latest frame without waiting on the
+    // UI thread for a FIFO swapchain slot during Vulkan presentation.
+    if wayland_clock
+        && backend == wgpu::Backend::Vulkan
+        && supported.contains(&wgpu::PresentMode::Mailbox)
+    {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
+    }
 }
 
 // Host maintenance uses a one-shot wake, never an idle polling loop.
@@ -39,14 +63,48 @@ fn surface_alpha_mode(
 struct IdleResources {
     deadline: Option<std::time::Instant>,
     #[cfg(any(target_os = "macos", test))]
+    last_used: Option<std::time::Instant>,
+    #[cfg(any(target_os = "macos", test))]
+    occluded: bool,
+    #[cfg(any(target_os = "macos", test))]
     trimmed: bool,
 }
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 impl IdleResources {
+    const VISIBLE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+    #[cfg(any(target_os = "macos", test))]
+    const OCCLUDED_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
     fn used(&mut self, now: std::time::Instant) {
-        self.deadline = Some(now + std::time::Duration::from_secs(2));
+        let delay = Self::VISIBLE_DELAY;
+        #[cfg(any(target_os = "macos", test))]
+        let delay = if self.occluded {
+            Self::OCCLUDED_DELAY
+        } else {
+            delay
+        };
+        self.deadline = Some(now + delay);
+        #[cfg(any(target_os = "macos", test))]
+        {
+            self.last_used = Some(now);
+        }
         // Offscreen captures also use GPU resources. They rearm cleanup but
         // do not restore the native swapchain: fit_surface owns that transition.
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn set_occluded(&mut self, occluded: bool, now: std::time::Instant) {
+        if self.occluded == occluded {
+            return;
+        }
+        self.occluded = occluded;
+        if let Some(deadline) = &mut self.deadline {
+            if occluded {
+                *deadline = (*deadline).min(now + Self::OCCLUDED_DELAY);
+            } else if let Some(last_used) = self.last_used {
+                *deadline = last_used + Self::VISIBLE_DELAY;
+            }
+        }
     }
     fn due(&self, now: std::time::Instant) -> bool {
         self.deadline.is_some_and(|deadline| deadline <= now)
@@ -60,7 +118,31 @@ impl IdleResources {
     }
 }
 
-struct SharedWindow(Arc<dyn Window>);
+/// Native surface ownership and notifications used during presentation.
+pub trait SurfaceHost: HasDisplayHandle + HasWindowHandle + Send + Sync {
+    fn surface_size(&self) -> dpi::PhysicalSize<u32>;
+    fn scale_factor(&self) -> f64;
+    fn show(&self);
+    fn pre_present_notify(&self);
+}
+
+#[cfg(feature = "window")]
+impl SurfaceHost for Arc<dyn Window> {
+    fn surface_size(&self) -> dpi::PhysicalSize<u32> {
+        self.as_ref().surface_size()
+    }
+    fn scale_factor(&self) -> f64 {
+        self.as_ref().scale_factor()
+    }
+    fn show(&self) {
+        self.set_visible(true);
+    }
+    fn pre_present_notify(&self) {
+        self.as_ref().pre_present_notify();
+    }
+}
+
+struct SharedWindow(Arc<dyn SurfaceHost>);
 impl std::fmt::Debug for SharedWindow {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("SharedWindow")
@@ -79,14 +161,21 @@ impl HasDisplayHandle for SharedWindow {
 /// Window renderer without its own event loop or application state.
 pub struct WgpuWindow {
     renderer: Renderer,
-    instance: wgpu::Instance,
     surface: Arc<wgpu::Surface<'static>>,
+    gpu_pool: Rc<WindowGpuPool>,
+    device: Rc<WindowDevice>,
+    loss_watch: Option<Arc<LossWatch>>,
+    transparent: bool,
+    #[cfg(target_os = "windows")]
+    composition: Option<Composition>,
     #[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
     surface_acquire: Option<crate::surface_acquire::Acquire<wgpu::CurrentSurfaceTexture>>,
     #[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
     surface_wake: Option<plico_renderer::WakeCallback>,
-    window: Arc<dyn Window>,
+    window: Arc<dyn SurfaceHost>,
     config: wgpu::SurfaceConfiguration,
+    #[cfg(all(target_os = "linux", feature = "window"))]
+    wayland_clock: bool,
     configured_size: [u32; 2],
     damage_enabled: bool,
     present_skipped: bool,
@@ -111,62 +200,94 @@ pub struct WgpuWindow {
     text_scale: Option<u64>,
 }
 impl WgpuWindow {
+    /// Use a custom device factory for windows opened by this event-loop scope.
+    /// The returned device must support the supplied surface.
+    pub fn with_device_factory<T>(
+        factory: std::rc::Rc<crate::WindowDeviceFactory>,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        WindowGpuPool::with_factory(factory, run)
+    }
+
+    #[cfg(feature = "window")]
     pub fn new(window: Arc<dyn Window>, transparent: bool) -> Result<Self> {
-        // wgpu 30 requires the compositor/display handle while enumerating a
-        // GLES adapter for presentation. Creating the instance without it
-        // works for offscreen probes but makes every GL window surface report
-        // that no compatible adapter exists.
-        let descriptor = crate::instance_descriptor()
-            .with_display_handle(Box::new(SharedWindow(window.clone())));
-        let instance = wgpu::Instance::new(descriptor);
-        let surface = instance
-            .create_surface(SharedWindow(window.clone()))
-            .map_err(|e| Error::Surface {
-                message: e.to_string(),
-            })?;
-        let surface = Arc::new(surface);
-        let renderer = pollster::block_on(Renderer::new_for_surface(&instance, &surface))?;
-        let caps = renderer.surface_capabilities(&surface);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| {
-                matches!(
-                    f,
-                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
-                )
-            })
-            .or_else(|| caps.formats.first().copied())
-            .ok_or_else(|| Error::Surface {
-                message: "no compatible surface formats".into(),
-            })?;
-        let alpha_mode = surface_alpha_mode(
+        Self::from_host(Arc::new(window), transparent)
+    }
+
+    /// Let the host pace FIFO rendering by the Wayland output refresh interval
+    /// while using compositor redraw events to gate continuous drawing.
+    #[cfg(all(target_os = "linux", feature = "window"))]
+    pub fn new_with_wayland_clock(window: Arc<dyn Window>, transparent: bool) -> Result<Self> {
+        Self::from_host_with_clock(Arc::new(window), transparent, true)
+    }
+
+    pub fn from_host(window: Arc<dyn SurfaceHost>, transparent: bool) -> Result<Self> {
+        Self::from_host_with_clock(window, transparent, false)
+    }
+
+    fn from_host_with_clock(
+        window: Arc<dyn SurfaceHost>,
+        transparent: bool,
+        enable_wayland_clock: bool,
+    ) -> Result<Self> {
+        let pool = WindowGpuPool::current(SharedWindow(window.clone()));
+        Self::from_host_in_pool(
+            window,
             transparent,
-            renderer.adapter_info().backend,
-            &caps.alpha_modes,
+            enable_wayland_clock,
+            pool,
         )
-        .ok_or_else(|| Error::Surface {
-            message: format!(
-                "premultiplied transparent window surface unavailable: backend {:?}, modes {:?}",
-                renderer.adapter_info().backend,
-                caps.alpha_modes,
-            ),
-        })?;
-        let size = window.surface_size();
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            color_space: wgpu::SurfaceColorSpace::Srgb,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
-            alpha_mode,
-            view_formats: vec![],
+    }
+
+    fn from_host_in_pool(
+        window: Arc<dyn SurfaceHost>,
+        transparent: bool,
+        _enable_wayland_clock: bool,
+        gpu_pool: Rc<WindowGpuPool>,
+    ) -> Result<Self> {
+        #[cfg(target_os = "windows")]
+        let composition = if transparent {
+            Composition::for_window(window.as_ref())?
+        } else {
+            None
         };
-        renderer.configure_surface(&surface, &config);
-        tracing::info!(adapter=?renderer.adapter_info(),?format,"Plico wgpu window renderer initialized");
+        let surface = {
+            let _span =
+                tracing::trace_span!(target: "plico::perf::startup", "startup.wgpu_surface")
+                    .entered();
+            Self::create_window_surface(
+                &gpu_pool.instance,
+                window.clone(),
+                #[cfg(target_os = "windows")]
+                composition.as_ref(),
+            )?
+        };
+        let surface = Arc::new(surface);
+        let (device, renderer) = gpu_pool.renderer_for(&surface)?;
+        #[cfg(all(target_os = "linux", feature = "window"))]
+        let wayland_clock = _enable_wayland_clock
+            && window
+                .display_handle()
+                .is_ok_and(|handle| matches!(handle.as_raw(), RawDisplayHandle::Wayland(_)));
+        #[cfg(not(all(target_os = "linux", feature = "window")))]
+        let wayland_clock = false;
+        let config = {
+            let _span = tracing::trace_span!(target: "plico::perf::startup", "startup.wgpu_surface_configure").entered();
+            let config = Self::surface_configuration(
+                &renderer,
+                &surface,
+                window.surface_size(),
+                transparent,
+                wayland_clock,
+            )?;
+            renderer.configure_surface(&surface, &config);
+            config
+        };
+        #[cfg(target_os = "windows")]
+        if let Some(composition) = &composition {
+            composition.commit()?;
+        }
+        tracing::info!(adapter=?renderer.adapter_info(),format=?config.format,present_mode=?config.present_mode,"Plico wgpu window renderer initialized");
         #[cfg(target_os = "macos")]
         let frame_pass = (renderer.adapter_info().backend == wgpu::Backend::Metal)
             .then(crate::macos_frame_pass::NativeFramePass::new)
@@ -177,8 +298,13 @@ impl WgpuWindow {
             .and_then(|_| crate::macos_transaction::NativeTransaction::new(&surface));
         Ok(Self {
             renderer,
-            instance,
             surface,
+            gpu_pool,
+            device,
+            loss_watch: None,
+            transparent,
+            #[cfg(target_os = "windows")]
+            composition,
             #[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
             surface_acquire: None,
             #[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
@@ -186,6 +312,8 @@ impl WgpuWindow {
             window,
             configured_size: [config.width, config.height],
             config,
+            #[cfg(all(target_os = "linux", feature = "window"))]
+            wayland_clock,
             damage_enabled: damage_enabled(std::env::var("PLICO_WGPU_DAMAGE").ok().as_deref()),
             present_skipped: false,
             acquire_pending: false,
@@ -206,9 +334,160 @@ impl WgpuWindow {
             text_scale: None,
         })
     }
+    fn surface_configuration(
+        renderer: &Renderer,
+        surface: &wgpu::Surface<'_>,
+        size: dpi::PhysicalSize<u32>,
+        transparent: bool,
+        _wayland_clock: bool,
+    ) -> Result<wgpu::SurfaceConfiguration> {
+        let caps = renderer.surface_capabilities(surface);
+        // A matching Vulkan drawable can receive the retained pixels as a
+        // texture copy, without sampling them in a second render pass.
+        let copy_present = cfg!(target_os = "linux")
+            && renderer.adapter_info().backend == wgpu::Backend::Vulkan
+            && caps.usages.contains(wgpu::TextureUsages::COPY_DST)
+            && caps.formats.contains(&wgpu::TextureFormat::Rgba8Unorm);
+        let format = if copy_present {
+            Some(wgpu::TextureFormat::Rgba8Unorm)
+        } else {
+            caps.formats
+                .iter()
+                .copied()
+                .find(|f| {
+                    matches!(
+                        f,
+                        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                    )
+                })
+                .or_else(|| caps.formats.first().copied())
+        }
+        .ok_or_else(|| Error::Surface {
+            message: "no compatible surface formats".into(),
+        })?;
+        let alpha_mode =
+            surface_alpha_mode(transparent, &caps.alpha_modes).ok_or_else(|| Error::Surface {
+                message: format!(
+                    "premultiplied transparent window surface unavailable: backend {:?}, modes {:?}",
+                    renderer.adapter_info().backend,
+                    caps.alpha_modes,
+                ),
+            })?;
+        #[cfg(all(target_os = "linux", feature = "window"))]
+        let present_mode = paced_surface_present_mode(
+            _wayland_clock,
+            renderer.adapter_info().backend,
+            &caps.present_modes,
+        );
+        #[cfg(not(all(target_os = "linux", feature = "window")))]
+        let present_mode = wgpu::PresentMode::Fifo;
+        Ok(wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | if copy_present {
+                    wgpu::TextureUsages::COPY_DST
+                } else {
+                    wgpu::TextureUsages::empty()
+                },
+            format,
+            color_space: wgpu::SurfaceColorSpace::Srgb,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: vec![],
+        })
+    }
+
+    /// Whether wgpu has reported loss of this window's current device.
+    pub fn device_lost(&self) -> bool {
+        !self.device.is_available()
+    }
+
+    /// Rebind the existing surface after a reported device loss. When this
+    /// returns true, publish the new GPU context and configure text before
+    /// constructing the next frame.
+    pub fn recover_device(&mut self) -> Result<bool> {
+        if !self.device_lost() {
+            return Ok(false);
+        }
+        #[cfg(all(target_os = "linux", feature = "window"))]
+        let wayland_clock = self.wayland_clock;
+        #[cfg(not(all(target_os = "linux", feature = "window")))]
+        let wayland_clock = false;
+        let (device, renderer) = self.gpu_pool.renderer_for(&self.surface)?;
+        let config = Self::surface_configuration(
+            &renderer,
+            &self.surface,
+            self.window.surface_size(),
+            self.transparent,
+            wayland_clock,
+        )?;
+
+        self.abandon_pending_frame();
+        #[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
+        {
+            // Drop any prefetched drawable before wgpu unconfigures the old device.
+            self.surface_acquire = None;
+        }
+        renderer.configure_recovered_surface(&self.surface, &config)?;
+        #[cfg(target_os = "windows")]
+        if let Some(composition) = &self.composition {
+            composition.commit()?;
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if renderer.adapter_info().backend == wgpu::Backend::Metal {
+                if let Some(tx) = &mut self.transaction {
+                    tx.replaced();
+                } else {
+                    self.frame_pass = crate::macos_frame_pass::NativeFramePass::new();
+                    self.transaction = self.frame_pass.as_ref().and_then(|_| {
+                        crate::macos_transaction::NativeTransaction::new(&self.surface)
+                    });
+                }
+            } else {
+                self.frame_pass = None;
+                self.transaction = None;
+            }
+        }
+        self.renderer = renderer;
+        self.device = device;
+        self.configured_size = [config.width, config.height];
+        self.config = config;
+        self.present_skipped = false;
+        self.acquire_pending = false;
+        self.retained_size = None;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.idle_resources = IdleResources {
+                #[cfg(any(target_os = "macos", test))]
+                occluded: self.idle_resources.occluded,
+                ..Default::default()
+            };
+        }
+        #[cfg(all(
+            any(target_os = "linux", target_os = "windows", target_os = "macos"),
+            feature = "system-text"
+        ))]
+        {
+            self.text_scale = None;
+        }
+        #[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
+        self.reset_surface_acquire();
+        if let Some(watch) = &self.loss_watch {
+            watch.take_signal();
+            self.device.watch_loss(watch);
+        }
+        Ok(true)
+    }
     /// Enable bounded background acquisition on macOS. The callback must only
     /// wake the event loop; it must never synchronously wait for the UI thread.
     pub fn set_surface_wake(&mut self, wake: plico_renderer::WakeCallback) {
+        let watch = Arc::new(LossWatch::new(wake.clone()));
+        self.device.watch_loss(&watch);
+        self.loss_watch = Some(watch);
         #[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
         {
             self.abandon_pending_frame();
@@ -250,8 +529,18 @@ impl WgpuWindow {
         }
     }
     /// Adapter selected for this window; useful for native-backend diagnostics.
+    /// Whether this surface was configured to composite transparent pixels.
+    pub fn supports_transparency(&self) -> bool {
+        self.config.alpha_mode != wgpu::CompositeAlphaMode::Auto
+    }
+
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
         self.renderer.adapter_info()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "window"))]
+    pub fn uses_wayland_clock(&self) -> bool {
+        self.wayland_clock
     }
     /// Context shared with framework-owned external GPU surfaces.
     pub fn gpu_context(&self) -> plico_renderer::source::GpuContext {
@@ -278,11 +567,18 @@ impl WgpuWindow {
     /// Consume a readiness notification, not the acquired texture. The host
     /// requests a redraw only if an earlier frame actually waited for it.
     pub fn take_surface_ready(&self) -> bool {
+        let device_ready = self
+            .loss_watch
+            .as_ref()
+            .is_some_and(|watch| watch.take_signal());
         #[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
-        if let Some(worker) = &self.surface_acquire {
-            return worker.take_signal();
-        }
-        false
+        let surface_ready = self
+            .surface_acquire
+            .as_ref()
+            .is_some_and(|worker| worker.take_signal());
+        #[cfg(not(any(target_os = "macos", all(test, not(target_arch = "wasm32")))))]
+        let surface_ready = false;
+        device_ready | surface_ready
     }
     fn cancel_surface_waiter(&self) {
         #[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
@@ -341,16 +637,56 @@ impl WgpuWindow {
         let restore = self.idle_resources.trimmed;
         self.configured_size != [self.config.width, self.config.height] || restore
     }
-    fn fit_surface(&mut self) {
+    fn create_window_surface(
+        instance: &wgpu::Instance,
+        window: Arc<dyn SurfaceHost>,
+        #[cfg(target_os = "windows")] composition: Option<&Composition>,
+    ) -> Result<wgpu::Surface<'static>> {
+        #[cfg(target_os = "windows")]
+        if let Some(composition) = composition {
+            return composition.create_surface(instance);
+        }
+        instance
+            .create_surface(SharedWindow(window))
+            .map_err(|error| Error::Surface {
+                message: error.to_string(),
+            })
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn windows_underlay(&self) -> Option<WindowsUnderlay> {
+        self.composition.as_ref().map(Composition::underlay)
+    }
+
+    fn configure_window_surface(&mut self) -> Result<()> {
+        #[cfg(all(target_os = "linux", feature = "window"))]
+        if self.wayland_clock && self.renderer.adapter_info().backend == wgpu::Backend::Vulkan {
+            let caps = self.renderer.surface_capabilities(&self.surface);
+            self.config.present_mode = paced_surface_present_mode(
+                true,
+                self.renderer.adapter_info().backend,
+                &caps.present_modes,
+            );
+        }
+        self.renderer.configure_surface(&self.surface, &self.config);
+        #[cfg(target_os = "windows")]
+        if let Some(composition) = &self.composition {
+            composition.commit()?;
+        }
+        Ok(())
+    }
+
+    fn fit_surface(&mut self) -> Result<()> {
         if self.surface_needs_fit() {
             self.drain_surface_acquire();
-            self.renderer.configure_surface(&self.surface, &self.config);
+            self.configure_window_surface()?;
             self.configured_size = [self.config.width, self.config.height];
             #[cfg(target_os = "macos")]
             {
                 self.idle_resources.trimmed = false;
             }
         }
+        Ok(())
     }
     /// Compile supported paint, submit on the GPU, then present. An unsupported
     /// command returns before acquiring/submitting a partial application frame.
@@ -364,7 +700,10 @@ impl WgpuWindow {
         self.present_frame(scene, background, !self.initial_frame_ready)
     }
     fn present_frame(&mut self, scene: &Scene, background: Color, initial: bool) -> Result<bool> {
-        let result = self.present_frame_inner(scene, background, initial);
+        let result = self
+            .device
+            .ensure_available()
+            .and_then(|()| self.present_frame_inner(scene, background, initial));
         if result.is_err() {
             self.abandon_pending_frame();
             self.cancel_surface_waiter();
@@ -388,16 +727,23 @@ impl WgpuWindow {
             return Ok(false);
         }
         self.resize(size.width, size.height);
-        self.renderer.prepare_present(self.config.format)?;
+        let copy_present = self.config.usage.contains(wgpu::TextureUsages::COPY_DST);
+        if !copy_present {
+            self.renderer.prepare_present(self.config.format)?;
+        }
         if initial {
             self.abandon_pending_frame();
             self.renderer.invalidate_scene_damage();
         }
+        let profile_surface =
+            tracing::enabled!(target: "plico::perf::surface", tracing::Level::TRACE);
+        let prepare_started = profile_surface.then(std::time::Instant::now);
         let prepared = self.renderer.prepare_scene_frame(
             scene,
             [size.width, size.height],
             background.components,
         )?;
+        let prepare_scene_ms = prepare_started.map(|start| start.elapsed().as_secs_f64() * 1e3);
         // Planning the pending encoder advanced history, but its target pixels
         // have not been submitted. Only an identical scene may reuse it.
         if self.pending_frame.is_some()
@@ -411,14 +757,8 @@ impl WgpuWindow {
             && !self.surface_needs_fit()
             && self
                 .renderer
-                .prepared_frame_unchanged(&prepared, self.damage_enabled)
+                .skip_unchanged_prepared_frame(&prepared, self.damage_enabled)
         {
-            // Keep damage diagnostics identical to the normal unchanged path,
-            // without arming a drawable waiter for work requiring no texture.
-            let plan = self
-                .renderer
-                .plan_prepared_frame(prepared, self.damage_enabled);
-            debug_assert!(plan.unchanged());
             self.present_skipped = true;
             self.cancel_surface_waiter();
             self.cancel_transaction_wait();
@@ -541,7 +881,7 @@ impl WgpuWindow {
         if initial {
             self.drain_surface_acquire();
         }
-        self.fit_surface();
+        self.fit_surface()?;
         // Configuration/encoding can allocate resources even if acquisition or
         // submission later fails. Keep one-shot cleanup armed for that case.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -553,13 +893,14 @@ impl WgpuWindow {
         if self.retained_size != Some([size.width, size.height]) {
             self.retained_size = None;
         }
+        let encode_started = profile_surface.then(std::time::Instant::now);
         let encoder = if initial {
             let encoder = self
                 .renderer
-                .prime_scene_plan(plan.expect("initial frame has a plan"), self.config.format)?;
+                .prime_scene_plan(plan.expect("initial frame has a plan"))?;
             self.retained_size = Some([size.width, size.height]);
             self.initial_frame_ready = true;
-            self.window.set_visible(true);
+            self.window.show();
             encoder
         } else if let Some(encoder) = self.pending_frame.take() {
             self.pending_frame_stats[1] += 1;
@@ -568,16 +909,19 @@ impl WgpuWindow {
             self.renderer
                 .encode_scene_plan(plan.expect("fresh frame has a plan"))?
         };
+        let encode_scene_ms = encode_started.map(|start| start.elapsed().as_secs_f64() * 1e3);
+        let acquire_started = profile_surface.then(std::time::Instant::now);
         #[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
         let acquired = prefetched.unwrap_or_else(|| self.surface.get_current_texture());
         #[cfg(not(any(target_os = "macos", all(test, not(target_arch = "wasm32")))))]
         let acquired = self.surface.get_current_texture();
+        let acquire_ms = acquire_started.map(|start| start.elapsed().as_secs_f64() * 1e3);
         let frame = match acquired {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.renderer.abandon_scene_frame(encoder);
-                self.renderer.configure_surface(&self.surface, &self.config);
+                self.configure_window_surface()?;
                 #[cfg(target_os = "macos")]
                 if let Some(tx) = &mut self.transaction {
                     tx.reconfigured();
@@ -591,14 +935,13 @@ impl WgpuWindow {
                 {
                     self.surface_acquire = None;
                 }
-                self.surface = Arc::new(
-                    self.instance
-                        .create_surface(SharedWindow(self.window.clone()))
-                        .map_err(|e| Error::Surface {
-                            message: e.to_string(),
-                        })?,
-                );
-                self.renderer.configure_surface(&self.surface, &self.config);
+                self.surface = Arc::new(Self::create_window_surface(
+                    &self.gpu_pool.instance,
+                    self.window.clone(),
+                    #[cfg(target_os = "windows")]
+                    self.composition.as_ref(),
+                )?);
+                self.configure_window_surface()?;
                 #[cfg(target_os = "macos")]
                 if let Some(tx) = &mut self.transaction {
                     tx.replaced();
@@ -618,18 +961,34 @@ impl WgpuWindow {
                 });
             }
         };
-        let submitted = self.renderer.submit_to_view(
+        if copy_present {
+            self.renderer.submit_present_copy(encoder, &frame.texture)?;
+        } else if let Err(error) = self.renderer.submit_to_view(
             encoder,
             &frame.texture.create_view(&Default::default()),
             self.config.format,
-        );
-        if submitted.is_err() {
+        ) {
             self.renderer.invalidate_scene_damage();
+            return Err(error);
         }
-        submitted?;
         self.retained_size = Some([size.width, size.height]);
+        let present_started = profile_surface.then(std::time::Instant::now);
         self.window.pre_present_notify();
+        let queue_present_started = profile_surface.then(std::time::Instant::now);
         self.renderer.present(frame);
+        if let (Some(start), Some(queue_start)) = (present_started, queue_present_started) {
+            let end = std::time::Instant::now();
+            tracing::trace!(
+                target: "plico::perf::surface",
+                prepare_scene_ms,
+                encode_scene_ms,
+                acquire_ms,
+                pre_present_notify_ms = (queue_start - start).as_secs_f64() * 1e3,
+                queue_present_ms = (end - queue_start).as_secs_f64() * 1e3,
+                surface_present_ms = (end - start).as_secs_f64() * 1e3,
+                "wgpu surface timing"
+            );
+        }
         #[cfg(target_os = "macos")]
         if let Some(tx) = &mut self.transaction {
             tx.presented(
@@ -740,7 +1099,9 @@ impl WgpuWindow {
     fn abandon_pending_frame(&mut self) {
         if let Some(encoder) = self.pending_frame.take() {
             self.pending_frame_stats[2] += 1;
-            self.renderer.abandon_scene_frame(encoder);
+            if self.device.is_available() {
+                self.renderer.abandon_scene_frame(encoder);
+            }
         }
     }
     /// A frame is waiting for background acquisition; its event-loop wake will
@@ -756,7 +1117,7 @@ impl WgpuWindow {
             .scene_damage_coverage([self.config.width, self.config.height])
     }
     /// CPU and GPU work for the most recently submitted frame.
-    pub fn frame_budget(&self) -> crate::FrameBudget {
+    pub fn frame_budget(&self) -> plico_renderer::FrameBudgetSample {
         self.renderer.frame_budget()
     }
     /// Next one-shot idle maintenance wake on macOS/Linux.
@@ -777,10 +1138,50 @@ impl WgpuWindow {
     pub fn maintain(&mut self, now: std::time::Instant) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !self.acquire_pending && self.idle_resources.due(now) {
+            #[cfg(any(target_os = "macos", test))]
+            if self.device.is_available()
+                && self
+                    .surface_acquire
+                    .as_ref()
+                    .is_some_and(|worker| worker.is_fetching())
+            {
+                // Match MyGO's busy trim retry. An idle prefetch has no waiting
+                // frame but draining it here would still block the event loop.
+                self.idle_resources.deadline = Some(now + IdleResources::OCCLUDED_DELAY);
+                return;
+            }
             self.trim_gpu_cache();
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = now;
+    }
+    /// Update the idle maintenance policy when the compositor covers the window.
+    pub fn set_occluded(&mut self, occluded: bool, now: std::time::Instant) {
+        #[cfg(target_os = "macos")]
+        self.schedule_occlusion_trim(occluded, now);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = now;
+            if occluded {
+                self.trim_gpu_cache();
+            }
+        }
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "window", test)
+    ))]
+    fn schedule_occlusion_trim(&mut self, occluded: bool, now: std::time::Instant) {
+        if occluded {
+            // A covered window no longer needs a queued frame. Let an in-flight
+            // fetch finish on its worker while the maintenance deadline runs.
+            self.cancel_transaction_wait();
+            self.abandon_pending_frame();
+            self.cancel_surface_waiter();
+            self.acquire_pending = false;
+        }
+        self.idle_resources.set_occluded(occluded, now);
     }
     /// Drain acquisition while the native window is still visible, before the
     /// host hides/minimizes it. Retain target pixels for OS window animations.
@@ -794,6 +1195,11 @@ impl WgpuWindow {
     /// macOS also shrinks spare drawables; Linux keeps its real surface extent.
     /// The compositor owns the presented last frame. Next present redraws fully.
     pub fn trim_gpu_cache(&mut self) {
+        if !self.device.is_available() {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            self.idle_resources.trimmed();
+            return;
+        }
         self.cancel_transaction_wait();
         self.abandon_pending_frame();
         self.drain_surface_acquire();
@@ -832,9 +1238,25 @@ impl WgpuWindow {
         }
         self.damage_enabled = enabled;
     }
+
+    /// Submit a GPU copy of the last retained frame without repainting or waiting
+    /// for pixels. Reuse a completed readback from this window when available.
+    #[cfg(all(feature = "recording", not(target_arch = "wasm32")))]
+    pub fn copy_retained_frame(
+        &self,
+        reuse: Option<crate::RetainedFrameReadback>,
+    ) -> Option<crate::RetainedFrameReadback> {
+        self.retained_size?;
+        if !self.device.is_available() {
+            return None;
+        }
+        self.renderer.copy_retained_frame(reuse)
+    }
+
     /// Read retained premultiplied RGBA8 pixels without repainting. Size is the target's own
     /// physical extent, which can differ from a newly resized native window.
     pub fn read_retained_rgba(&mut self) -> Result<Option<([u32; 2], Vec<u8>)>> {
+        self.device.ensure_available()?;
         if self.retained_size.is_none() {
             return Ok(None);
         }
@@ -852,6 +1274,7 @@ impl WgpuWindow {
         size: [u32; 2],
         background: Color,
     ) -> Result<Vec<u8>> {
+        self.device.ensure_available()?;
         // Capture may replace targets and overwrite shared upload buffers.
         self.abandon_pending_frame();
         let prepared = self.renderer.prepare_scene(scene, size)?;
@@ -880,452 +1303,58 @@ impl Drop for WgpuWindow {
     }
 }
 
+#[cfg(all(test, target_os = "linux", feature = "window"))]
+#[path = "window_scroll_damage_tests.rs"]
+mod scroll_damage_tests;
+
+#[cfg(all(test, target_os = "linux", feature = "window"))]
+#[path = "window_native_tests.rs"]
+mod native_tests;
+
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires an X11 display and working wgpu adapter (can run under Xvfb)"]
-    fn native_surface_resize_waits_for_presentation_and_uses_live_extent() {
-        use super::*;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use winit::{
-            application::ApplicationHandler,
-            event::WindowEvent,
-            event_loop::{ActiveEventLoop, EventLoop},
-            platform::x11::EventLoopBuilderExtX11,
-            window::WindowId,
-        };
-        struct Probe(Arc<AtomicBool>);
-        impl ApplicationHandler for Probe {
-            fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
-                let window: Arc<dyn Window> = Arc::from(
-                    event_loop
-                        .create_window(
-                            winit::window::WindowAttributes::default()
-                                .with_surface_size(winit::dpi::LogicalSize::new(320., 240.)),
-                        )
-                        .unwrap(),
-                );
-                let actual = window.surface_size();
-                let mut gpu = WgpuWindow::new(window, false).unwrap();
-                gpu.damage_enabled = true;
-                // Put the real surface into the same 1x1 configuration as
-                // macOS idle trim, without relying on a mocked configure call.
-                let mut small = gpu.config.clone();
-                small.width = 1;
-                small.height = 1;
-                gpu.renderer.configure_surface(&gpu.surface, &small);
-                gpu.configured_size = [1, 1];
-                gpu.idle_resources.trimmed();
-                for (width, height) in [(640, 480), (960, 720), (0, 0)] {
-                    gpu.resize(width, height);
-                    let configured = gpu.surface.get_configuration().unwrap();
-                    assert_eq!((configured.width, configured.height), (1, 1));
-                }
-                assert_eq!((gpu.config.width, gpu.config.height), (960, 720));
-                let scene = Scene::new();
-                let capture = gpu
-                    .capture_rgba(&scene, [actual.width, actual.height], Color::BLACK)
-                    .unwrap();
-                assert_eq!(
-                    capture.len(),
-                    actual.width as usize * actual.height as usize * 4
-                );
-                let configured = gpu.surface.get_configuration().unwrap();
-                assert_eq!(
-                    (configured.width, configured.height),
-                    (1, 1),
-                    "offscreen capture must not restore window drawables"
-                );
-                assert!(
-                    gpu.idle_resources.trimmed,
-                    "capture may allocate a target, but did not restore window drawables"
-                );
-                assert!(gpu.renderer.target_storage_bytes().0 > 0);
-                let deadline = gpu
-                    .maintenance_deadline()
-                    .expect("capture arms one-shot cleanup");
-                gpu.maintain(deadline);
-                assert!(gpu.maintenance_deadline().is_none());
-                assert_eq!(gpu.renderer.target_storage_bytes(), (0, 0));
-                assert!(gpu.present(&scene, Color::BLACK).unwrap());
-                let configured = gpu.surface.get_configuration().unwrap();
-                assert_eq!(
-                    (configured.width, configured.height),
-                    (actual.width, actual.height),
-                    "presentation must override stale desired sizes with the live native extent"
-                );
-                gpu.resize(actual.width * 2, actual.height * 2);
-                gpu.resize(actual.width, actual.height);
-                assert!(gpu.present(&scene, Color::BLACK).unwrap());
-                assert!(
-                    gpu.last_present_skipped(),
-                    "coalesced sizes do not invalidate unchanged content"
-                );
-                // A controlled in-flight real surface acquisition must not
-                // block a changed frame or mark its encoder as presented.
-                let pending_stats = gpu.pending_frame_stats();
-                let (release, gate) = std::sync::mpsc::channel();
-                let (began, begins) = std::sync::mpsc::channel();
-                let (wake, wakes) = std::sync::mpsc::channel();
-                let wake: plico_renderer::WakeCallback = Arc::new(move || {
-                    let _ = wake.send(());
-                });
-                gpu.set_surface_wake(wake.clone());
-                // The controlled resource protocol test also runs when the
-                // process uses the synchronous A/B comparison switch.
-                gpu.surface_wake = Some(wake.clone());
-                let surface = gpu.surface.clone();
-                let mut first = true;
-                gpu.surface_acquire = Some(
-                    crate::surface_acquire::Acquire::new(
-                        move || {
-                            if first {
-                                first = false;
-                                began.send(()).unwrap();
-                                gate.recv().unwrap();
-                            }
-                            surface.get_current_texture()
-                        },
-                        wake,
-                    )
-                    .unwrap(),
-                );
-                gpu.surface_acquire.as_ref().unwrap().start();
-                begins
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .unwrap();
-                let (returned, received) = std::sync::mpsc::channel();
-                let rescue = std::thread::spawn(move || {
-                    let nonblocking = received
-                        .recv_timeout(std::time::Duration::from_secs(2))
-                        .is_ok();
-                    release.send(()).unwrap();
-                    nonblocking
-                });
-                use plico_renderer::PaintScene;
-                let mut changed = Scene::new();
-                changed.fill(
-                    peniko::Fill::NonZero,
-                    kurbo::Affine::IDENTITY,
-                    Color::from_rgb8(255, 0, 0),
-                    None,
-                    &kurbo::Rect::new(10., 10., 30., 30.),
-                );
-                assert!(gpu.present(&scene, Color::BLACK).unwrap());
-                assert!(
-                    gpu.last_present_skipped(),
-                    "static content needs no drawable"
-                );
-                assert!(!gpu.surface_acquire_pending());
-                assert_eq!(gpu.last_damage_coverage(), 0.);
-                let pending = gpu.present(&changed, Color::BLACK).unwrap();
-                assert!(
-                    gpu.pending_frame.is_some(),
-                    "encode while the fetch is blocked"
-                );
-                assert_eq!(gpu.pending_frame_stats()[0], pending_stats[0] + 1);
-                assert!(!gpu.present(&changed, Color::BLACK).unwrap());
-                assert_eq!(
-                    gpu.pending_frame_stats()[0],
-                    pending_stats[0] + 1,
-                    "identical retries must retain the one encoder"
-                );
-                let _ = returned.send(());
-                assert!(
-                    rescue.join().unwrap(),
-                    "UI waited for the acquisition worker"
-                );
-                assert!(!pending);
-                assert!(gpu.surface_acquire_pending());
-                assert!(
-                    gpu.maintenance_deadline().is_none(),
-                    "waiting for a frame is active work, not idle"
-                );
-                wakes
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .unwrap();
-                assert!(gpu.take_surface_ready());
-                assert!(!gpu.take_surface_ready());
-                assert!(gpu.present(&changed, Color::BLACK).unwrap());
-                assert!(
-                    !gpu.last_present_skipped(),
-                    "waiting never establishes retained pixels"
-                );
-                assert!(gpu.pending_frame.is_none());
-                assert_eq!(
-                    gpu.pending_frame_stats()[1],
-                    pending_stats[1] + 1,
-                    "resume submits the encoder built before readiness"
-                );
-                let coverage = gpu.last_damage_coverage();
-                assert!(
-                    coverage > 0. && coverage < 0.1,
-                    "small updates must stay partial after waiting, got {coverage}"
-                );
-                let (captured_size, pixels) = gpu.read_retained_rgba().unwrap().unwrap();
-                assert_eq!(captured_size, [actual.width, actual.height]);
-                let mut reference = pollster::block_on(Renderer::new()).unwrap();
-                let expected = reference
-                    .render_scene(
-                        &changed,
-                        [actual.width, actual.height],
-                        Color::BLACK.components,
-                        false,
-                    )
-                    .unwrap();
-                assert_eq!(
-                    pixels, expected,
-                    "partial resumed frame must match full replay"
-                );
-                // Exercise invalidation with a real blocked fetch and GPU
-                // command encoder, not just a mock pending-state flag.
-                fn hold(
-                    gpu: &mut WgpuWindow,
-                ) -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
-                    gpu.surface_acquire = None;
-                    // Isolate each lifecycle case with a fresh, drained swapchain.
-                    // Retained scene pixels live in the separate renderer target.
-                    gpu.renderer.configure_surface(&gpu.surface, &gpu.config);
-                    gpu.invalidate_presentation();
-                    let (release, gate) = std::sync::mpsc::channel();
-                    let (began, begins) = std::sync::mpsc::channel();
-                    let (wake, wakes) = std::sync::mpsc::channel();
-                    let callback: plico_renderer::WakeCallback = Arc::new(move || {
-                        let _ = wake.send(());
-                    });
-                    gpu.surface_wake = Some(callback.clone());
-                    let surface = gpu.surface.clone();
-                    let mut first = true;
-                    gpu.surface_acquire = Some(
-                        crate::surface_acquire::Acquire::new(
-                            move || {
-                                if first {
-                                    first = false;
-                                    began.send(()).unwrap();
-                                    gate.recv().unwrap();
-                                }
-                                surface.get_current_texture()
-                            },
-                            callback,
-                        )
-                        .unwrap(),
-                    );
-                    gpu.surface_acquire.as_ref().unwrap().start();
-                    begins
-                        .recv_timeout(std::time::Duration::from_secs(2))
-                        .unwrap();
-                    (release, wakes)
-                }
-                let mut newer = Scene::new();
-                newer.fill(
-                    peniko::Fill::NonZero,
-                    kurbo::Affine::IDENTITY,
-                    Color::from_rgb8(0, 255, 0),
-                    None,
-                    &kurbo::Rect::new(50., 10., 80., 40.),
-                );
-                for operation in [
-                    "replace",
-                    "capture",
-                    "invalidate",
-                    "hide",
-                    "trim",
-                    "full",
-                    "fit",
-                ] {
-                    if operation == "full" {
-                        gpu.set_damage_tracking(false);
-                    }
-                    let (release, wakes) = hold(&mut gpu);
-                    let old = gpu.read_retained_rgba().unwrap().unwrap().1;
-                    let stats = gpu.pending_frame_stats();
-                    // Alternate background so this cannot hit an unchanged skip.
-                    assert!(!gpu.present(&changed, Color::WHITE).unwrap());
-                    assert!(gpu.pending_frame.is_some());
-                    assert!(!gpu.present(&changed, Color::WHITE).unwrap());
-                    assert_eq!(
-                        gpu.pending_frame_stats()[0],
-                        stats[0] + 1,
-                        "same pending contents reuse the encoder even with damage disabled"
-                    );
-                    assert_eq!(
-                        gpu.read_retained_rgba().unwrap().unwrap().1,
-                        old,
-                        "encoding alone cannot alter the last presented pixels"
-                    );
-                    match operation {
-                        "replace" => {
-                            assert!(!gpu.present(&newer, Color::BLACK).unwrap());
-                            assert_eq!(gpu.pending_frame_stats()[0], stats[0] + 2);
-                            assert!(gpu.pending_frame.is_some());
-                        }
-                        "capture" => {
-                            gpu.capture_rgba(&newer, [80, 80], Color::BLACK).unwrap();
-                        }
-                        "invalidate" => gpu.invalidate_presentation(),
-                        "full" => gpu.set_damage_tracking(true),
-                        _ => {}
-                    }
-                    release.send(()).unwrap();
-                    wakes
-                        .recv_timeout(std::time::Duration::from_secs(2))
-                        .unwrap();
-                    match operation {
-                        "hide" => gpu.prepare_hide(),
-                        "trim" => gpu.trim_gpu_cache(),
-                        "fit" => gpu.configured_size = [1, 1],
-                        _ => {}
-                    }
-                    if operation != "fit" {
-                        assert_eq!(
-                            gpu.pending_frame_stats()[2],
-                            stats[2] + 1,
-                            "{operation} abandons the old encoder exactly once"
-                        );
-                    }
-                    if operation != "replace" && operation != "fit" {
-                        assert!(gpu.pending_frame.is_none());
-                    }
-                    let mut presented = false;
-                    for _ in 0..3 {
-                        if gpu.present(&newer, Color::BLACK).unwrap() {
-                            presented = true;
-                            break;
-                        }
-                        // Synchronous surface failures need a bounded retry;
-                        // only a worker waiter promises a readiness wake.
-                        if gpu.surface_acquire_pending() {
-                            if operation == "trim" {
-                                assert!(
-                                    gpu.read_retained_rgba().unwrap().is_none(),
-                                    "unsubmitted target is not retained pixels"
-                                );
-                            }
-                            wakes
-                                .recv_timeout(std::time::Duration::from_secs(2))
-                                .unwrap_or_else(|error| {
-                                    panic!("{operation}: fetch wake: {error:?}")
-                                });
-                        }
-                    }
-                    assert!(presented, "{operation}: bounded acquisition recovery");
-                    assert_eq!(
-                        gpu.pending_frame_stats()[2],
-                        stats[2] + 1,
-                        "{operation}: no old encoder survives recovery"
-                    );
-                    assert!(!gpu.last_present_skipped());
-                    let pixels = gpu.read_retained_rgba().unwrap().unwrap().1;
-                    let expected = reference
-                        .render_scene(
-                            &newer,
-                            [actual.width, actual.height],
-                            Color::BLACK.components,
-                            false,
-                        )
-                        .unwrap();
-                    assert_eq!(
-                        pixels, expected,
-                        "{operation}: no stale uploads, false skips or old target"
-                    );
-                }
-                let retained = gpu.renderer.target_storage_bytes();
-                gpu.prepare_hide();
-                assert_eq!(
-                    gpu.renderer.target_storage_bytes(),
-                    retained,
-                    "pre-hide acquisition drain preserves the native animation image"
-                );
-                gpu.renderer.configure_surface(&gpu.surface, &small);
-                gpu.configured_size = [1, 1];
-                gpu.trim_gpu_cache();
-                // configure() would panic if the prefetched SurfaceTexture
-                // were still live; this exercises drain with real GPU owners.
-                gpu.renderer.configure_surface(&gpu.surface, &small);
-                gpu.configured_size = [1, 1];
-                assert!(gpu.present(&scene, Color::BLACK).unwrap());
-                gpu.surface_acquire = None;
-                let (wake, failure_wakes) = std::sync::mpsc::channel();
-                let wake: plico_renderer::WakeCallback = Arc::new(move || {
-                    let _ = wake.send(());
-                });
-                gpu.surface_wake = Some(wake.clone());
-                gpu.surface_acquire = Some(
-                    crate::surface_acquire::Acquire::new(
-                        || panic!("controlled acquisition failure"),
-                        wake,
-                    )
-                    .unwrap(),
-                );
-                assert!(!gpu.present(&scene, Color::WHITE).unwrap());
-                failure_wakes
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .unwrap();
-                assert!(gpu.present(&scene, Color::WHITE).is_err());
-                assert!(!gpu.surface_prefetch_enabled());
-                assert!(
-                    gpu.pending_frame.is_none(),
-                    "failed fetch cannot retain its encoder"
-                );
-                assert!(
-                    gpu.present(&scene, Color::WHITE).unwrap(),
-                    "a failed worker must leave synchronous recovery available"
-                );
-                self.0.store(true, Ordering::SeqCst);
-                event_loop.exit();
-            }
-            fn window_event(&mut self, _: &dyn ActiveEventLoop, _: WindowId, _: WindowEvent) {}
-        }
-        let checked = Arc::new(AtomicBool::new(false));
-        let mut builder = EventLoop::builder();
-        builder.with_x11().with_any_thread(true);
-        builder
-            .build()
-            .unwrap()
-            .run_app(Probe(checked.clone()))
-            .unwrap();
-        assert!(checked.load(Ordering::SeqCst));
+    fn mailbox_requires_paced_wayland_vulkan_and_surface_support() {
+        use wgpu::{Backend, PresentMode};
+
+        let modes = [PresentMode::Fifo, PresentMode::Mailbox];
+        assert_eq!(
+            super::paced_surface_present_mode(true, Backend::Vulkan, &modes),
+            PresentMode::Mailbox
+        );
+        assert_eq!(
+            super::paced_surface_present_mode(false, Backend::Vulkan, &modes),
+            PresentMode::Fifo
+        );
+        assert_eq!(
+            super::paced_surface_present_mode(true, Backend::Gl, &modes),
+            PresentMode::Fifo
+        );
+        assert_eq!(
+            super::paced_surface_present_mode(true, Backend::Vulkan, &modes[..1]),
+            PresentMode::Fifo
+        );
     }
 
     #[test]
-    fn transparent_surface_accepts_metals_legacy_alpha_label_only_on_metal() {
-        use wgpu::{Backend, CompositeAlphaMode as Alpha};
-        let metal_caps = [Alpha::Opaque, Alpha::PostMultiplied];
+    fn transparent_surface_requires_premultiplied_or_inherited_alpha() {
+        use wgpu::CompositeAlphaMode as Alpha;
         assert_eq!(
-            super::surface_alpha_mode(true, Backend::Metal, &metal_caps),
-            Some(Alpha::PostMultiplied)
+            super::surface_alpha_mode(true, &[Alpha::Opaque, Alpha::PostMultiplied]),
+            None
         );
-        for backend in [
-            Backend::Vulkan,
-            Backend::Dx12,
-            Backend::Gl,
-            Backend::BrowserWebGpu,
-        ] {
-            assert_eq!(super::surface_alpha_mode(true, backend, &metal_caps), None);
-        }
-        for backend in [Backend::Metal, Backend::Vulkan] {
-            assert_eq!(
-                super::surface_alpha_mode(true, backend, &[Alpha::Opaque]),
-                None
-            );
-            assert_eq!(
-                super::surface_alpha_mode(false, backend, &metal_caps),
-                Some(Alpha::Auto)
-            );
-            assert_eq!(
-                super::surface_alpha_mode(
-                    true,
-                    backend,
-                    &[Alpha::PreMultiplied, Alpha::PostMultiplied]
-                ),
-                Some(Alpha::PreMultiplied)
-            );
-            assert_eq!(
-                super::surface_alpha_mode(true, backend, &[Alpha::Inherit]),
-                Some(Alpha::Inherit)
-            );
-        }
+        assert_eq!(
+            super::surface_alpha_mode(false, &[Alpha::Opaque]),
+            Some(Alpha::Auto)
+        );
+        assert_eq!(
+            super::surface_alpha_mode(true, &[Alpha::Inherit, Alpha::PreMultiplied]),
+            Some(Alpha::PreMultiplied)
+        );
+        assert_eq!(
+            super::surface_alpha_mode(true, &[Alpha::Inherit]),
+            Some(Alpha::Inherit)
+        );
     }
 
     #[test]
@@ -1356,6 +1385,34 @@ mod tests {
             "offscreen work must preserve the surface trim state"
         );
         assert_eq!(idle.deadline, Some(now + Duration::from_secs(103)));
+    }
+
+    #[test]
+    fn occlusion_shortens_idle_timeout_without_extending_it_on_duplicate_events() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut idle = super::IdleResources::default();
+        idle.set_occluded(true, now);
+        assert_eq!(idle.deadline, None, "occlusion alone creates no GPU work");
+        idle.set_occluded(false, now);
+
+        idle.used(now);
+        idle.set_occluded(true, now + Duration::from_millis(100));
+        idle.set_occluded(true, now + Duration::from_millis(300));
+        assert_eq!(idle.deadline, Some(now + Duration::from_millis(600)));
+        idle.set_occluded(false, now + Duration::from_millis(400));
+        assert_eq!(idle.deadline, Some(now + Duration::from_secs(2)));
+
+        idle.set_occluded(true, now + Duration::from_millis(1800));
+        assert_eq!(idle.deadline, Some(now + Duration::from_secs(2)));
+        idle.used(now + Duration::from_millis(1900));
+        assert_eq!(idle.deadline, Some(now + Duration::from_millis(2400)));
+        idle.trimmed();
+        idle.set_occluded(false, now + Duration::from_millis(2500));
+        assert_eq!(
+            idle.deadline, None,
+            "visibility does not rearm a completed trim"
+        );
     }
 
     #[test]

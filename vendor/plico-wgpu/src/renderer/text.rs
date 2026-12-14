@@ -36,60 +36,43 @@ impl Renderer {
         &mut self,
         run: &crate::text::TextRun<'_>,
         size: [u32; 2],
-        instances: &mut Vec<Instance>,
+        mut emit: impl FnMut(Instance),
     ) -> Result<()> {
-        if !run.scale.is_finite()
-            || run.scale <= 0.
-            || !run.origin.iter().all(|v| v.is_finite() && v.abs() < 1e9)
-            || !run
-                .color
-                .iter()
-                .all(|v| v.is_finite() && (0. ..=1.).contains(v))
-        {
-            return Err(Error::InvalidInput {
-                reason: "invalid text origin or color".into(),
-            });
-        }
-        let clip = run.clip.unwrap_or([0., 0., size[0] as f32, size[1] as f32]);
-        let mut validation = Quad::new(clip, run.color);
-        validation.clip = Some(clip);
-        validation.validate()?;
+        let clip = run.validated_clip(size)?;
         if self.atlas.is_none() {
             self.atlas = Some(plico_native::text::atlas::Atlas::new().context(crate::TextSnafu)?);
         }
         let atlas = self.atlas.as_mut().unwrap();
         let side = plico_native::text::atlas::ATLAS_SIZE as f32;
-        for glyph in &run.layout.glyphs {
+        for glyph in run.layout.glyphs() {
             let x = glyph.x * run.scale + run.origin[0];
-            let y = glyph.y * run.scale + run.origin[1];
-            let quantized = (x * 4.).round() as i64;
+            let y = glyph.y * run.scale * run.vertical_ratio + run.origin[1];
             let (x, y, phase) = if run.continuous || run.scale != 1. {
                 (x, y, 0)
             } else {
-                (
-                    quantized.div_euclid(4) as f64,
-                    y.round(),
-                    quantized.rem_euclid(4) as u8,
-                )
+                let (x, phase) = crate::text_phase::horizontal(x, run.text_offset[0]);
+                (x, crate::text_phase::vertical(y, run.text_offset[1]), phase)
             };
             let [ix, iy, iw, ih] = glyph.ink_bounds;
             // Cull before rasterization/upload. Include hinting/phase/padding fringe.
             if iw <= 0.
                 || ih <= 0.
                 || x + (ix + iw) * run.scale + 3. < f64::from(clip[0])
-                || y + (iy + ih) * run.scale + 3. < f64::from(clip[1])
+                || y + (iy + ih) * run.scale * run.vertical_ratio + 3. < f64::from(clip[1])
                 || x + ix * run.scale - 3. > f64::from(clip[0] + clip[2])
-                || y + iy * run.scale - 3. > f64::from(clip[1] + clip[3])
+                || y + iy * run.scale * run.vertical_ratio - 3. > f64::from(clip[1] + clip[3])
             {
                 continue;
             }
-            let entry = atlas.get(glyph, phase).context(crate::TextSnafu)?;
+            let entry = atlas
+                .get_with_hinting(glyph, phase, !run.unhinted)
+                .context(crate::TextSnafu)?;
             let [ax, ay, w, h] = entry.rect;
             let rect = [
                 (x + entry.origin[0] as f64 * run.scale) as f32,
-                (y + entry.origin[1] as f64 * run.scale) as f32,
+                (y + entry.origin[1] as f64 * run.scale * run.vertical_ratio) as f32,
                 w as f32 * run.scale as f32,
-                h as f32 * run.scale as f32,
+                h as f32 * (run.scale * run.vertical_ratio) as f32,
             ];
             if rect[0] + rect[2] < clip[0]
                 || rect[1] + rect[3] < clip[1]
@@ -98,7 +81,7 @@ impl Renderer {
             {
                 continue;
             }
-            instances.push(Instance {
+            emit(Instance {
                 mask_rect: [0.; 4],
                 radii: [0.; 4],
                 rect,
@@ -128,26 +111,13 @@ impl Renderer {
         let side = plico_native::text::atlas::ATLAS_SIZE;
         self.atlas_texture.ensure_size(&self.device, side);
         for [x, y, w, h] in atlas.take_dirty() {
-            let start = ((y * side + x) * 4) as usize;
-            let end = start + (((h - 1) * side + w) * 4) as usize;
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_texture.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d { x, y, z: 0 },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &atlas.pixels[start..end],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(side * 4),
-                    rows_per_image: None,
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
+            crate::atlas_uploads::write_rect(
+                &self.queue,
+                &self.atlas_texture.texture,
+                &atlas.pixels,
+                side * 4,
+                4,
+                [x, y, w, h],
             );
             self.text_stats.uploaded_bytes += u64::from(w * h * 4);
             self.text_stats.uploaded_regions += 1;

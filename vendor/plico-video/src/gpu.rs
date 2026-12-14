@@ -1,5 +1,6 @@
 //! Linux libmpv OpenGL rendering into a texture owned by Plico's wgpu device.
 
+use crate::memory_input::{Input, MemoryInput};
 use crate::{
     Error, PlayerOptions, Snapshot,
     live::{LiveFormat, LiveRegistration, LiveStream, StreamShared},
@@ -29,7 +30,7 @@ type EglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *const c_void;
 
 enum Command {
     Load {
-        video: String,
+        video: Input,
         audio: Option<String>,
     },
     Live {
@@ -94,12 +95,20 @@ impl GpuPlayer {
     /// Replace playback; an optional external audio URL supports DASH streams.
     pub fn load(&self, video: impl Into<String>, audio: Option<String>) -> Result<(), Error> {
         self.command(Command::Load {
-            video: video.into(),
+            video: Input::Location(video.into()),
             audio,
         });
         Ok(())
     }
 
+    /// Replace playback with a seekable memory source, retaining the GPU surface.
+    pub fn load_bytes(&self, bytes: impl Into<Arc<[u8]>>) -> Result<(), Error> {
+        self.command(Command::Load {
+            video: Input::bytes(bytes)?,
+            audio: None,
+        });
+        Ok(())
+    }
     /// Start a bounded non-seekable elementary stream rendered directly by libmpv.
     pub fn open_live(&self, format: LiveFormat) -> Result<LiveStream, Error> {
         let stream = LiveStream::new();
@@ -380,6 +389,7 @@ impl Drop for RenderContext {
 struct Engine {
     render: Option<RenderContext>,
     mpv: Mpv,
+    memory: MemoryInput,
     live: LiveRegistration,
     loader: Box<GlLoader>,
     callback: Box<CallbackState>,
@@ -433,39 +443,44 @@ impl Engine {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
+            texture_binding_view_dimension: None,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
+                | if zero_copy {
+                    wgpu::TextureUsages::empty()
+                } else {
+                    wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC
+                },
             view_formats: &[],
         };
-        // Let wgpu own the GL allocation. libmpv renders into the texture's
-        // raw GL name under the same locked GLES context, and the renderer then
-        // samples that exact texture. A hand-created texture imported through
-        // create_texture_from_hal was framebuffer-complete but rendered black
-        // on window-backed Mesa contexts; a native wgpu allocation works both
-        // offscreen and in a presented window without a per-frame copy.
-        let texture = gpu.device.create_texture(&descriptor);
-        gpu.queue.write_texture(
-            texture.as_image_copy(),
-            &vec![0; options.width as usize * options.height as usize * 4],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(options.width * 4),
-                rows_per_image: Some(options.height),
-            },
-            size,
-        );
-        let initialized = gpu.queue.submit([]);
-        gpu.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(initialized),
-                timeout: Some(Duration::from_secs(2)),
-            })
-            .map_err(|error| Error::Gpu {
-                message: error.to_string(),
+        let texture = if zero_copy {
+            create_imported_gl_texture(&gpu, &descriptor)?
+        } else {
+            let texture = gpu.device.create_texture(&descriptor);
+            gpu.queue.write_texture(
+                texture.as_image_copy(),
+                &vec![0; options.width as usize * options.height as usize * 4],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(options.width * 4),
+                    rows_per_image: Some(options.height),
+                },
+                size,
+            );
+            let initialized = gpu.queue.submit([]).ok_or_else(|| Error::Gpu {
+                message: "could not submit GPU texture initialization".into(),
             })?;
+            gpu.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(initialized),
+                    timeout: Some(Duration::from_secs(2)),
+                })
+                .map_err(|error| Error::Gpu {
+                    message: error.to_string(),
+                })?;
+            texture
+        };
         let source = Arc::new(ExternalTexture::new(
             texture,
             [options.width, options.height],
@@ -479,6 +494,7 @@ impl Engine {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
+                texture_binding_view_dimension: None,
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::COPY_SRC
@@ -595,6 +611,7 @@ impl Engine {
         Ok(Self {
             render: Some(RenderContext(render)),
             mpv,
+            memory: MemoryInput::default(),
             live,
             loader,
             callback,
@@ -652,6 +669,10 @@ impl Engine {
                 let command = CString::new("loadfile").map_err(|error| Error::Gpu {
                     message: error.to_string(),
                 })?;
+                let video = self
+                    .memory
+                    .resolve(&self.mpv, video)
+                    .map_err(|source| Error::Mpv { source })?;
                 let video = CString::new(video).map_err(|error| Error::Gpu {
                     message: error.to_string(),
                 })?;
@@ -906,6 +927,114 @@ impl Engine {
         }
         Ok(true)
     }
+}
+
+fn create_imported_gl_texture(
+    gpu: &ExternalGpuContext,
+    descriptor: &wgpu::TextureDescriptor<'_>,
+) -> Result<wgpu::Texture, Error> {
+    let hal_device =
+        unsafe { gpu.device.as_hal::<wgpu::hal::api::Gles>() }.ok_or_else(|| Error::Gpu {
+            message: "wgpu did not expose a GLES device".into(),
+        })?;
+    let context = hal_device.context();
+    let gl = context.lock();
+    let raw = unsafe { gl.create_texture() }.map_err(|message| Error::Gpu { message })?;
+    let framebuffer =
+        unsafe { gl.create_framebuffer() }.map_err(|message| Error::Gpu { message })?;
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(raw));
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::LINEAR as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::LINEAR as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            descriptor.size.width as i32,
+            descriptor.size.height as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(raw),
+            0,
+        );
+        if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(framebuffer);
+            gl.delete_texture(raw);
+            return Err(Error::Gpu {
+                message: "imported GL framebuffer is incomplete".into(),
+            });
+        }
+        gl.viewport(
+            0,
+            0,
+            descriptor.size.width as i32,
+            descriptor.size.height as i32,
+        );
+        gl.clear_color(0., 0., 0., 1.);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        gl.finish();
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.delete_framebuffer(framebuffer);
+    }
+
+    let hal_descriptor = wgpu::hal::TextureDescriptor {
+        label: descriptor.label,
+        size: descriptor.size,
+        mip_level_count: descriptor.mip_level_count,
+        sample_count: descriptor.sample_count,
+        dimension: descriptor.dimension,
+        format: descriptor.format,
+        usage: wgpu::TextureUses::COLOR_TARGET | wgpu::TextureUses::RESOURCE,
+        memory_flags: wgpu::hal::MemoryFlags::empty(),
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        view_formats: descriptor.view_formats.to_vec(),
+    };
+    let cleanup_device = gpu.device.clone();
+    let cleanup_raw = raw;
+    let cleanup: wgpu::hal::DropCallback = Box::new(move || {
+        if let Some(device) = unsafe { cleanup_device.as_hal::<wgpu::hal::api::Gles>() } {
+            let gl = device.context().lock();
+            unsafe { gl.delete_texture(cleanup_raw) };
+        }
+    });
+    let hal_texture = unsafe { hal_device.texture_from_raw(raw.0, &hal_descriptor, Some(cleanup)) };
+    drop(gl);
+    drop(hal_device);
+    Ok(unsafe {
+        gpu.device.create_texture_from_hal::<wgpu::hal::api::Gles>(
+            hal_texture,
+            descriptor,
+            wgpu::TextureUses::RESOURCE,
+            true,
+        )
+    })
 }
 
 impl Drop for Engine {

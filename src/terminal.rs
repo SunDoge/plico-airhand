@@ -4,11 +4,11 @@ use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use airhand_link::controller::ConnectOptions;
 use airhand_proto::terminal::TermSize;
-use plico::prelude::*;
 use plico_renderer::{
-    GpuContext, HostAction, MeasureContext, PaintContext, UiEvent, WakeCallback, Widget,
-    WidgetChanges, WidgetEventResult, WidgetGeometry, WidgetImeState,
+    GpuContext, MeasureContext, PaintContext, UiEvent, WakeCallback, Widget, WidgetChanges,
+    WidgetEventResult, WidgetGeometry, WidgetImeState,
 };
+use plico_tree::prelude::*;
 
 use crate::{Application, TERMINAL_ICON, remote::SwitchingRemoteSurface};
 
@@ -24,6 +24,7 @@ pub(crate) struct Pane {
     sessions: Vec<Session>,
     selected: Option<String>,
     viewport: [f32; 2],
+    revision: u64,
 }
 
 impl Pane {
@@ -92,14 +93,16 @@ impl Pane {
             .collect()
     }
 
-    pub fn poll(&mut self) -> bool {
+    pub fn poll(&mut self, lang: crate::i18n::Lang) -> bool {
         let mut changed = false;
         for session in &mut self.sessions {
-            changed |= session.poll();
-            if !self.active_surface || self.selected.as_deref() != Some(&session.code) {
-                while session.grid.take_host_action().is_some() {}
-                while session.grid.take_node_event().is_some() {}
-            }
+            changed |= session.poll(lang);
+            // Only local gestures may access the system clipboard. Discard
+            // effects queued by terminal output, including OSC 52 writes.
+            while session.grid.take_effect().is_some() {}
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
         }
         changed
     }
@@ -107,57 +110,82 @@ impl Pane {
 
 #[component]
 #[rustfmt::skip]
-pub(crate) fn view(cx: &mut UiContext, app: &mut Application) {
+pub(crate) fn view(cx: &mut Ui, app: &mut Application) {
     let lang = app.details.lang;
     let mut pane = app.terminal.borrow_mut();
+    let revision = pane.revision;
     let Some(session) = pane.current_mut() else { return };
     let status = match session.phase {
         Phase::Connecting => tr!(lang, "正在连接，首次连接可能需要对方确认", "Connecting. First connections may require approval"),
         Phase::Opening => tr!(lang, "正在打开远程终端", "Opening the remote terminal"),
+        Phase::Choosing => tr!(lang, "选择要恢复的终端", "Choose a terminal to resume"),
         Phase::Open => tr!(lang, "已连接", "Connected"),
         Phase::Waiting => tr!(lang, "正在恢复终端会话", "Reconnecting the terminal"),
         Phase::Exited => tr!(lang, "终端已退出", "Terminal exited"),
         Phase::Failed => tr!(lang, "终端连接失败", "Terminal connection failed"),
     };
-    column(cx).width_percent(100.).height(0.).grow(1.) + |cx| {
-        row(cx).min_height(46.).padding_x(12).align(Align::Center).gap(10).background(Color::Panel)
-            .border(1., Color::Border) + |cx| {
-            svg(cx, &TERMINAL_ICON).size(16., 16.).color(Color::Foreground);
-            text(cx, tr!(lang, "远程终端", "Remote terminal")).font_size(13).weight(650);
-            text(cx, if session.hostname.is_empty() { session.code.as_str() } else { session.hostname.as_str() })
-                .font_size(12).ellipsis(true);
-            text(cx, status).grow(1.).font_size(11).color(if session.phase == Phase::Open { Color::Success } else { Color::Muted });
+    column().width_percent(100.).height(0.).grow(1.).show(cx, |cx| {
+        row().min_height(46.).padding_x(12.).align(Align::Center).gap(10.).background(Color::Panel)
+            .border(1., Color::Border).show(cx, |cx| {
+            svg(&TERMINAL_ICON).size(16., 16.).color(Color::Foreground).show(cx);
+            let label = tr!(lang, "远程终端", "Remote terminal");
+            let title = session.number.map_or_else(|| label.to_owned(), |number| format!("{label} #{number}"));
+            text(title).font_size(13.).weight(650).show(cx);
+            text(if session.hostname.is_empty() { session.code.as_str() } else { session.hostname.as_str() })
+                .font_size(12.).ellipsis(true).show(cx);
+            text(status).grow(1.).font_size(11.).color(if session.phase == Phase::Open { Color::Success } else { Color::Muted }).show(cx);
             if matches!(session.phase, Phase::Failed | Phase::Exited | Phase::Waiting)
                 && !session.needs_pairing()
-                && button(cx).text(tr!(lang, "重新打开", "Reopen")).height(30.).clicked() {
+                && button(tr!(lang, "重新打开", "Reopen")).height(30.).show(cx).clicked() {
                 session.retry();
                 cx.request_rebuild();
             }
-        };
+        });
         if let Some(problem) = &session.problem {
-            text(cx, crate::connection_problem_text(problem, lang)).font_size(12).padding(12).color(Color::Warning);
+            column().padding(12.).show(cx, |cx| text(crate::connection_problem_text(problem, lang)).font_size(12.).color(Color::Warning).show(cx));
         }
         if let Some(message) = &session.message {
-            text(cx, message).font_size(12).padding(12).color(Color::Muted);
+            column().padding(12.).show(cx, |cx| text(message).font_size(12.).color(Color::Muted).show(cx));
         }
         if session.needs_pairing() {
-            row(cx).align(Align::Center).padding(12).gap(8) + |cx| {
-                let response = text_input_string(cx, tr!(lang, "配对码", "Pairing code"), &mut session.pairing)
-                    .placeholder("000 000").autofocus(true).response();
+            row().align(Align::Center).padding(12.).gap(8.).show(cx, |cx| {
+                let response = text_input(tr!(lang, "配对码", "Pairing code"), &mut session.pairing)
+                    .placeholder("000 000").autofocus(true).show(cx);
                 if response.changed() {
                     session.pairing = crate::sanitize_code(&session.pairing);
                 }
                 let ready = session.pairing.len() == 6;
-                let clicked = button(cx).text(tr!(lang, "配对并连接", "Pair and connect")).primary().disabled(!ready).clicked();
+                let clicked = button(tr!(lang, "配对并连接", "Pair and connect")).primary().disabled(!ready).show(cx).clicked();
                 if ready && (clicked || response.submitted()) {
                     session.retry();
                     cx.request_rebuild();
                 }
-            };
+            });
         }
-        column(cx).key("video").width_percent(100.).height(0.).grow(1.).clip(true)
-            .background(Color::Literal(0x0b0d14)).end();
-    };
+        if session.phase == Phase::Choosing {
+            let mut selection = None;
+            scroll().width_percent(100.).height(0.).grow(1.).padding(16.).gap(8.).show(cx, |cx| {
+                for (index, terminal) in session.terminal_choices().iter().enumerate() {
+                    cx.keyed(index, |cx| {
+                        let label = tr!(lang, format!("恢复终端 #{}", terminal.number), format!("Resume terminal #{}", terminal.number));
+                        if button(label).height(44.).show(cx).clicked() {
+                            selection = Some(Some(index));
+                        }
+                    });
+                }
+                if button(tr!(lang, "新建终端", "New terminal")).height(44.).show(cx).clicked() {
+                    selection = Some(None);
+                }
+            });
+            if let Some(index) = selection {
+                session.choose_terminal(index);
+                cx.request_rebuild();
+            }
+        } else {
+            column().key("video").width_percent(100.).height(0.).grow(1.).clip(true)
+                .background(Color::Literal(0x0b0d14)).show(cx, |cx| { if let Some(surface) = &app.surface { hosted(surface).key(&session.code).revision(revision).width_full().height_full().show(cx); } });
+        }
+    });
 }
 
 /// Keeps the existing native surface slot and delegates terminal behavior to
@@ -247,6 +275,10 @@ impl Widget for Surface {
         }
     }
 
+    fn accepts_focus(&self) -> bool {
+        self.accepts_input()
+    }
+
     fn accepts_text_input(&self) -> bool {
         self.displaying_terminal
     }
@@ -325,29 +357,5 @@ impl Widget for Surface {
         {
             session.grid.set_frame_time(time);
         }
-    }
-
-    fn take_host_action(&mut self) -> Option<HostAction> {
-        let mut pane = self.terminal.borrow_mut();
-        if !pane.active_surface {
-            return None;
-        }
-        let session = pane.current_mut()?;
-        // Copy via the user's selection command is returned by handle_event.
-        // OSC 52 output from the peer cannot write the local clipboard.
-        while let Some(action) = session.grid.take_host_action() {
-            if !matches!(action, HostAction::SetClipboard(_)) {
-                return Some(action);
-            }
-        }
-        None
-    }
-
-    fn take_node_event(&mut self) -> Option<plico_renderer::WidgetNodeEvent> {
-        self.terminal
-            .borrow_mut()
-            .current_mut()?
-            .grid
-            .take_node_event()
     }
 }

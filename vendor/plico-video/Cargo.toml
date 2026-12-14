@@ -1,6 +1,6 @@
 [package]
 name = "plico-video"
-version = "0.4.3"
+version = "0.9.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -20,12 +20,12 @@ mpv-wgpu-gl = [
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libmpv2 = { version = "6", optional = true }
 libmpv2-sys = { version = "4.0.1", optional = true }
-plico-renderer = { git = "https://github.com/SunDoge/plico", rev = "96a690b9b81ef1bb166ac9586bb80a3b498a12e6", optional = true }
+plico-renderer = { git = "https://github.com/SunDoge/plico", tag = "v0.9.0", optional = true }
 plico-wgpu = { path = "../plico-wgpu", optional = true }
 snafu = { version = "0.9.2", optional = true }
-glow = { version = "0.17", optional = true }
+glow = { version = "0.18", optional = true }
 libloading = { version = "0.8", optional = true }
-wgpu = { version = "30", optional = true }
+wgpu = { version = "31", optional = true }
 
 [dev-dependencies]
 pollster = "1"

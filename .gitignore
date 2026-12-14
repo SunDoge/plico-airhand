@@ -1,2 +1,7 @@
 /target
 /reports
+
+/.bazel-vendor/
+/bazel-*
+
+/.anvix/

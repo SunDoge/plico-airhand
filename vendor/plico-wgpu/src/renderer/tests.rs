@@ -1,4 +1,139 @@
 #[test]
+#[ignore = "requires a working wgpu adapter"]
+fn group_backdrop_seed_overwrites_covered_pixels_and_clears_exposed_edges() {
+    let mut renderer = pollster::block_on(super::Renderer::new()).unwrap();
+    let context = crate::backdrop_context::Context::new(&renderer.device, [6, 5], [10., 20.]);
+    let pixel = |x, y| [x as u8 * 30, y as u8 * 40, 11, 255];
+    let source: Vec<_> = (0..5)
+        .flat_map(|y| (0..6).flat_map(move |x| pixel(x, y)))
+        .collect();
+    renderer.queue.write_texture(
+        context.texture.as_image_copy(),
+        &source,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(6 * 4),
+            rows_per_image: Some(5),
+        },
+        context.texture.size(),
+    );
+
+    let size = [4, 3];
+    for (x, y) in [(11, 21), (8, 22), (16, 20)] {
+        // Leave opaque pixels in the pooled target before each capture.
+        renderer.render(&[], size, [1.; 4], 0.).unwrap();
+        let mut encoder = renderer.device.create_command_encoder(&Default::default());
+        context.seed(
+            &mut encoder,
+            &renderer.target.as_ref().unwrap().view,
+            [x as f32, y as f32],
+        );
+        renderer.queue.submit([encoder.finish()]);
+        let (_, pixels) = renderer.read_retained_rgba().unwrap().unwrap();
+        for (index, actual) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let sx = x - 10 + index as i32 % 4;
+            let sy = y - 20 + index as i32 / 4;
+            let expected = if (0..6).contains(&sx) && (0..5).contains(&sy) {
+                pixel(sx, sy)
+            } else {
+                [0; 4]
+            };
+            assert_eq!(*actual, expected, "target ({x}, {y}), source ({sx}, {sy})");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a working wgpu adapter"]
+fn backdrop_group_composites_each_disjoint_scissor() {
+    let mut renderer = pollster::block_on(super::Renderer::new()).unwrap();
+    let size = [8, 3];
+    renderer.render(&[], size, [1.; 4], 0.).unwrap();
+    let make_view = |color: [u8; 4]| {
+        let context = crate::backdrop_context::Context::new(&renderer.device, size, [0.; 2]);
+        renderer.queue.write_texture(
+            context.texture.as_image_copy(),
+            &color.repeat(24),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(32),
+                rows_per_image: Some(3),
+            },
+            context.texture.size(),
+        );
+        context.view
+    };
+    let mut marker: super::Instance = bytemuck::Zeroable::zeroed();
+    marker.rect = [0., 0., 8., 3.];
+    marker.clip = marker.rect;
+    let group = super::backdrop::GroupComposite {
+        output: make_view([200, 140, 80, 255]),
+        backdrop: make_view([40, 60, 80, 255]),
+        backdrop_origin: [0.; 2],
+        marker,
+        alpha: 0.25,
+    };
+    let mut encoder = renderer.device.create_command_encoder(&Default::default());
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &renderer.target.as_ref().unwrap().view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    let areas = [[0, 0, 2, 3], [6, 0, 2, 3]];
+    assert_eq!(
+        renderer.composite_backdrop_group(group, [0.; 2], size, &areas, &mut pass),
+        2
+    );
+    drop(pass);
+    renderer.queue.submit([encoder.finish()]);
+    let (_, pixels) = renderer.read_retained_rgba().unwrap().unwrap();
+    for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        let expected = if (2..6).contains(&(index % 8)) {
+            [255; 4]
+        } else {
+            [80, 80, 80, 255]
+        };
+        assert_eq!(*pixel, expected, "pixel {index}");
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn dropping_class_pipeline_worker_cancels_and_joins() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_worker = cancelled.clone();
+    let (finished, observed) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !cancel_worker.load(Ordering::Relaxed) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker was not cancelled"
+            );
+            std::thread::yield_now();
+        }
+        finished.send(()).unwrap();
+    });
+    drop(super::ClassPipelineWorker {
+        cancelled,
+        thread: Some(thread),
+    });
+    assert_eq!(observed.try_recv(), Ok(()));
+}
+
+#[test]
 fn interior_clip_preserves_edges_masks_and_nonfill_instances() {
     use bytemuck::Zeroable;
     let mut base = super::Instance::zeroed();
@@ -29,6 +164,11 @@ fn interior_clip_preserves_edges_masks_and_nonfill_instances() {
         super::skip_interior_clip(&mut i);
         assert_eq!(i.clip_params[0], 1.);
     }
+    let mut rounded = base;
+    rounded.clip_params[0] = 2.;
+    rounded.mask_rect = [16.; 4];
+    assert!(!super::skip_interior_clip(&mut rounded));
+    assert_eq!(rounded.clip_params[0], 2.);
 }
 
 #[test]
@@ -79,11 +219,8 @@ fn unavailable_class_pipelines_fall_back_to_identical_general_pixels() {
         (layout, pixels)
     };
 
-    // Keep a sender alive so polling sees a genuinely pending warmup rather
-    // than a disconnected worker. Every exercised class must use the general pipeline.
-    let (_pending, receiver) = std::sync::mpsc::channel();
-    renderer.class_pipeline_rx = receiver;
-    renderer.class_pipelines = std::array::from_fn(|_| None);
+    // Keep all specialized pipelines logically unavailable for this frame.
+    renderer.class_pipelines_pending = true;
     renderer.force_general_pipelines(false);
     let fallback = renderer.render(&quads, [128, 128], [0.; 4], 0.).unwrap();
     assert_eq!(fallback, general);
@@ -124,7 +261,13 @@ fn interior_clip_matches_reference_pixels() {
     let mut renderer = pollster::block_on(super::Renderer::new()).unwrap();
     for general in [false, true] {
         renderer.force_general_pipelines(general);
-        for aa in [false, true] {
+        for (aa, rounded, contour) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
             for clip in [
                 [0., 0., 96., 80.],
                 [4.25, 5.75, 75.5, 60.25],
@@ -136,8 +279,16 @@ fn interior_clip_matches_reference_pixels() {
                             [8.25 + i as f32 * 8., 12.5, 18.25, 33.75],
                             [0.2, 0.6, 0.9, 0.6],
                         );
-                        q.radii = [0., 3., 7., 9.];
+                        if contour {
+                            q.radii = [7.; 4];
+                            q.shadow_smoothing = 1.;
+                        } else {
+                            q.radii = [0., 3., 7., 9.];
+                        }
                         q.clip = Some(clip);
+                        if rounded {
+                            q.clip_radii = [36.; 4];
+                        }
                         q.clip_antialias = aa;
                         q
                     })
@@ -151,104 +302,25 @@ fn interior_clip_matches_reference_pixels() {
                 let actual = renderer
                     .render(&quads, [96, 80], [0.1, 0.2, 0.3, 1.], 0.)
                     .unwrap();
-                if clip[0] == 0. {
+                if rounded || contour {
+                    assert_eq!(renderer.batch_stats().clip_coverage_skips, 0);
+                } else if clip[0] == 0. {
                     assert_eq!(renderer.batch_stats().clip_coverage_skips, 8);
                 }
-                assert_eq!(actual, reference, "general={general} aa={aa} clip={clip:?}");
+                assert_eq!(
+                    actual, reference,
+                    "general={general} aa={aa} rounded={rounded} contour={contour} clip={clip:?}"
+                );
             }
         }
     }
 }
 
 #[test]
-#[ignore = "manual timing experiment; includes GPU completion wait, no CI threshold"]
-fn profile_interior_clip() {
-    let mut renderer = pollster::block_on(super::Renderer::new()).unwrap();
-    let size = [1536, 1024];
-    let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("interior clip benchmark"),
-        size: wgpu::Extent3d {
-            width: size[0],
-            height: size[1],
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&Default::default());
-    let quads: Vec<_> = (0..2000)
-        .map(|i| {
-            let mut q = crate::Quad::new(
-                [
-                    8. + (i % 40) as f32 * 37.,
-                    8. + (i / 40) as f32 * 19.,
-                    32.,
-                    14.,
-                ],
-                [0.2, 0.5, 0.8, 0.8],
-            );
-            q.clip_antialias = true;
-            q
-        })
-        .collect();
-    let items: Vec<_> = quads.iter().map(crate::Draw::Quad).collect();
-    eprintln!("adapter={:?}", renderer.adapter_info());
-    for general in [false, true] {
-        renderer.force_general_pipelines(general);
-        let mut reference = Vec::new();
-        let mut optimized = Vec::new();
-        let mut skipped = 0;
-        // Alternate the paths per pair, and reverse order to avoid one path
-        // always paying the first-use/clock-ramp cost. No pixel readback.
-        for pair in 0..120 {
-            for off in if pair % 2 == 0 {
-                [true, false]
-            } else {
-                [false, true]
-            } {
-                renderer.profile_no_clip_skip = off;
-                let start = std::time::Instant::now();
-                renderer
-                    .render_to_view(
-                        &items,
-                        size,
-                        [1.; 4],
-                        0.,
-                        &view,
-                        wgpu::TextureFormat::Rgba8Unorm,
-                    )
-                    .unwrap();
-                renderer
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .unwrap();
-                if !off {
-                    skipped = renderer.batch_stats().clip_coverage_skips;
-                    assert_eq!(skipped, 2000);
-                }
-                if pair >= 20 {
-                    if off { &mut reference } else { &mut optimized }
-                        .push(start.elapsed().as_secs_f64() * 1e6);
-                }
-            }
-        }
-        reference.sort_by(f64::total_cmp);
-        optimized.sort_by(f64::total_cmp);
-        eprintln!(
-            "general={general} completed_frame_us reference_p50={:.2} reference_p95={:.2} optimized_p50={:.2} optimized_p95={:.2} skipped={}",
-            reference[50], reference[95], optimized[50], optimized[95], skipped
-        );
-    }
-}
-#[test]
 #[ignore = "requires a working wgpu adapter"]
 fn abandoned_prepared_frames_preserve_partial_damage_and_pixels() {
     use super::*;
-    use plico_renderer::{PaintScene, Scene};
+    use plico_renderer::Scene;
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
     let size = [128, 128];
     let background = [0., 0., 0., 1.];
@@ -265,8 +337,14 @@ fn abandoned_prepared_frames_preserve_partial_damage_and_pixels() {
         .prepare_scene_frame(&baseline, size, [1.; 4])
         .unwrap();
     assert!(!renderer.prepared_frame_unchanged(&other_background, true));
+    assert!(!renderer.skip_unchanged_prepared_frame(&other_background, true));
+    assert!(!renderer.skip_unchanged_prepared_frame(&probe, false));
+    assert!(renderer.scene_damage_coverage(size) > 0.);
+    assert!(renderer.skip_unchanged_prepared_frame(&probe, true));
+    assert_eq!(renderer.scene_damage_coverage(size), 0.);
     renderer.invalidate_scene_damage();
     assert!(!renderer.prepared_frame_unchanged(&probe, true));
+    assert!(!renderer.skip_unchanged_prepared_frame(&probe, true));
     renderer
         .render_scene(&baseline, size, background, true)
         .unwrap();
@@ -319,9 +397,8 @@ fn abandoned_prepared_frames_preserve_partial_damage_and_pixels() {
 #[ignore = "requires a working wgpu adapter"]
 fn stable_native_raster_windows_preserve_clipped_gpu_pixels() {
     use super::*;
+    use crate::image::premultiplied_rgba;
     use crate::{Draw, image::ImageQuad, native_raster_window::cache_window};
-    use peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
-    use std::sync::Arc;
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
     let ink = [0., 0., 1024., 64.];
     let visible = [160., 8., 224., 48.];
@@ -355,13 +432,7 @@ fn stable_native_raster_windows_preserve_clipped_gpu_pixels() {
         ]);
         ImageQuad::new(
             quad,
-            ImageData {
-                data: Blob::new(Arc::new(pixels)),
-                width: right - left,
-                height: bottom - top,
-                format: ImageFormat::Rgba8,
-                alpha_type: ImageAlphaType::AlphaPremultiplied,
-            },
+            premultiplied_rgba([right - left, bottom - top], pixels),
         )
     };
     for ratio in [0.75, 1., 1.25] {
@@ -385,15 +456,10 @@ fn stable_native_raster_windows_preserve_clipped_gpu_pixels() {
 #[test]
 #[ignore = "requires a working wgpu adapter"]
 fn coverage_masks_use_one_gpu_byte_per_pixel_without_aliasing_rgba_images() {
-    use peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
+    use crate::Draw;
+    use crate::image::premultiplied_rgba;
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let image = ImageData {
-        data: Blob::new(std::sync::Arc::new(vec![10, 20, 30, 40, 50, 60, 70, 80])),
-        format: ImageFormat::Rgba8,
-        alpha_type: ImageAlphaType::AlphaPremultiplied,
-        width: 2,
-        height: 1,
-    };
+    let image = premultiplied_rgba([2, 1], vec![10, 20, 30, 40, 50, 60, 70, 80]);
     renderer
         .images
         .get_mask(
@@ -411,11 +477,13 @@ fn coverage_masks_use_one_gpu_byte_per_pixel_without_aliasing_rgba_images() {
             &renderer.queue,
             &renderer.atlas_texture.layout,
             &image,
-            crate::image::ImageSampling {
+            &crate::image::ImageSampling {
                 quality: peniko::ImageQuality::Low,
                 extend: [peniko::Extend::Pad; 2],
                 mipmaps: false,
-            },
+                sample_mips: false,
+            }
+            .binding_key(&image),
         )
         .unwrap();
     assert_eq!(
@@ -425,13 +493,351 @@ fn coverage_masks_use_one_gpu_byte_per_pixel_without_aliasing_rgba_images() {
         ),
         (2, 10)
     );
+
+    // A wide mask bypasses the atlas and exercises the direct R8 upload.
+    let width = 130;
+    let alpha: Vec<_> = (0..width).map(|i| (i * 17) as u8).collect();
+    let rect = [0., 0., width as f32, 1.];
+    let rgba = crate::mask::CoverageMask {
+        rect,
+        image: premultiplied_rgba([width, 1], crate::coverage_pixels::expand_white(&alpha)),
+    };
+    let coverage = crate::mask::CoverageMask {
+        rect,
+        image: crate::mask::CoveragePixels::new(alpha.clone(), width, 1),
+    };
+    let fill = crate::Quad::new(rect, [1., 0., 0., 1.]);
+    let render = |renderer: &mut Renderer, mask| {
+        renderer
+            .render_items(&[mask, Draw::Quad(&fill)], [width, 1], [0.; 4], 0.)
+            .unwrap()
+    };
+    let expected = render(&mut renderer, Draw::SetMask(&rgba));
+    let actual = render(&mut renderer, Draw::SetCoverage(&coverage));
+    assert_eq!(actual, expected);
+    assert!(
+        actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(alpha)
+            .all(|(rgba, alpha)| { rgba[0].abs_diff(alpha) <= 1 && rgba[3].abs_diff(alpha) <= 1 })
+    );
+}
+
+#[test]
+#[ignore = "requires a working wgpu adapter"]
+fn texture_count_pressure_preserves_large_image_uploads() {
+    use crate::image::premultiplied_rgba;
+
+    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    let make_image =
+        |side| premultiplied_rgba([side, side], vec![255; side as usize * side as usize * 4]);
+    let photo = make_image(512);
+    let masks: Vec<_> = (0..256).map(|_| make_image(1)).collect();
+    let binding = crate::image::ImageSampling {
+        quality: peniko::ImageQuality::Low,
+        extend: [peniko::Extend::Pad; 2],
+        mipmaps: false,
+        sample_mips: false,
+    }
+    .binding_key(&photo);
+    let device = &renderer.device;
+    let queue = &renderer.queue;
+    let layout = &renderer.atlas_texture.layout;
+    renderer
+        .images
+        .get(device, queue, layout, &photo, &binding)
+        .unwrap();
+    for mask in &masks {
+        renderer
+            .images
+            .get_mask(device, queue, layout, mask)
+            .unwrap();
+    }
+
+    let (count, bytes, uploads, _) = renderer.images.stats();
+    assert_eq!(count, 256);
+    assert_eq!(bytes, photo.data.data().len() + 255);
+    renderer
+        .images
+        .get(device, queue, layout, &photo, &binding)
+        .unwrap();
+    assert_eq!(renderer.images.stats().2, uploads);
 }
 
 use super::*;
 #[test]
+#[ignore = "requires timestamp queries on a working wgpu adapter"]
+fn frame_timing_reports_color_backdrop_and_foreground_in_one_sample() {
+    use kurbo::{Affine, Rect};
+    use plico_renderer::{
+        Scene,
+        filter::{BlurEdge, GaussianBlur},
+    };
+
+    let instance = wgpu::Instance::new(crate::instance_descriptor());
+    let mut renderer = pollster::block_on(Renderer::new_compatible(&instance, None, true)).unwrap();
+    if !crate::mipmap::MipGenerator::supported(&renderer.device) {
+        return;
+    }
+    renderer.gpu_timer = gpu_timer::GpuTimer::new(&renderer.device, true);
+    let mut scene = Scene::new();
+    for sigma in [2., 5.] {
+        scene.push_layer(
+            peniko::Compose::SrcOver,
+            1.,
+            Affine::IDENTITY,
+            &Rect::new(4., 4., 36., 28.),
+            Some(GaussianBlur {
+                sigma,
+                edge: BlurEdge::Transparent,
+            }),
+        );
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            peniko::Color::WHITE,
+            None,
+            &Rect::new(4., 4., 18., 24.),
+        );
+        scene.pop_layer();
+    }
+    let source = plico_renderer::ShaderEffectSource::with_backdrop(
+        "fn plico_effect(uv:vec2f)->vec4f { return plico_backdrop_at(uv); }",
+        true,
+    )
+    .unwrap();
+    let mut text = plico_renderer::TextContext::new();
+    let mut paint = plico_renderer::widget::PaintContext::new(32., 32., 1., &mut text);
+    paint.draw_shader_effect(
+        plico_renderer::ShaderEffectId::new(),
+        source,
+        0.,
+        Vec::<f32>::new().into(),
+    );
+    scene.append_scene(paint.finish(), Affine::IDENTITY);
+    let timed = renderer
+        .render_scene(&scene, [48, 40], [0.; 4], false)
+        .unwrap();
+    let sample = renderer.take_gpu_stage_sample().unwrap();
+    assert_eq!(sample.foreground.len(), 2);
+    assert_eq!(sample.omitted_foreground, 0);
+    assert_eq!(sample.omitted_other, 0);
+    assert_eq!(sample.root_color.count, 2);
+    assert_eq!(sample.isolated_color.count, 2);
+    assert_eq!(
+        u64::from(sample.root_color.count + sample.isolated_color.count),
+        renderer.frame_budget().passes
+    );
+    if let Some(backdrop) = sample.backdrop {
+        assert_eq!(backdrop.count, 1);
+        assert!(backdrop.elapsed_ms > 0.);
+    }
+    assert_eq!(
+        sample.root_backdrop_draw.is_some(),
+        renderer
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+    );
+    if let Some(draw) = sample.root_backdrop_draw {
+        assert_eq!(draw.count, 1);
+        assert!(draw.elapsed_ms <= sample.frame_ms);
+    }
+    assert_eq!(sample.foreground[0].sigma, 2.);
+    assert_eq!(sample.foreground[1].sigma, 5.);
+    assert!(sample.foreground.iter().all(|layer| layer.elapsed_ms > 0.));
+    let elapsed: f64 = sample.foreground.iter().map(|layer| layer.elapsed_ms).sum();
+    assert!(elapsed <= sample.frame_ms);
+    assert!(renderer.take_gpu_stage_sample().is_none());
+    renderer.gpu_timer = None;
+    let untimed = renderer
+        .render_scene(&scene, [48, 40], [0.; 4], false)
+        .unwrap();
+    assert_eq!(timed, untimed);
+}
+
+#[test]
+#[ignore = "requires a working wgpu adapter"]
+fn animated_transparent_blur_reuses_nearby_layer_sizes_without_bleeding() {
+    use kurbo::{Affine, Rect};
+    use plico_renderer::{
+        Scene,
+        filter::{BlurEdge, GaussianBlur},
+    };
+    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    let mut separate = pollster::block_on(Renderer::new()).unwrap();
+    // Exercise both allocation plans with the same driver and animated clip.
+    renderer.in_place_foreground_blur = true;
+    renderer.force_layer_repaint = true;
+    separate.in_place_foreground_blur = false;
+    separate.force_layer_repaint = true;
+    let mut previous = None;
+    for width in 25..=28 {
+        let mut scene = Scene::new();
+        scene.push_layer(
+            peniko::Compose::SrcOver,
+            1.,
+            Affine::IDENTITY,
+            &Rect::new(4., 4., 4. + f64::from(width), 28.),
+            Some(GaussianBlur {
+                sigma: 2.,
+                edge: BlurEdge::Transparent,
+            }),
+        );
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            peniko::Color::WHITE,
+            None,
+            &Rect::new(4., 4., 36., 28.),
+        );
+        scene.pop_layer();
+        let rgba = renderer
+            .render_scene(&scene, [48, 40], [0.; 4], false)
+            .unwrap();
+        assert_eq!(
+            rgba,
+            separate
+                .render_scene(&scene, [48, 40], [0.; 4], false)
+                .unwrap()
+        );
+        let alpha = |x: u32, y: u32| rgba[((y * 48 + x) * 4 + 3) as usize];
+        assert_eq!(alpha(16, 16), 255);
+        assert_eq!(alpha(4 + width, 16), 0);
+        let budget = renderer.frame_budget();
+        assert!(budget.foreground_filter_pixels > 0);
+        assert_eq!(
+            budget.foreground_filter_samples,
+            budget.foreground_filter_pixels * 17
+        );
+        let layer = renderer.layer_pool.iter().flatten().next().unwrap();
+        let (blur, sampled_image) = layer.blur.as_ref().unwrap();
+        assert_eq!(blur.output, layer.target.texture);
+        assert!(std::rc::Rc::ptr_eq(sampled_image, &layer.image));
+        let [width, height] = layer.target.size.map(u64::from);
+        assert_eq!(renderer.layer_frame_bytes(), width * height * 8);
+        assert_eq!(separate.layer_frame_bytes(), width * height * 12);
+        let stats = renderer.layer_pool_stats();
+        if let Some(allocations) = previous {
+            assert_eq!((stats.allocations, stats.filter_allocations), allocations);
+        }
+        previous = Some((stats.allocations, stats.filter_allocations));
+    }
+}
+
+#[test]
+#[ignore = "requires a working wgpu adapter"]
+fn isolated_blur_damage_includes_changes_in_the_sampling_halo() {
+    use kurbo::{Affine, Rect};
+    use plico_renderer::{
+        Scene,
+        filter::{BlurEdge, GaussianBlur},
+    };
+    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    let mut full = pollster::block_on(Renderer::new()).unwrap();
+    let size = [128, 96];
+    let make = |x: f64, clip: Rect| {
+        let mut scene = Scene::new();
+        scene.push_layer(
+            peniko::Compose::SrcOver,
+            1.,
+            Affine::IDENTITY,
+            &clip,
+            Some(GaussianBlur {
+                sigma: 3.,
+                edge: BlurEdge::Transparent,
+            }),
+        );
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            peniko::Color::WHITE,
+            None,
+            &Rect::new(x, 20., x + 4., 40.),
+        );
+        scene.pop_layer();
+        scene
+    };
+    let clip = Rect::new(20., 16., 58., 48.);
+    let a = make(14., clip);
+    let first = renderer.render_scene(&a, size, [0.; 4], true).unwrap();
+    assert_eq!(
+        renderer.render_scene(&a, size, [0.; 4], true).unwrap(),
+        first
+    );
+    assert_eq!(renderer.scene_damage_coverage(size), 0.);
+    for changed in [
+        make(12., clip),
+        make(13., clip + kurbo::Vec2::new(1., 2.)),
+        Scene::new(),
+    ] {
+        let image = renderer
+            .render_scene(&changed, size, [0.; 4], true)
+            .unwrap();
+        assert_ne!(image, first);
+        assert!(renderer.scene_damage_coverage(size) > 0.);
+        assert!(renderer.scene_damage_coverage(size) < 0.25);
+        assert_eq!(
+            image,
+            full.render_scene(&changed, size, [0.; 4], false).unwrap()
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a working wgpu adapter"]
+fn transparent_blur_bounds_follow_ink_without_clipping_offscreen_samples() {
+    use kurbo::{Affine, Rect};
+    use plico_renderer::{
+        Scene,
+        filter::{BlurEdge, GaussianBlur},
+    };
+    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    let make = |edge, opacity| {
+        let mut scene = Scene::new();
+        scene.push_layer(
+            peniko::Compose::SrcOver,
+            opacity,
+            Affine::IDENTITY,
+            &Rect::new(0., 0., 240., 180.),
+            Some(GaussianBlur { sigma: 8., edge }),
+        );
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            peniko::Color::from_rgba8(240, 96, 64, 191),
+            None,
+            &Rect::new(-14.5, 53.25, 5.25, 68.75),
+        );
+        scene.pop_layer();
+        scene
+    };
+    let size = [240, 180];
+    let bounded = renderer
+        .render_scene(&make(BlurEdge::Transparent, 1.), size, [0.; 4], false)
+        .unwrap();
+    let bounded_bytes = renderer.layer_frame_bytes();
+    assert!(bounded[(53 * 240) * 4 + 3] > 0);
+    // The uncropped clamp target already has transparent pixels at its
+    // outermost edge, so both edge modes have the same effective samples.
+    let full = renderer
+        .render_scene(&make(BlurEdge::Clamp, 1.), size, [0.; 4], false)
+        .unwrap();
+    assert_eq!(bounded, full);
+    assert!(bounded_bytes * 4 < renderer.layer_frame_bytes());
+    let hidden = renderer
+        .render_scene(&make(BlurEdge::Transparent, 0.), size, [0.; 4], false)
+        .unwrap();
+    assert!(hidden.iter().all(|value| *value == 0));
+    assert_eq!(renderer.layer_frame_bytes(), 0);
+}
+
+#[test]
 #[ignore = "requires a working wgpu adapter"]
 fn accepted_material_replacement_invalidates_layers_and_damage_but_rejection_does_not() {
-    use plico_renderer::{PaintScene, Scene};
+    use plico_renderer::Scene;
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
     let mut scene = Scene::new();
     scene.push_layer(
@@ -439,7 +845,6 @@ fn accepted_material_replacement_invalidates_layers_and_damage_but_rejection_doe
         0.5,
         kurbo::Affine::IDENTITY,
         &kurbo::Rect::new(0., 0., 16., 16.),
-        None,
         None,
     );
     scene.fill(
@@ -547,256 +952,6 @@ fn cpu_mip_fallback_matches_gpu_for_borrowed_and_converted_uploads() {
 }
 
 #[test]
-#[ignore = "manual GPU staging comparison; run with --ignored --nocapture"]
-fn profile_explicit_staging_against_queue_write_texture() {
-    use std::time::Instant;
-    let renderer = pollster::block_on(Renderer::new()).unwrap();
-    eprintln!("adapter: {:?}", renderer.adapter_info());
-    for [width, height] in [[4096u32, 3072u32], [4095, 3071]] {
-        let source: Vec<u8> = (0..width as usize * height as usize * 4)
-            .map(|i| (i % 251) as u8)
-            .collect();
-        for mapped in [false, true] {
-            let mut samples = Vec::new();
-            for index in 0..7 {
-                let oracle = renderer.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: None,
-                    size: 768,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                renderer
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .unwrap();
-                let start = Instant::now();
-                let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("upload staging comparison"),
-                    size: wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                });
-                let mut encoder = renderer.device.create_command_encoder(&Default::default());
-                let destination = wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                };
-                if mapped {
-                    let pitch = (width * 4).div_ceil(256) * 256;
-                    let upload = renderer.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("explicit staging comparison"),
-                        size: u64::from(pitch) * u64::from(height),
-                        usage: wgpu::BufferUsages::COPY_SRC,
-                        mapped_at_creation: true,
-                    });
-                    {
-                        let mut data = upload.slice(..).get_mapped_range_mut().unwrap();
-                        for (row, input) in source.chunks_exact(width as usize * 4).enumerate() {
-                            let start = row * pitch as usize;
-                            data.slice(start..start + input.len())
-                                .copy_from_slice(input);
-                        }
-                    }
-                    upload.unmap();
-                    encoder.copy_buffer_to_texture(
-                        wgpu::TexelCopyBufferInfo {
-                            buffer: &upload,
-                            layout: wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(pitch),
-                                rows_per_image: None,
-                            },
-                        },
-                        destination,
-                        texture.size(),
-                    );
-                } else {
-                    renderer.queue.write_texture(
-                        destination,
-                        &source,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(width * 4),
-                            rows_per_image: None,
-                        },
-                        texture.size(),
-                    );
-                }
-                let points = [[0, 0], [width / 2, height / 2], [width - 1, height - 1]];
-                for (slot, [x, y]) in points.into_iter().enumerate() {
-                    encoder.copy_texture_to_buffer(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d { x, y, z: 0 },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyBufferInfo {
-                            buffer: &oracle,
-                            layout: wgpu::TexelCopyBufferLayout {
-                                offset: slot as u64 * 256,
-                                bytes_per_row: Some(256),
-                                rows_per_image: None,
-                            },
-                        },
-                        wgpu::Extent3d {
-                            width: 1,
-                            height: 1,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
-                renderer.queue.submit([encoder.finish()]);
-                let cpu = start.elapsed();
-                let start = Instant::now();
-                let (tx, rx) = std::sync::mpsc::channel();
-                oracle
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |result| {
-                        tx.send(result).unwrap();
-                    });
-                renderer
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .unwrap();
-                rx.recv().unwrap().unwrap();
-                let wait = start.elapsed();
-                let actual = oracle.slice(..).get_mapped_range().unwrap();
-                for (slot, [x, y]) in points.into_iter().enumerate() {
-                    let offset = (y as usize * width as usize + x as usize) * 4;
-                    assert_eq!(
-                        &actual[slot * 256..slot * 256 + 4],
-                        &source[offset..offset + 4]
-                    );
-                }
-                if index == 0 {
-                    eprintln!("{width}x{height} mapped={mapped} first: cpu={cpu:?}, wait={wait:?}");
-                } else {
-                    samples.push((cpu, wait));
-                }
-            }
-            samples.sort_by_key(|sample| sample.0);
-            let mut waits: Vec<_> = samples.iter().map(|sample| sample.1).collect();
-            waits.sort();
-            let mut totals: Vec<_> = samples.iter().map(|sample| sample.0 + sample.1).collect();
-            totals.sort();
-            eprintln!(
-                "{width}x{height} mapped={mapped} paired_total_upper_median={:?}",
-                totals[3]
-            );
-            eprintln!(
-                "{width}x{height} mapped={mapped} warm n=6: cpu_upper_median={:?}, wait_upper_median={:?}",
-                samples[3].0, waits[3]
-            );
-        }
-    }
-}
-
-#[test]
-#[ignore = "manual GPU upload profile; run with --ignored --nocapture"]
-fn profile_image_upload_cpu_and_gpu_wait() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("off")),
-        )
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-        .with_ansi(false)
-        .with_test_writer()
-        .try_init();
-    use peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
-    use std::{sync::Arc, time::Instant};
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    assert!(crate::mipmap::MipGenerator::supported(&renderer.device));
-    eprintln!("adapter: {:?}", renderer.adapter_info());
-    for size in [[4096, 3072], [4095, 3071]] {
-        let pixels = vec![128u8; size[0] as usize * size[1] as usize * 4];
-        for (mode, cpu, mipmaps) in [
-            ("base-only", false, false),
-            ("cpu-mips", true, true),
-            ("gpu-mips", false, true),
-        ] {
-            renderer.trim_image_cache();
-            // Reset the test override and pipeline outside the measured interval.
-            renderer.images = Default::default();
-            if cpu {
-                renderer.images.force_cpu_mips();
-            }
-            let mut samples = Vec::new();
-            for index in 0..7 {
-                let source = ImageData {
-                    data: Blob::new(Arc::new(pixels.clone())),
-                    width: size[0],
-                    height: size[1],
-                    format: ImageFormat::Rgba8,
-                    alpha_type: ImageAlphaType::AlphaPremultiplied,
-                };
-                renderer
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .unwrap();
-                let start = Instant::now();
-                let image = renderer
-                    .images
-                    .get(
-                        &renderer.device,
-                        &renderer.queue,
-                        &renderer.atlas_texture.layout,
-                        &source,
-                        crate::image::ImageSampling {
-                            quality: peniko::ImageQuality::High,
-                            extend: [peniko::Extend::Pad; 2],
-                            mipmaps,
-                        },
-                    )
-                    .unwrap();
-                // This profile bypasses frame encoding, so explicitly submit
-                // the cache's deferred mip work. Production prepends it to the
-                // frame's single submission.
-                if let Some(mips) = renderer.images.pending_mip_commands(&renderer.device) {
-                    renderer.queue.submit([mips]);
-                    renderer.images.commit_pending_mips();
-                } else {
-                    renderer.queue.submit([]);
-                }
-                let cpu_time = start.elapsed();
-                let wait = Instant::now();
-                renderer
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .unwrap();
-                let gpu_wait = wait.elapsed();
-                std::hint::black_box(image);
-                if index == 0 {
-                    eprintln!(
-                        "{size:?} mode={mode} first: cpu={cpu_time:?}, subsequent_wait={gpu_wait:?}"
-                    );
-                } else {
-                    samples.push((cpu_time, gpu_wait));
-                }
-            }
-            samples.sort_by_key(|sample| sample.0);
-            let mut waits: Vec<_> = samples.iter().map(|sample| sample.1).collect();
-            waits.sort();
-            eprintln!(
-                "{size:?} mode={mode} warm n=6: cpu_upper_median={:?}, wait_upper_median={:?}",
-                samples[3].0, waits[3]
-            );
-        }
-    }
-}
-
-#[test]
 #[ignore = "requires a working wgpu adapter"]
 fn gpu_mip_levels_match_cpu_area_reference_and_preserve_premultiplication() {
     let renderer = pollster::block_on(Renderer::new()).unwrap();
@@ -815,23 +970,17 @@ fn gpu_mip_levels_match_cpu_area_reference_and_preserve_premultiplication() {
             })
             .collect();
         let levels = 32 - size[0].max(size[1]).leading_zeros();
-        let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("mip CPU oracle"),
-            size: wgpu::Extent3d {
-                width: size[0],
-                height: size[1],
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: levels,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
+        let texture = crate::texture::create_2d(
+            &renderer.device,
+            Some("mip CPU oracle"),
+            crate::texture::extent_2d(size),
+            levels,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        );
         renderer.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -926,28 +1075,29 @@ fn gpu_mip_levels_match_cpu_area_reference_and_preserve_premultiplication() {
 #[test]
 #[ignore = "requires a working wgpu adapter"]
 fn mip_uploads_remain_retryable_and_join_the_frame_submission() {
+    use crate::image::premultiplied_rgba;
     use crate::{Draw, image::ImageQuad};
-    use peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
-    use std::sync::Arc;
 
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
     assert!(crate::mipmap::MipGenerator::supported(&renderer.device));
-    let image = ImageQuad::new(
+    let mut image = ImageQuad::new(
         Quad::new([0., 0., 16., 16.], [1.; 4]),
-        ImageData {
-            data: Blob::new(Arc::new(vec![128; 65 * 67 * 4])),
-            width: 65,
-            height: 67,
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-        },
+        premultiplied_rgba([65, 67], vec![128; 65 * 67 * 4]),
     );
+    image.quality = peniko::ImageQuality::Low;
+    renderer
+        .render_items(&[Draw::Image(&image)], [32, 32], [0.; 4], 0.)
+        .unwrap();
+    assert_eq!(renderer.frame_budget().command_buffers, 1);
+    let uploads = renderer.image_cache_stats().2;
+    image.quality = peniko::ImageQuality::Medium;
     let draws = [Draw::Image(&image)];
 
     let abandoned = renderer
         .encode_frame(&draws, [32, 32], [0.; 4], 0.)
         .unwrap();
     assert_eq!(renderer.images.pending_mip_count(), 1);
+    assert_eq!(renderer.image_cache_stats().2, uploads);
     assert!(!renderer.frame_prefix_commands.is_empty());
     renderer.frame_prefix_commands.clear();
     drop(abandoned);
@@ -1066,7 +1216,7 @@ fn cache_trim_dispatches_completed_work_and_preserves_retained_pixels() {
 #[test]
 #[ignore = "requires a working wgpu adapter"]
 fn geometry_trim_releases_peak_capacity_preserves_pixels_and_keeps_pipelines_hot() {
-    use plico_renderer::{PaintScene, Scene};
+    use plico_renderer::Scene;
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
     let mut scene = Scene::new();
     for _ in 0..1024 {
@@ -1120,7 +1270,7 @@ fn geometry_trim_releases_peak_capacity_preserves_pixels_and_keeps_pipelines_hot
 #[ignore = "requires a working wgpu adapter"]
 fn encoded_layers_release_scene_owners_before_submission_and_after_failure() {
     use kurbo::{Affine, Rect};
-    use plico_renderer::{PaintScene, Scene};
+    use plico_renderer::Scene;
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
     let mut scene = Scene::new();
     for alpha in [0.8, 0.7] {
@@ -1129,7 +1279,6 @@ fn encoded_layers_release_scene_owners_before_submission_and_after_failure() {
             alpha,
             Affine::IDENTITY,
             &Rect::new(0., 0., 32., 32.),
-            None,
             None,
         );
     }
@@ -1164,6 +1313,14 @@ fn encoded_layers_release_scene_owners_before_submission_and_after_failure() {
         1,
         "isolated and backdrop-reading child layers share the frame submission"
     );
+    let scratch_bytes = renderer
+        .layer_pass_scratch
+        .iter()
+        .map(PassScratch::instance_bytes)
+        .collect::<Vec<_>>();
+    assert_eq!(scratch_bytes.len(), 2);
+    assert!(scratch_bytes.iter().all(|&bytes| bytes > 0));
+    assert!(renderer.instance_storage_bytes().1 >= scratch_bytes.iter().sum::<usize>());
     assert_eq!(
         renderer.frame_budget().command_buffers,
         1,
@@ -1171,6 +1328,16 @@ fn encoded_layers_release_scene_owners_before_submission_and_after_failure() {
     );
     let budget = renderer.frame_budget();
     assert!(budget.passes >= 2, "root and isolated passes are counted");
+    let batches = renderer.batch_stats();
+    assert_eq!(batches.layer_color_passes, 2);
+    assert_eq!(batches.group_color_resumes, 2);
+    assert_eq!(batches.backdrop_color_resumes, 1);
+    assert_eq!(
+        budget.passes,
+        1 + batches.layer_color_passes
+            + batches.group_color_resumes
+            + batches.backdrop_color_resumes,
+    );
     assert!(
         budget.layer_bytes > 0,
         "isolated texture payload is counted"
@@ -1206,6 +1373,12 @@ fn encoded_layers_release_scene_owners_before_submission_and_after_failure() {
         }
         let encoder = renderer.encode_frame(&draws, [32, 32], [0.; 4], 0.);
         assert_eq!(encoder.is_err(), fail);
+        for scratch in &renderer.layer_pass_scratch {
+            assert!(scratch.images.is_empty());
+            assert!(scratch.image_slots.is_empty());
+            assert!(scratch.backdrops.is_empty());
+            assert!(scratch.deferred_layers.is_empty());
+        }
         drop(draws);
         drop(prepared);
         renderer.trim_raster_cache();
@@ -1225,32 +1398,40 @@ fn encoded_layers_release_scene_owners_before_submission_and_after_failure() {
             .unwrap(),
         expected
     );
+    renderer
+        .render_scene(&Scene::new(), [32, 32], [0.; 4], false)
+        .unwrap();
+    assert_eq!(renderer.occlusion_scratch.len(), 3);
+    assert_eq!(
+        renderer
+            .layer_pass_scratch
+            .iter()
+            .map(PassScratch::instance_bytes)
+            .collect::<Vec<_>>(),
+        scratch_bytes
+    );
+    renderer.trim_geometry_buffers();
+    assert!(renderer.layer_pass_scratch.is_empty());
+    assert!(renderer.occlusion_scratch.is_empty());
 }
 
 #[test]
 #[ignore = "requires a working wgpu adapter"]
 fn encoded_frames_release_temporary_image_owners_on_success_and_failure() {
+    use crate::image::premultiplied_rgba;
     use crate::{Draw, image::ImageQuad};
-    use peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
-    use std::sync::Arc;
     let instance = wgpu::Instance::new(crate::instance_descriptor());
     let mut renderer = pollster::block_on(Renderer::new_compatible(&instance, None, true)).unwrap();
     let image = ImageQuad::new(
         Quad::new([0., 0., 8., 8.], [1.; 4]),
-        ImageData {
-            data: Blob::new(Arc::new(vec![255u8, 0, 0, 255])),
-            width: 1,
-            height: 1,
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-        },
+        premultiplied_rgba([1, 1], vec![255, 0, 0, 255]),
     );
     let pixels = renderer
         .render_items(&[Draw::Image(&image)], [16, 16], [0.; 4], 0.)
         .unwrap();
     assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
-    assert!(renderer.frame_images.is_empty());
-    assert!(renderer.frame_image_slots.is_empty());
+    assert!(renderer.pass_scratch.images.is_empty());
+    assert!(renderer.pass_scratch.image_slots.is_empty());
     // A second upload fails after the first image has entered the pass table.
     let mut truncated = ImageQuad::new(image.quad, image.image.clone());
     truncated.image.width = 2;
@@ -1264,8 +1445,8 @@ fn encoded_frames_release_temporary_image_owners_on_success_and_failure() {
             )
             .is_err()
     );
-    assert!(renderer.frame_images.is_empty());
-    assert!(renderer.frame_image_slots.is_empty());
+    assert!(renderer.pass_scratch.images.is_empty());
+    assert!(renderer.pass_scratch.image_slots.is_empty());
     assert!(
         renderer.pending_gpu_slot.is_none(),
         "a failed shared encoder must release its timestamp slot"
@@ -1278,11 +1459,11 @@ fn encoded_frames_release_temporary_image_owners_on_success_and_failure() {
     );
 }
 
-#[cfg(feature = "window")]
+#[cfg(feature = "surface")]
 #[test]
 #[ignore = "requires a working wgpu adapter"]
 fn startup_frame_is_complete_before_exposure_without_readback_allocation() {
-    use plico_renderer::{PaintScene, Scene};
+    use plico_renderer::Scene;
     let mut scene = Scene::new();
     scene.fill(
         peniko::Fill::NonZero,
@@ -1300,9 +1481,10 @@ fn startup_frame_is_complete_before_exposure_without_readback_allocation() {
         .plan_scene_frame(&scene, [48, 32], [0.; 4], true)
         .unwrap();
     assert!(!plan.unchanged());
-    let copy = renderer
-        .prime_scene_plan(plan, wgpu::TextureFormat::Bgra8Unorm)
+    renderer
+        .prepare_present(wgpu::TextureFormat::Bgra8Unorm)
         .unwrap();
+    let copy = renderer.prime_scene_plan(plan).unwrap();
     assert_eq!(
         renderer.target_storage_bytes().1,
         0,
@@ -1322,7 +1504,7 @@ fn startup_frame_is_complete_before_exposure_without_readback_allocation() {
         "startup retains the complete target, not a duplicate image"
     );
 }
-#[cfg(feature = "window")]
+#[cfg(feature = "surface")]
 #[test]
 #[ignore = "requires a working wgpu adapter"]
 fn failed_acquisition_discards_encoded_work_and_requires_a_fresh_frame() {
@@ -1366,7 +1548,7 @@ fn failed_acquisition_discards_encoded_work_and_requires_a_fresh_frame() {
 #[test]
 #[ignore = "requires a working wgpu adapter"]
 fn trimming_idle_target_releases_storage_and_rebuilds_unchanged_scene_pixels() {
-    use plico_renderer::{PaintScene, Scene};
+    use plico_renderer::Scene;
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
     let mut scene = Scene::new();
     scene.fill(
@@ -1429,20 +1611,14 @@ fn trimming_idle_target_releases_storage_and_rebuilds_unchanged_scene_pixels() {
 fn scene_present_skip_requires_valid_retained_target() {
     use plico_renderer::Scene;
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d {
-            width: 32,
-            height: 32,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
+    let texture = crate::texture::create_2d(
+        &renderer.device,
+        None,
+        crate::texture::extent_2d([32, 32]),
+        1,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
     let view = texture.create_view(&Default::default());
     let scene = Scene::new();
     let draw = |renderer: &mut Renderer, background| {
@@ -1470,54 +1646,71 @@ fn scene_present_skip_requires_valid_retained_target() {
 #[test]
 #[ignore = "requires a working wgpu adapter"]
 fn gpu_present_preserves_encoded_pixels_on_unorm_and_srgb_targets() {
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    let first = pollster::block_on(Renderer::new()).unwrap();
+    let second = Renderer::with_pipelines(
+        first.adapter.clone(),
+        first.device.clone(),
+        first.queue.clone(),
+        first.pipelines.clone(),
+        false,
+    );
+    let mut renderers = [first, second];
     let mut q = Quad::new([2.25, 3.5, 24., 23.], [0.15, 0.35, 0.65, 0.7]);
     q.radii = [5.; 4];
     q.colors[1] = [0.65, 0.2, 0.1, 0.3];
-    let mut previous: Option<([u32; 2], wgpu::TextureView)> = None;
-    for (index, (size, format)) in [
-        ([32, 32], wgpu::TextureFormat::Rgba8Unorm),
-        ([32, 32], wgpu::TextureFormat::Rgba8Unorm),
-        ([64, 48], wgpu::TextureFormat::Rgba8Unorm),
-        ([32, 32], wgpu::TextureFormat::Rgba8UnormSrgb),
-        ([32, 32], wgpu::TextureFormat::Bgra8Unorm),
-        ([32, 32], wgpu::TextureFormat::Bgra8UnormSrgb),
+    let mut previous = [None::<([u32; 2], wgpu::TextureView)>, None];
+    for (index, (window, size, format, copy)) in [
+        (0, [32, 32], wgpu::TextureFormat::Rgba8Unorm, false),
+        (0, [32, 32], wgpu::TextureFormat::Rgba8Unorm, true),
+        (0, [64, 48], wgpu::TextureFormat::Rgba8Unorm, true),
+        (1, [32, 32], wgpu::TextureFormat::Rgba8Unorm, false),
+        (1, [32, 32], wgpu::TextureFormat::Rgba8UnormSrgb, false),
+        (0, [32, 32], wgpu::TextureFormat::Rgba8UnormSrgb, false),
+        (0, [32, 32], wgpu::TextureFormat::Bgra8Unorm, false),
+        (1, [32, 32], wgpu::TextureFormat::Bgra8Unorm, false),
+        (0, [32, 32], wgpu::TextureFormat::Bgra8UnormSrgb, false),
+        (1, [48, 32], wgpu::TextureFormat::Bgra8UnormSrgb, false),
+        (1, [48, 32], wgpu::TextureFormat::Rgba8Unorm, false),
     ]
     .into_iter()
     .enumerate()
     {
+        let renderer = &mut renderers[window];
+        let previous = &mut previous[window];
         // Changed content catches a stale binding after target replacement.
-        q.colors[0][0] = 0.1 + index as f32 * 0.1;
+        q.colors[0][0] = 0.1 + index as f32 * 0.075;
         let expected = renderer.render(&[q], size, [0.; 4], 0.).unwrap();
         let source = renderer.target.as_ref().unwrap().view.clone();
-        if let Some((old_size, old_view)) = &previous {
+        if let Some((old_size, old_view)) = previous.as_ref() {
             assert_eq!(*old_size == size, *old_view == source);
         }
-        previous = Some((size, source));
-        let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("present oracle"),
-            size: wgpu::Extent3d {
-                width: size[0],
-                height: size[1],
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+        *previous = Some((size, source));
+        let texture = crate::texture::create_2d(
+            &renderer.device,
+            Some("present oracle"),
+            crate::texture::extent_2d(size),
+            1,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        renderer
-            .render_to_view(
-                &[crate::Draw::Quad(&q)],
-                size,
-                [0.; 4],
-                0.,
-                &texture.create_view(&Default::default()),
-                format,
-            )
-            .unwrap();
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+        );
+        let draws = [crate::Draw::Quad(&q)];
+        if copy {
+            let encoder = renderer.encode_frame(&draws, size, [0.; 4], 0.).unwrap();
+            renderer.submit_present_copy(encoder, &texture).unwrap();
+        } else {
+            renderer
+                .render_to_view(
+                    &draws,
+                    size,
+                    [0.; 4],
+                    0.,
+                    &texture.create_view(&Default::default()),
+                    format,
+                )
+                .unwrap();
+        }
         let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 256 * u64::from(size[1]),
@@ -1585,231 +1778,67 @@ fn gpu_present_preserves_encoded_pixels_on_unorm_and_srgb_targets() {
 }
 #[test]
 #[ignore = "requires a working wgpu adapter"]
-fn tiled_gaussian_matches_direct_sampling_for_edges_and_partial_tiles() {
+fn transparent_blur_replays_moving_ink_without_sampling_stale_rows() {
     use kurbo::{Affine, Rect};
-    use peniko::{BlendMode, Color, Fill};
     use plico_renderer::{
-        PaintScene, Scene,
+        Scene,
         filter::{BlurEdge, GaussianBlur},
     };
-    use std::sync::Arc;
-    let mut tiled = pollster::block_on(Renderer::new()).unwrap();
+
+    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    if !crate::mipmap::MipGenerator::supported(&renderer.device) {
+        return;
+    }
     let mut reference = pollster::block_on(Renderer::new()).unwrap();
-    tiled.blur = Some(crate::blur::Blur::tiled(&tiled.device));
-    for sigma in [0.3, 3., 18., 64.] {
-        for edge in [
-            BlurEdge::Transparent,
-            BlurEdge::Clamp,
-            BlurEdge::Repeat,
-            BlurEdge::Mirror,
-        ] {
-            let mut scene = Scene::new();
-            scene.push_layer(
-                BlendMode::default(),
-                0.7,
-                Affine::IDENTITY,
-                &Rect::new(1.5, 2.25, 46.5, 30.75),
-                Some(Arc::new(GaussianBlur { sigma, edge }.into_filter())),
-                None,
-            );
-            scene.fill(
-                Fill::NonZero,
-                Affine::IDENTITY,
-                Color::from_rgba8(200, 30, 100, 173),
-                None,
-                &Rect::new(-200., -300., 17.5, 400.),
-            );
-            scene.pop_layer();
-            let a = tiled
-                .render_scene(&scene, [49, 35], [0.; 4], false)
-                .unwrap();
-            let b = reference
-                .render_scene(&scene, [49, 35], [0.; 4], false)
-                .unwrap();
-            for (i, (a, b)) in a.iter().zip(&b).enumerate() {
-                assert!(
-                    a.abs_diff(*b) <= 1,
-                    "sigma={sigma} edge={edge:?} byte={i}: {a}/{b}"
-                );
-            }
-        }
-    }
-}
-#[test]
-#[ignore = "manual GPU timing experiment; not a CI performance threshold"]
-fn profile_gaussian_workspace_cost() {
-    use kurbo::{Affine, Rect};
-    use peniko::{BlendMode, Color, Fill};
-    use plico_renderer::{
-        PaintScene, Scene,
-        filter::{BlurEdge, GaussianBlur},
-    };
-    use std::{sync::Arc, time::Instant};
-    fn percentiles(values: &mut [f64]) -> (f64, f64) {
-        values.sort_by(f64::total_cmp);
-        (
-            values[values.len() / 2],
-            values[(values.len() * 95 / 100).min(values.len() - 1)],
-        )
-    }
-    let instance = wgpu::Instance::new(crate::instance_descriptor());
-    let mut renderer = pollster::block_on(Renderer::new_compatible(&instance, None, true)).unwrap();
-    if std::env::var_os("PLICO_TEST_TILED_BLUR").is_some() {
-        renderer.blur = Some(crate::blur::Blur::tiled(&renderer.device));
-        eprintln!("test-only tiled kernel selected");
-    }
-    eprintln!("adapter={:?}", renderer.adapter_info());
-    for (width, height, sigma) in [(128, 96, 3.), (384, 256, 3.), (384, 256, 18.)] {
-        let size = [width, height];
-        let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Gaussian timing destination"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        // Build outside all timing intervals. Both policies replay identical
-        // scene snapshots; neither performs CPU readback or swapchain present.
-        let scenes: Vec<_> = (0..32)
-            .map(|frame| {
-                let mut scene = Scene::new();
-                scene.push_layer(
-                    BlendMode::default(),
-                    0.8,
-                    Affine::IDENTITY,
-                    &Rect::new(8., 8., width as f64 - 8., height as f64 - 8.),
-                    Some(Arc::new(
-                        GaussianBlur {
-                            sigma,
-                            edge: BlurEdge::Transparent,
-                        }
-                        .into_filter(),
-                    )),
-                    None,
-                );
-                scene.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
-                    Color::from_rgb8(50, 120, 230),
-                    None,
-                    &Rect::new(
-                        0.,
-                        0.,
-                        width as f64 * 0.6 + frame as f64 * 0.25,
-                        height as f64,
-                    ),
-                );
-                scene.pop_layer();
-                scene
+    let size = [72, 72];
+    for y in [2., 9., 3., 12.5] {
+        let mut scene = Scene::new();
+        scene.push_layer(
+            peniko::Compose::SrcOver,
+            0.8,
+            Affine::IDENTITY,
+            &Rect::new(12.5, 28.25, 61.75, 66.),
+            Some(GaussianBlur {
+                sigma: 12.,
+                edge: BlurEdge::Transparent,
+            }),
+        );
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            peniko::Color::from_rgba8(210, 64, 143, 196),
+            None,
+            &Rect::new(19.25, y, 29.75, y + 19.75),
+        );
+        scene.pop_layer();
+        let pixels = renderer.render_scene(&scene, size, [0.; 4], false).unwrap();
+        let prepared = reference.prepare_scene(&scene, size).unwrap();
+        let mut draws = prepared.draws();
+        let (index, layer) = draws
+            .iter()
+            .enumerate()
+            .find_map(|(index, draw)| match *draw {
+                crate::Draw::Layer(layer) => Some((index, layer)),
+                _ => None,
             })
-            .collect();
-        // Reversed second pair reduces attribution to first-run warming.
-        for clear in [false, true, true, false] {
-            renderer.trim_layer_pool();
-            for scene in scenes.iter().take(8) {
-                if clear {
-                    renderer.trim_layer_pool();
-                }
-                renderer
-                    .render_scene_to_view(
-                        scene,
-                        size,
-                        [1.; 4],
-                        false,
-                        &view,
-                        wgpu::TextureFormat::Rgba8Unorm,
-                    )
-                    .unwrap();
-                renderer
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .unwrap();
-            }
-            let before = renderer.layer_pool_stats();
-            let mut submission = Vec::new();
-            let mut completion = Vec::new();
-            let mut gpu = Vec::new();
-            for scene in &scenes {
-                let start = Instant::now();
-                if clear {
-                    renderer.trim_layer_pool();
-                }
-                renderer
-                    .render_scene_to_view(
-                        scene,
-                        size,
-                        [1.; 4],
-                        false,
-                        &view,
-                        wgpu::TextureFormat::Rgba8Unorm,
-                    )
-                    .unwrap();
-                submission.push(start.elapsed().as_secs_f64() * 1000.);
-                renderer
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .unwrap();
-                completion.push(start.elapsed().as_secs_f64() * 1000.);
-                if let Some(time) = renderer.layer_pool.iter().flatten().find_map(|entry| {
-                    entry
-                        .blur
-                        .as_ref()
-                        .and_then(|(work, _)| work.timing.as_ref())
-                }) {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    time.readback
-                        .slice(..)
-                        .map_async(wgpu::MapMode::Read, move |r| {
-                            let _ = tx.send(r);
-                        });
-                    renderer
-                        .device
-                        .poll(wgpu::PollType::wait_indefinitely())
-                        .unwrap();
-                    rx.recv().unwrap().unwrap();
-                    let data = time.readback.slice(..).get_mapped_range().unwrap();
-                    let ticks: Vec<_> = data
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .map(|b| u64::from_ne_bytes(*b))
-                        .collect();
-                    gpu.push(
-                        (ticks[1].wrapping_sub(ticks[0]) as f64
-                            + ticks[3].wrapping_sub(ticks[2]) as f64)
-                            * renderer.queue.get_timestamp_period() as f64
-                            / 1e6,
-                    );
-                    drop(data);
-                    time.readback.unmap();
-                }
-            }
-            let stats = renderer.layer_pool_stats();
-            let (submit50, submit95) = percentiles(&mut submission);
-            let (done50, done95) = percentiles(&mut completion);
-            if !gpu.is_empty() {
-                let (p50, p95) = percentiles(&mut gpu);
-                eprintln!(
-                    "blur_gpu_ms {width}x{height} sigma={sigma} clear={clear} p50={p50:.3} p95={p95:.3}"
-                );
-            } else {
-                eprintln!("GPU timestamps unavailable on this adapter");
-            }
-            eprintln!(
-                "blur {width}x{height} sigma={sigma} clear={clear} submission_ms p50={submit50:.3} p95={submit95:.3} completion_ms p50={done50:.3} p95={done95:.3} workspace_allocations={} resident_bytes={}",
-                stats.filter_allocations - before.filter_allocations,
-                stats.retained_bytes
-            );
-        }
+            .expect("expected an isolated layer");
+        let mut full_layer = layer.clone();
+        full_layer.source_ink = None;
+        draws[index] = crate::Draw::Layer(&full_layer);
+        let expected = reference.render_items(&draws, size, [0.; 4], 0.).unwrap();
+        assert!(
+            pixels
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.abs_diff(*b) <= 1)
+        );
+        assert!(pixels.iter().any(|&channel| channel > 0));
+        assert!(
+            renderer.frame_budget().foreground_filter_pixels
+                < reference.frame_budget().foreground_filter_pixels
+        );
     }
+    assert!(renderer.layer_pool_stats().filter_reuses > 0);
 }
 
 #[test]
@@ -1833,6 +1862,390 @@ fn frame_budget_reports_stages_and_collects_gpu_timestamps() {
         assert!(
             budget.gpu_ms.is_some(),
             "timestamp queries are available but no sample was collected"
+        );
+    }
+    assert_eq!(
+        renderer
+            .render_items(&[], [32, 32], [0., 0., 0., 1.], 0.)
+            .unwrap(),
+        pixels,
+    );
+    assert_eq!(renderer.frame_budget().upload_bytes, 0);
+    let red = renderer
+        .render_items(&[], [32, 32], [1., 0., 0., 1.], 0.)
+        .unwrap();
+    assert_eq!(&red[..4], &[255, 0, 0, 255]);
+    assert_eq!(renderer.frame_budget().upload_bytes, FrameUniform::SIZE);
+}
+
+#[cfg(all(feature = "recording", not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "requires a working wgpu adapter"]
+fn recording_readback_preserves_submitted_frames_and_recycles_staging() {
+    let mut renderer = pollster::block_on(super::Renderer::new()).unwrap();
+    let size = [67, 29]; // Rows require padding in the staging buffer.
+    let smaller = [37, 19]; // Reuse the old buffer with a different pitch and extent.
+    let first = renderer
+        .render_items(&[], size, [1., 0., 0., 1.], 0.)
+        .unwrap();
+    let readback = renderer.copy_retained_frame(None).unwrap();
+    let second = renderer
+        .render_items(&[], smaller, [0., 0., 1., 1.], 0.)
+        .unwrap();
+
+    let readback = std::thread::spawn(move || {
+        assert_eq!(readback.size(), size);
+        assert_eq!(readback.read().unwrap(), first);
+        readback
+    })
+    .join()
+    .unwrap();
+
+    let next = renderer.copy_retained_frame(Some(readback)).unwrap();
+    assert_eq!(next.size(), smaller);
+    assert_eq!(next.read().unwrap(), second);
+    assert_eq!(
+        renderer.read_retained_rgba().unwrap().unwrap(),
+        (smaller, second)
+    );
+}
+
+#[test]
+#[ignore = "requires a working wgpu adapter"]
+fn isolated_color_atlas_matches_separate_passes_with_partial_damage() {
+    use kurbo::{Affine, Rect};
+    use plico_renderer::Scene;
+
+    let mut batched = pollster::block_on(Renderer::new()).unwrap();
+    let mut separate = pollster::block_on(Renderer::new()).unwrap();
+    separate.force_separate_layers = true;
+
+    let mut fills = Scene::new();
+    for index in 0..160 {
+        let x = f64::from(index % 120);
+        let y = 70. + f64::from(index / 120);
+        fills.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            peniko::Color::WHITE,
+            None,
+            &Rect::new(x, y, x + 1., y + 1.),
+        );
+    }
+    assert!(fills.is_plain_fill_run());
+
+    for frame in 0..8_u32 {
+        // Seed standalone rasters, then let the atlas planner reuse them
+        // before testing retained atlas tiles.
+        batched.force_separate_layers = frame == 0;
+        let mut scene = Scene::new();
+        let mut layers = [
+            (7., 11., peniko::Color::from_rgba8(210, 101, 12, 190)),
+            (22., 17., peniko::Color::from_rgba8(13, 51, 202, 255)),
+            (42., 20., peniko::Color::from_rgba8(2, 192, 61, 145)),
+        ];
+        if frame >= 6 {
+            layers.reverse();
+        }
+        for (x, y, color) in layers {
+            let clip = Rect::new(x, y, x + 23., y + 31.);
+            scene.push_layer(
+                peniko::BlendMode::default(),
+                if matches!(frame, 1 | 4) { 0.65 } else { 0.71 },
+                Affine::IDENTITY,
+                &clip,
+                None,
+            );
+            let nudge = if x == 22. {
+                frame.saturating_sub(1).min(2) + u32::from(frame == 7)
+            } else {
+                frame.saturating_sub(1).min(1)
+            };
+            let nudge = f64::from(nudge);
+            for rect in [
+                Rect::new(x - 4., y - 5., x + 13., y + 22.),
+                Rect::new(x + 5. + nudge, y + 8., x + 24., y + 36.),
+            ] {
+                scene.fill(peniko::Fill::NonZero, Affine::IDENTITY, color, None, &rect);
+            }
+            scene.pop_layer();
+            scene.append_cached_scene(fills.clone(), Affine::IDENTITY);
+        }
+        if frame == 5 {
+            let clip = Rect::new(77., 10., 181., 46.);
+            scene.push_layer(
+                peniko::BlendMode::default(),
+                0.71,
+                Affine::IDENTITY,
+                &clip,
+                None,
+            );
+            for rect in [
+                Rect::new(77., 10., 151., 36.),
+                Rect::new(108., 24., 181., 46.),
+            ] {
+                scene.fill(
+                    peniko::Fill::NonZero,
+                    Affine::IDENTITY,
+                    peniko::Color::from_rgba8(55, 27, 124, 210),
+                    None,
+                    &rect,
+                );
+            }
+            scene.pop_layer();
+        }
+
+        let size = [192, 80];
+        let background = [0.4, 0.3, 0.5, 0.6];
+        let prepared = batched.prepare_scene(&scene, size).unwrap();
+        let draws = DrawSource::Prepared(&prepared);
+        let indexed: Vec<_> = draws.layers().map(|(index, _)| index).collect();
+        let traversed: Vec<_> = draws
+            .iter()
+            .enumerate()
+            .filter_map(|(index, draw)| matches!(draw, crate::Draw::Layer(_)).then_some(index))
+            .collect();
+        assert_eq!(indexed.len(), if frame == 5 { 4 } else { 3 });
+        assert_eq!(indexed, traversed);
+
+        let expected = separate
+            .render_scene(&scene, size, background, frame > 0)
+            .unwrap();
+        if frame == 3 {
+            let unsubmitted = batched
+                .plan_scene_frame(&scene, size, background, false)
+                .unwrap();
+            drop(batched.encode_scene_plan(unsubmitted).unwrap());
+            batched.invalidate_scene_damage();
+        }
+        let actual = batched
+            .render_scene(&scene, size, background, frame > 0)
+            .unwrap();
+        assert_eq!(actual, expected, "frame {frame}");
+        let expected_passes = [3, 0, 1, 1, 0, 1, 0, 1][frame as usize];
+        assert_eq!(batched.batch_stats().layer_color_passes, expected_passes);
+        let clear = batched.batch_stats().layer_atlas_cleared_pixels;
+        match frame {
+            2 => assert_eq!(clear, 128 * 32),
+            3 => assert_eq!(clear, 24 * 32),
+            4 => assert_eq!(clear, 0),
+            // The wider tile grows the sheet to 256×64. Only that tile's
+            // padded area is cleared after copying the retained contents.
+            5 => assert_eq!(clear, 112 * 40),
+            6 => assert_eq!(clear, 0),
+            7 => assert_eq!(clear, 24 * 32),
+            _ => {}
+        }
+    }
+    batched.trim_layer_pool();
+    assert_eq!(batched.layer_pool_stats().entries, 0);
+}
+
+#[test]
+#[ignore = "requires a working wgpu adapter"]
+fn continuous_boxes_match_between_specialized_and_general_pipelines() {
+    use kurbo::{Affine, Rect, Shape};
+    use peniko::{Color, Fill};
+    use plico_renderer::{PaintCommand, Scene, style::CornerRadii};
+
+    let mut renderer = pollster::block_on(super::Renderer::new()).unwrap();
+    for pipeline in renderer.pipelines.classes.iter() {
+        pipeline.wait();
+    }
+    let mut scene = Scene::new();
+    scene.draw_inside_border(
+        Affine::IDENTITY,
+        Rect::new(8., 8., 96., 64.),
+        CornerRadii::uniform(12.),
+        1.,
+        2.,
+        Color::WHITE,
+    );
+    let PaintCommand::Fill { shape, .. } = &scene.commands[0] else {
+        panic!("continuous border uses even-odd coverage");
+    };
+    assert!(shape.continuous_geometry().is_some());
+    let mut path_reference = Scene::new();
+    path_reference.fill(
+        Fill::EvenOdd,
+        Affine::IDENTITY,
+        Color::WHITE,
+        None,
+        &shape.to_path(0.1),
+    );
+    let size = [104, 72];
+    let transparent = [0.; 4];
+    let reference = renderer
+        .render_scene(&path_reference, size, transparent, false)
+        .unwrap();
+    let alpha = |pixels: &[u8], x: usize, y: usize| pixels[(y * size[0] as usize + x) * 4 + 3];
+    let alpha_mass = |pixels: &[u8]| -> u32 {
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| u32::from(pixel[3]))
+            .sum()
+    };
+    let expected = alpha_mass(&reference);
+    let specialized = renderer
+        .render_scene(&scene, size, transparent, false)
+        .unwrap();
+    renderer.force_general_pipelines(true);
+    let general = renderer
+        .render_scene(&scene, size, transparent, false)
+        .unwrap();
+    assert_eq!(specialized, general);
+    assert_eq!(alpha(&specialized, 52, 36), 0);
+    assert_eq!(alpha(&specialized, 7, 36), 0);
+    assert_eq!(alpha(&specialized, 8, 36), 255);
+    assert_eq!(alpha(&specialized, 52, 8), 255);
+    assert_eq!(alpha(&specialized, 8, 8), 0);
+    assert!(alpha_mass(&specialized).abs_diff(expected) <= expected / 50);
+
+    renderer.force_general_pipelines(false);
+    let mut fill = Scene::new();
+    fill.draw_box_fill(
+        Affine::IDENTITY,
+        Rect::new(8., 8., 96., 64.),
+        CornerRadii::uniform(12.),
+        1.,
+        Color::WHITE,
+    );
+    let filled = renderer
+        .render_scene(&fill, size, transparent, false)
+        .unwrap();
+    assert_eq!(renderer.batch_stats().fill_draw_calls, 1);
+    assert_eq!(renderer.batch_stats().image_draw_calls, 0);
+    assert_eq!(alpha(&filled, 52, 36), 255);
+    assert_eq!(alpha(&filled, 8, 8), 0);
+
+    renderer.force_general_pipelines(true);
+    let general_fill = renderer
+        .render_scene(&fill, size, transparent, false)
+        .unwrap();
+    assert_eq!(filled, general_fill);
+}
+
+#[test]
+#[ignore = "requires a working wgpu adapter"]
+fn continuous_outer_shadow_excludes_its_face_without_a_mask() {
+    use kurbo::{Affine, Rect};
+    use peniko::Color;
+    use plico_renderer::{Scene, ShadowProfile, corner_shape::corner_shape, style::CornerRadii};
+
+    let mut renderer = pollster::block_on(super::Renderer::new()).unwrap();
+    for pipeline in renderer.pipelines.classes.iter() {
+        pipeline.wait();
+    }
+    let face = Rect::new(14., 12., 154., 116.);
+    let shadow = face + kurbo::Vec2::new(0., 4.);
+    let color = Color::WHITE;
+    let profile = ShadowProfile {
+        radius: 12.,
+        std_dev: 3.,
+        corner_smoothing: 1.,
+    };
+    let size = [169, 139];
+    let clear = [0.; 4];
+
+    let mut analytic = Scene::new();
+    analytic.draw_outer_rounded_box_shadow(Affine::IDENTITY, face, 12., shadow, color, profile);
+    let specialized = renderer
+        .render_scene(&analytic, size, clear, false)
+        .unwrap();
+    assert_eq!(renderer.raster_cache_stats()[0].1, 0);
+    assert_eq!(renderer.batch_stats().shadow_draw_calls, 1);
+    assert_eq!(renderer.batch_stats().ring_split_quads, 1);
+    renderer.force_general_pipelines(true);
+    let general = renderer
+        .render_scene(&analytic, size, clear, false)
+        .unwrap();
+    assert_eq!(general, specialized);
+    renderer.force_no_ring_splitting(true);
+    let whole = renderer
+        .render_scene(&analytic, size, clear, false)
+        .unwrap();
+    assert_eq!(renderer.batch_stats().ring_split_quads, 0);
+    assert_eq!(whole, specialized);
+
+    let mut raster = Scene::new();
+    let shape = corner_shape(face, CornerRadii::uniform(12.), 1.);
+    raster.draw_outer_box_shadow(Affine::IDENTITY, &shape, shadow, color, profile);
+    let expected = renderer.render_scene(&raster, size, clear, false).unwrap();
+    let alpha = |pixels: &[u8], x, y| pixels[(y * size[0] as usize + x) * 4 + 3];
+    assert_eq!(alpha(&specialized, 64, 60), 0);
+    assert!(alpha(&specialized, 64, 118) > 0);
+    assert_eq!(alpha(&specialized, 64, 118), alpha(&expected, 64, 118));
+    let error: u32 = specialized
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0.iter())
+        .map(|(a, b)| u32::from(a[3].abs_diff(b[3])))
+        .sum();
+    assert!(error < 2_000, "total shadow alpha error {error}");
+}
+
+#[test]
+#[ignore = "requires a working wgpu adapter"]
+fn continuous_clip_keeps_its_corner_when_a_rectangle_crops_it() {
+    use kurbo::{Affine, Rect};
+    use peniko::{Color, Fill};
+    use plico_renderer::{Scene, style::CornerRadii};
+
+    let mut renderer = pollster::block_on(super::Renderer::new()).unwrap();
+    let size = [144, 128];
+    let background = [0.; 4];
+    let render_scene = |crop_left| {
+        let mut scene = Scene::new();
+        scene.push_box_clip(
+            Affine::IDENTITY,
+            Rect::new(8., 8., 128., 112.),
+            CornerRadii::uniform(16.),
+            1.,
+        );
+        scene.push_clip_layer(Affine::IDENTITY, &Rect::new(crop_left, 0., 144., 128.));
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::WHITE,
+            None,
+            &Rect::new(0., 0., 144., 128.),
+        );
+        scene.pop_layer();
+        scene.pop_layer();
+        scene
+    };
+
+    let alpha = |pixels: &[u8], x, y| pixels[(y * size[0] as usize + x) * 4 + 3];
+    for (crop_left, edge, inside_alpha) in [(44., 44, 255), (12., 12, 255), (12.25, 12, 191)] {
+        renderer.trim_raster_cache();
+        renderer.force_no_analytic_clip_reduction(false);
+        let scene = render_scene(crop_left);
+        let analytic = renderer
+            .render_scene(&scene, size, background, false)
+            .unwrap();
+        assert!(renderer.batch_stats().analytic_clip_draws > 0);
+        assert_eq!(renderer.raster_cache_stats()[0].1, 0);
+        assert_eq!(alpha(&analytic, edge - 1, 60), 0);
+        assert_eq!(alpha(&analytic, edge, 60), inside_alpha);
+        assert_eq!(alpha(&analytic, 127, 8), 0);
+
+        renderer.force_no_analytic_clip_reduction(true);
+        let raster = renderer
+            .render_scene(&scene, size, background, false)
+            .unwrap();
+        let total_error: u32 = analytic
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(raster.as_chunks::<4>().0.iter())
+            .map(|(a, b)| u32::from(a[3].abs_diff(b[3])))
+            .sum();
+        assert!(
+            total_error < 2_000,
+            "crop {crop_left}: total alpha error {total_error}"
         );
     }
 }
