@@ -48,13 +48,13 @@
 - 已连接时仍可从标题栏进入设置；控制端设置提供“切换为被控端”入口和常用多标签快捷键速查，包括 `Ctrl+1…9` 按位置跳转且 9 始终选择最后一个标签；`Ctrl+0` 不会被误识别，不必依赖系统托盘完成模式切换
 - Controller 多会话标签与实时网格总览：标签和网格项分别标出在线、连接、审批、等待上线、重连和中断，避免后台失败会话看起来仍在线；标签的辅助功能名称同时读出设备名、控制码和本地化状态，各关闭按钮明确读出将断开的目标，新建与重开按钮包含对应快捷键，不再只有无法区分的符号；所有标签复用一条中转服务器连接，各自保持真实远程会话、画面解码和断线恢复；不可见标签自动降到 5 fps，重新显示时恢复用户画质并请求关键帧，网格中的所有会话则保持完整帧率；总览与 Tauri 一样作为会话标签之前的固定首项并显示设备数，提供每台设备的独立进入/断开操作和“添加设备”卡片，三类操作均为可用键盘聚焦和辅助功能调用的原生按钮，焦点所在卡片显示边框；断开后只剩一台时继续保留总览标签及其快捷键顺序，离开总览后才按单会话规则隐藏，最后一台关闭后回到新连接；只有当前单会话播放声音和使用麦克风，误关后可重新打开，当前已有新连接草稿时会原位转换而不是额外留下草稿；标签超过窗口容量时按实际宽度分页，当前标签始终可见，左右导航可进入隐藏标签；与 Tauri 一样只保留一个固定在最右侧的“新连接”草稿，空白、已输入部分控制码、首次连接中或首次失败的草稿都不可参与排序，重复新建会切回它而不会堆出标签，作为唯一标签时关闭按钮、中键和 `Ctrl+W` 均不会清空草稿；若输入或点击的设备已经有真实会话标签，会丢弃草稿并直接切回已有标签，失败标签在原位重连，不会建立重复会话或把草稿记进“最近关闭”；首次连接失败但还没有远端工作区时仍按草稿处理，从“我的设备”重试会恢复该设备保存的画质和开关；关闭最后一个真实会话会彻底清除上一台设备的画质、声音、剪贴板、恢复身份和鼠标锁提示，新建或关闭当前标签时也会按 Tauri 行为退出沉浸全屏；标签像 Tauri 一样在主键按下时立即切换，拖动非当前标签不会等到松开才反馈，并在发生排序后吞掉释放点击；支持中键关闭、鼠标拖动、标签栏箭头与 `Ctrl+Shift+PageUp/PageDown` 左右排序，以及 `Ctrl+T`、`Ctrl+Shift+T`、`Ctrl+W`、`Ctrl+Tab` / `Ctrl+PageUp` / `Ctrl+PageDown`、`Ctrl+1…9`；在线远程画面独占键盘，非交互的设备总览仍可使用这些标签快捷键
 
-Windows 发布机按下文安装 mise、Anvix 和构建依赖后，再安装 NSIS，即可生成 per-machine 安装包：
+Windows 发布机按下文安装 mise、Anvix 和构建依赖后，再安装 Python 3.11+ 和 NSIS（makensis 需在 PATH 中），即可生成 per-machine 安装包：
 
 ```powershell
 .\packaging\windows\build-installer.ps1
 ```
 
-脚本会构建 MSVC release 可执行文件并输出到 `dist\windows`。安装器原地升级前会停止服务并等待旧进程退出，安装后注册 SYSTEM 服务；卸载时移除服务、开机启动项、配置文件和开始菜单入口。
+脚本会构建 MSVC release 可执行文件，输出安装包和 ZIP 到 `dist\windows`。安装器原地升级前会停止服务并等待旧进程退出，安装后注册 SYSTEM 服务；卸载时移除服务、开机启动项、配置文件和开始菜单入口。
 - plico 确定性离屏预览，便于无桌面环境下做视觉回归
 
 控制端尊重用户保存的编码选择；只有本机无法解码或对方无法编码时，才按 AV1、H.265、H.264 的能力顺序回退。Linux 将每个视频访问单元通过 `appsrc` 送入 GStreamer，并从 `appsink` 读取 RGBA。AV1 和 HEVC 优先尝试 VA-API 或 NVDEC，H.264 优先使用低延迟的 GStreamer libav 解码器。硬件插件失败时先尝试 GStreamer 软件解码，必要时协商回退到 H.264，由 OpenH264 兜底。当前 RGBA 路径需要上传到 wgpu。Windows 会枚举并实际配置 `MFT_ENUM_FLAG_HARDWARE` 解码器，以异步 NeedInput/HaveOutput 事件驱动 H.265/AV1 解码，把系统内存 NV12 转成渲染器使用的 RGBA；缺少系统编解码扩展、硬件 MFT 无法激活或类型协商失败时不会对远端声明该格式。macOS 先用 `VTIsHardwareDecodeSupported` 判断 HEVC/AV1 硬解能力：HEVC 收到 VPS/SPS/PPS 后把 Annex-B NAL 转成 CoreMedia 样本；AV1 从 low-overhead temporal unit 解析 Sequence Header、生成 AOM `av1C` 配置记录并把完整 OBU 样本交给 VideoToolbox。两者均使用硬件专用会话并输出 RGBA，不支持的机器不会声明相应格式。Windows 与 macOS 路径仍需对应真机码流烟测。本地“适应/100%”不会改写用户保存的画质：适应模式只对本次会话临时采用更严格的显示区域上限，100% 模式解除该临时上限。
@@ -77,6 +77,26 @@ mise exec -- anvix run --debug :plico-airhand
 
 首次构建会下载 Plico `v0.9.0`（锁定提交 `6255fb15`）的源码与 Rust 依赖。项目保留两个本地补丁，`vendor/plico-wgpu` 在创建 GLES 实例时传入窗口显示句柄，`vendor/plico-video` 在 0.9 的 mpv 后端上增加有界实时码流输入。
 
+### 打包与发布
+
+本地 mise 跟随 Anvix 最新版，发布工作流固定使用 0.2.2。打包需要 Python 3.11+。在仓库根目录执行以下命令，Windows 可用上面的 PowerShell 入口。
+
+```bash
+mise exec -- python3 packaging/package.py
+```
+
+脚本通过 Anvix 构建 `//packaging:installer` 和适用平台的 `//:portable`，读取 Anvix 返回的产物路径，按 Cargo.toml 版本导出到 `dist/`，每个文件附带 SHA-256。仅需 Linux 或 Windows 便携包时可用 `anvix package :portable`。
+
+| 平台 | 架构 | 产物与要求 |
+| --- | --- | --- |
+| Ubuntu 24.04 | x86_64、aarch64 | deb、tar.gz。打包需要 dpkg-dev，deb 自动推导动态库依赖，tar.gz 仍需系统 GStreamer 和解码插件 |
+| Windows | x86_64 MSVC | NSIS 安装包、ZIP。安装包管理 SYSTEM 服务，ZIP 不安装服务 |
+| macOS | Apple Silicon、Intel | 每种架构一个 DMG。使用 macOS SDK 和 hdiutil，保留上游隐私说明和权限，应用仅做 ad-hoc 签名 |
+
+在 GitHub Actions 的 Release 工作流中手动运行，保持 `release` 关闭即可测试全部平台，只上传 Actions artifacts。macOS 两种架构都在 Apple Silicon runner 上编译。Windows 未签名，macOS 未做 Developer ID 签名和公证。
+
+推送 main 后，release-plz 维护版本和 CHANGELOG 的 PR。需在仓库 Settings → Actions → General → Workflow permissions 允许 GitHub Actions 创建 PR。合并发布 PR 后生成 `vX.Y.Z` 标签和 GitHub Release 草稿，不向 crates.io 发布。五个构建任务全部成功且八个产物校验通过后，上传安装包、便携包和 SHA256SUMS，回读校验后公开。失败时可在原工作流重跑失败的任务。手动勾选 `release` 仅在 main 上运行正式流程。
+
 ### Airhand 依赖
 
 激活 mise 后可直接执行以下命令。Anvix 默认构建 release 版本，日常开发用 `--debug`。
@@ -88,11 +108,11 @@ anvix run --debug :plico-airhand -- --background
 anvix build --release :plico-airhand
 ```
 
-`BUILD.ts` 的 `cargo_binary` 和 `cargo_test` 均启用 `--locked`，并依赖 `:airhand`。Anvix 按 `WORKSPACE.ts` 中固定的 v0.4.7 提交从 [官方 Airhand](https://github.com/sqlpxc/airhand) 拉取源码，应用 `patches/airhand-native-frontend.patch`，再将 `.anvix/airhand` 指向对应快照。无需单独拉取依赖或维护 fork。
+`BUILD.ts` 通过 `cargoWorkspace` 统一启用 `--locked` 和 `externalSources`。Anvix 按 `WORKSPACE.ts` 中固定的 v0.4.7 提交从 [官方 Airhand](https://github.com/sqlpxc/airhand) 拉取源码，应用 `patches/airhand-native-frontend.patch`，再把源码准备到 `.anvix/external/by-name/airhand`。无需单独拉取依赖或维护 fork。
 
-单独使用 Cargo 或 rust-analyzer 前，可执行 `anvix build :airhand` 准备路径依赖。切换分支或修改补丁后重新执行该命令，或直接用 Anvix 构建。请在 `patches/` 中维护改动。
+单独使用 Cargo 或 rust-analyzer 前，可执行 `anvix fetch airhand` 准备路径依赖。切换分支或修改补丁后重新执行该命令，或直接用 Anvix 构建。请在 `patches/` 中维护改动。
 
-升级 Airhand 时，修改 `WORKSPACE.ts` 中的完整提交哈希，按需调整补丁，执行 `anvix build :airhand` 和 `cargo check` 更新锁文件，再执行 `anvix build --debug :plico-airhand` 和 `anvix test --debug`。一并提交补丁和有变化的锁文件。中继和远端客户端须使用兼容的 Airhand 协议版本。
+升级 Airhand 时，修改 `WORKSPACE.ts` 中的完整提交哈希，按需调整补丁，执行 `anvix fetch airhand` 和 `cargo check` 更新锁文件，再执行 `anvix build --debug :plico-airhand` 和 `anvix test --debug`。一并提交补丁和有变化的锁文件。中继和远端客户端须使用兼容的 Airhand 协议版本。
 
 ### 系统依赖
 
@@ -176,7 +196,7 @@ anvix run --debug :plico-airhand -- reports/airhand-enhance-surface-high.png
 ## 验证
 
 ```bash
-anvix build :airhand
+anvix fetch airhand
 cargo fmt -- --check
 cargo check
 anvix test --debug
@@ -196,8 +216,8 @@ WGPU_BACKEND=gl PLICO_VIDEO_ZERO_COPY=1 \
 原生 Wayland 测试会验证断开后能再次采集画面。请在真实 Wayland 会话中运行，并在系统弹窗出现时确认授权：
 
 ```bash
-anvix build :airhand
-cd .anvix/airhand/client/src-tauri
+anvix fetch airhand
+cd .anvix/external/by-name/airhand/client/src-tauri
 cargo test --lib wayland_portal_capture -- --ignored --nocapture
 ```
 

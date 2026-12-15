@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Airhand
+Comment=Remote desktop host and controller
+Exec=plico-airhand
+Icon=plico-airhand
+Terminal=false
+Categories=Network;RemoteAccess;

@@ -4,22 +4,12 @@ Unicode true
 !include "LogicLib.nsh"
 !include "x64.nsh"
 
-!ifndef VERSION
-  !define VERSION "0.2.3"
-!endif
-!ifndef AIRHAND_EXE
-  !error "AIRHAND_EXE must point to the built plico-airhand.exe"
-!endif
-!ifndef OUTPUT_DIR
-  !define OUTPUT_DIR "."
-!endif
-
 !define PRODUCT_NAME "Airhand"
 !define PRODUCT_PUBLISHER "Airhand"
 !define PRODUCT_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\AirhandPlico"
 
 Name "${PRODUCT_NAME}"
-OutFile "${OUTPUT_DIR}\Airhand-${VERSION}-x64-setup.exe"
+OutFile "${OUTPUT_FILE}"
 InstallDir "$PROGRAMFILES64\Airhand"
 InstallDirRegKey HKLM "${PRODUCT_KEY}" "InstallLocation"
 RequestExecutionLevel admin
@@ -37,8 +27,8 @@ VIAddVersionKey /LANG=2052 "CompanyName" "Airhand"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright Airhand contributors"
 
 !define MUI_ABORTWARNING
-!define MUI_ICON "..\..\..\airhand\client\src-tauri\icons\icon.ico"
-!define MUI_UNICON "..\..\..\airhand\client\src-tauri\icons\icon.ico"
+!define MUI_ICON "${AIRHAND_ICON}"
+!define MUI_UNICON "${AIRHAND_ICON}"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -78,6 +68,7 @@ Section "Airhand" SEC_MAIN
   ${EndIf}
 
   SetOutPath "$INSTDIR"
+  File /oname=Airhand-LICENSE.txt "${AIRHAND_LICENSE}"
   File /oname=Airhand.exe "${AIRHAND_EXE}"
 
   DetailPrint "Installing the Airhand system service..."
@@ -130,6 +121,7 @@ Section "Uninstall"
 
   Delete "$INSTDIR\config.toml.tmp"
   Delete "$INSTDIR\config.toml"
+  Delete "$INSTDIR\Airhand-LICENSE.txt"
   Delete "$INSTDIR\Airhand.exe"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
