@@ -34,7 +34,7 @@
 - 接收并缓存远端 RGBA 光标形状/可见性，按远端显示器比例和热点在本地实时绘制，同时隐藏系统光标；可选择在画面已包含光标时关闭本地光标以避免双光标；远端隐藏光标或手动锁鼠时发送连续相对移动，按住鼠标键转视角期间会忽略远端光标短暂出现，最后一个键松开后再切回绝对坐标，避免游戏光标闪烁造成反复锁定和视角跳动；并在 X11、Windows、macOS 上临近画面边缘时无感回中；每个会话第一次进入相对鼠标模式时会显示 4 秒非阻塞提示，明确长按 `Esc` 和 `Ctrl + Alt + Shift + M` 两种解除方式，全屏隐藏控制栏时仍可见
 - 显示远端 Wayland、无显示器、采集失败和系统权限不足等真实协议提示，恢复后自动撤下对应警告；与 Tauri 版一样可手动关闭提示，但不会清除声音/采集故障详情，后续新警告仍会重新显示
 - Linux 原生 Wayland Host：复用 Airhand 的 Portal、PipeWire 采集和输入注入。系统允许保存授权时，断开后可以恢复授权并重新连接
-- 标题栏中转状态可点击查看当前地址、证书固定状态和结构化连接错误，支持 `Esc`/关闭按钮退出并可直达完整设置；“设置”先打开与 Tauri 一致的快捷菜单，展示版本、设备名、语言、配置路径、Controller 快捷键与 Host 切换，再按需进入完整设置与关于页；复制路径后的成功状态与 Tauri 一样在 1.5 秒后自动复原；点击外部关闭后恢复到触发器或远程画面，超长设备名/路径会安全省略，矮窗口可滚动
+- 标题栏中转状态可点击查看当前地址、证书固定状态和结构化连接错误，支持 `Esc`/关闭按钮退出并可直达完整设置；标题栏齿轮直接打开完整设置，旁边的“⋯”打开快捷菜单，展示版本、设备名、语言、配置路径、Controller 快捷键与 Host 切换，再按需进入完整设置与关于页；复制路径后的成功状态与 Tauri 一样在 1.5 秒后自动复原；点击外部关闭后恢复到触发器或远程画面，超长设备名/路径会安全省略，矮窗口可滚动
 - 设置页显示 macOS 屏幕录制/辅助功能与 Wayland portal 的真实授权状态，提供对应系统设置入口或重新授权步骤，并在状态变化后自动刷新
 - 登录时自动启动：Linux 使用 XDG Autostart 并通过 `--background` 只启动托盘 Host、不弹出主窗口，macOS 复用系统登录项；设置页显示真实状态、系统审批要求和写入失败原因，切换不会阻塞界面
 - 根据系统语言默认显示简体中文或英文，可在设置页和托盘菜单中即时切换；切换不会中断 Host 或远程会话；握手、重连、等待画面、解码失败/回退和 GPU 回退等运行时状态也会随界面语言本地化，同时保留底层诊断详情
@@ -88,11 +88,11 @@ anvix run --debug :plico-airhand -- --background
 anvix build --release :plico-airhand
 ```
 
-`BUILD.ts` 的 `cargo_binary` 和 `cargo_test` 均启用 `--locked`，并依赖 `:airhand`。Anvix 按 `WORKSPACE.ts` 中的提交从 [官方 Airhand](https://github.com/sqlpxc/airhand) 拉取源码，应用 `patches/airhand-native-frontend.patch`，再将 `.anvix/airhand` 指向对应快照。无需单独拉取依赖或维护 fork。
+`BUILD.ts` 的 `cargo_binary` 和 `cargo_test` 均启用 `--locked`，并依赖 `:airhand`。Anvix 按 `WORKSPACE.ts` 中固定的 v0.4.7 提交从 [官方 Airhand](https://github.com/sqlpxc/airhand) 拉取源码，应用 `patches/airhand-native-frontend.patch`，再将 `.anvix/airhand` 指向对应快照。无需单独拉取依赖或维护 fork。
 
 单独使用 Cargo 或 rust-analyzer 前，可执行 `anvix build :airhand` 准备路径依赖。切换分支或修改补丁后重新执行该命令，或直接用 Anvix 构建。请在 `patches/` 中维护改动。
 
-升级 Airhand 时，修改 `WORKSPACE.ts` 中的完整提交哈希，按需调整补丁，再执行 `anvix build --debug :plico-airhand` 和 `anvix test --debug`。一并提交补丁和有变化的锁文件。中继和远端客户端须使用兼容的 Airhand 协议版本。
+升级 Airhand 时，修改 `WORKSPACE.ts` 中的完整提交哈希，按需调整补丁，执行 `anvix build :airhand` 和 `cargo check` 更新锁文件，再执行 `anvix build --debug :plico-airhand` 和 `anvix test --debug`。一并提交补丁和有变化的锁文件。中继和远端客户端须使用兼容的 Airhand 协议版本。
 
 ### 系统依赖
 
@@ -107,7 +107,7 @@ AIRHAND_SERVER_FP=<服务器证书指纹> \
 anvix run --debug :plico-airhand
 ```
 
-上面的环境变量是构建时默认值（与 Tauri 版一致）。日常切换服务器可编辑设置页显示的 `config.toml` 中的 `server` 和 `server_fp`，重启后 Host 与 Controller 会一起使用新配置。
+上面的环境变量是构建时默认值（与 Tauri 版一致）。日常切换服务器可编辑设置页显示的 `config.toml` 中的 `server` 和 `server_fp`，重启后 Host 与 Controller 会一起使用新配置。Plico 只显示主中继的设备。不同中继上的相同控制码各自保存重连凭证。
 
 关闭主窗口时，Airhand 会在系统托盘可用的情况下切回 Host 并继续运行；如果控制端仍有活动连接，会先询问是否断开，取消不会隐藏窗口或中断会话。从托盘选择“打开 Airhand”即可恢复。Linux 桌面没有 StatusNotifier/AppIndicator 宿主时会自动禁用关闭到托盘，此时关闭窗口仍会正常退出，不会把进程藏在后台。
 

@@ -965,6 +965,7 @@ fn apply_server_state(shared: &mut Shared, state: &ServerState) -> WakeCallback 
     shared.mutate(|snapshot| match state {
         ServerState::Connecting => {
             snapshot.server_online = false;
+            snapshot.server_problem = None;
             snapshot.status = "正在连接中转服务器".into();
         }
         ServerState::Connected => {
@@ -5044,6 +5045,9 @@ mod tests {
             shared.snapshot.server_problem,
             Some(Problem::ServerLost { .. })
         ));
+
+        apply_server_state(&mut shared, &ServerState::Connecting);
+        assert!(shared.snapshot.server_problem.is_none());
 
         let mut relay_recovery = shared_with(RemoteSnapshot {
             phase: RemotePhase::Reconnecting,

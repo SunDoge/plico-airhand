@@ -584,6 +584,7 @@ struct Application {
     appearance_save_failed: bool,
     app_menu_open: bool,
     app_menu_shortcuts_open: bool,
+    focus_app_menu: bool,
     settings_focus_epoch: u64,
     server_panel_open: bool,
     config_path_copy_expires_at: Option<std::time::Instant>,
@@ -676,7 +677,12 @@ impl CloseAwareSurfaceSource {
         if epoch == self.settings_focus_epoch_seen {
             return;
         }
-        let label = tr!(self.inner.view().details.lang, "设置", "Settings");
+        let app = self.inner.view();
+        let label = if app.focus_app_menu {
+            tr!(app.details.lang, "快捷菜单", "Quick menu")
+        } else {
+            tr!(app.details.lang, "设置", "Settings")
+        };
         let Some(target) = self
             .inner
             .semantics()
@@ -738,6 +744,11 @@ impl CloseAwareSurfaceSource {
 
 impl plico_renderer::FrameSource for CloseAwareSurfaceSource {
     fn set_gpu_context(&mut self, context: Option<plico_renderer::GpuContext>) {
+        // The remote widget outlives its tree node. After switching to Host it
+        // may already be unmounted when Wayland releases the window for the tray.
+        if context.is_none() {
+            plico_renderer::Widget::set_gpu_context(&mut *self.widget.borrow_mut(), None);
+        }
         plico_renderer::FrameSource::set_gpu_context(&mut self.inner, context);
     }
 
@@ -1222,6 +1233,10 @@ fn connected_device(
     let name = remote.host_name.trim();
     let os = remote.host_os.trim();
     Device {
+        server: existing.map_or_else(
+            || airhand_lib::native_frontend::link_config().server.clone(),
+            |d| d.server.clone(),
+        ),
         code,
         alias: existing.and_then(|device| device.alias.clone()),
         name: if name.is_empty() {
@@ -1333,6 +1348,7 @@ impl Default for Application {
             appearance_save_failed: false,
             app_menu_open: false,
             app_menu_shortcuts_open: false,
+            focus_app_menu: false,
             settings_focus_epoch: 0,
             server_panel_open: false,
             config_path_copy_expires_at: None,
@@ -2274,6 +2290,7 @@ impl Application {
         {
             self.request_remote_focus();
         } else {
+            self.focus_app_menu = true;
             self.settings_focus_epoch = self.settings_focus_epoch.wrapping_add(1);
         }
     }
@@ -2310,6 +2327,7 @@ impl Application {
                     && self.remote.phase == RemotePhase::Connected
                     && !self.grid_open)
             {
+                self.focus_app_menu = true;
                 self.settings_focus_epoch = self.settings_focus_epoch.wrapping_add(1);
             } else {
                 self.request_remote_focus();
@@ -2422,7 +2440,8 @@ impl Application {
         let result = if let Some(host) = &self.host_backend {
             host.save_devices(devices)
         } else {
-            airhand_lib::native_frontend::save_devices(devices)
+            // Preview and test applications have no host and must not edit user config.
+            Ok(devices)
         };
         match result {
             Ok(devices) => {
@@ -2563,6 +2582,7 @@ impl Application {
                 .position(|device| device.code == info.code)
                 .map(|position| devices.remove(position))
                 .unwrap_or_else(|| Device {
+                    server: self.details.server.clone(),
                     code: info.code,
                     alias: None,
                     name: String::new(),
@@ -2627,7 +2647,7 @@ impl Application {
         self.saved_devices.retain(|device| device.code != code);
         self.saved_devices.push(device);
         let result = self.host_backend.as_ref().map_or_else(
-            || airhand_lib::native_frontend::save_devices(self.saved_devices.clone()),
+            || Ok(self.saved_devices.clone()),
             |host| host.save_devices(self.saved_devices.clone()),
         );
         match result {
@@ -3561,6 +3581,7 @@ fn title_bar(cx: &mut Ui, app: &mut Application) {
                     {
                         app.request_remote_focus();
                     } else {
+                        app.focus_app_menu = false;
                         app.settings_focus_epoch = app.settings_focus_epoch.wrapping_add(1);
                     }
                 }
@@ -3571,26 +3592,41 @@ fn title_bar(cx: &mut Ui, app: &mut Application) {
                 }
             } else {
                 server_status_button(cx, app, lang);
-                settings_disclosure_button(cx, app, lang);
+                if button_base(tr!(lang, "快捷菜单", "Quick menu"))
+                    .aria_expanded(app.app_menu_open).width(32.).height(32.).radius(8.)
+                    .background(if app.app_menu_open { Color::Selection } else { bar })
+                    .hover_background(Color::Control)
+                    .show_children(cx, |cx| {
+                        row().width_full().height_percent(100.).align(Align::Center).justify(Justify::Center).gap(3.).show(cx, |cx| {
+                            for dot in 0..3 {
+                                column().key(dot).width(3.).height(3.).radius(2.).background(Color::Foreground).show(cx, |_| {});
+                            }
+                        });
+                    }).response.clicked() {
+                    if app.app_menu_open {
+                        app.close_app_menu();
+                    } else {
+                        app.server_panel_open = false;
+                        app.app_menu_open = true;
+                        app.app_menu_shortcuts_open = false;
+                        app.config_path_copy_expires_at = None;
+                    }
+                }
+                settings_button(cx, app, lang);
             }
         });
     });
 }
 
 #[component]
-fn settings_disclosure_button(cx: &mut Ui, app: &mut Application, lang: Lang) {
+fn settings_button(cx: &mut Ui, app: &mut Application, lang: Lang) {
     let bar = appearance::chrome(*cx.theme());
     let response = button_base(tr!(lang, "设置", "Settings"))
-        .aria_expanded(app.app_menu_open)
         .height(32.)
         .width(32.)
         .radius(8.)
         .hover_background(Color::Control)
-        .background(if app.app_menu_open {
-            Color::Selection
-        } else {
-            bar
-        })
+        .background(bar)
         .show_children(cx, |cx| {
             row()
                 .width_percent(100.)
@@ -3606,14 +3642,11 @@ fn settings_disclosure_button(cx: &mut Ui, app: &mut Application, lang: Lang) {
         })
         .response;
     if response.clicked() {
-        if app.app_menu_open {
-            app.close_app_menu();
-        } else {
-            app.server_panel_open = false;
-            app.app_menu_open = true;
-            app.app_menu_shortcuts_open = false;
-            app.config_path_copy_expires_at = None;
-        }
+        app.server_panel_open = false;
+        app.app_menu_open = false;
+        app.app_menu_shortcuts_open = false;
+        app.config_path_copy_expires_at = None;
+        app.settings_open = true;
     }
 }
 
@@ -3903,8 +3936,9 @@ fn popover_dismiss_layer(cx: &mut Ui, label: &str, top: f64, bottom: f64) -> boo
 #[rustfmt::skip]
 fn settings_view(cx: &mut Ui, app: &mut Application) {
     let lang = app.details.lang;
-    scroll().height(0.).grow(1.).min_height(0.).padding_x(24.).padding_y(28.).align(Align::Center).show(cx, |cx| {
-        column().width_percent(100.).max_width(620.).gap(16.).show(cx, |cx| {
+    let inset = ((cx.viewport_width() - 680.) * 0.5).max(24.);
+    scroll().height(0.).grow(1.).min_height(0.).padding_x(inset).padding_y(28.).show(cx, |cx| {
+        column().width_full().gap(16.).show(cx, |cx| {
             column().gap(5.).show(cx, |cx| {
                 text(tr!(lang, "设置与关于", "Settings & About")).font_size(24.).weight(730).show(cx);
                 text(tr!(lang, "与 Airhand Tauri 版共用连接配置、控制码和“我的设备”", "Uses the same connection settings, control code and My devices as Airhand Tauri")).font_size(12.).color(Color::Muted).show(cx);
@@ -3948,7 +3982,12 @@ fn settings_view(cx: &mut Ui, app: &mut Application) {
                 column().padding(13.).gap(4.).radius(11.).background(Color::Surface).border(1., Color::Border).show(cx, |cx| {
                     text(if app.details.server.is_empty() { "—" } else { app.details.server.as_str() })
                         .font_size(13.).weight(630).show(cx);
-                    text(tr!(lang, "Host 与 Controller 当前使用同一个连接配置", "Host and Controller use the same connection settings")).font_size(10.).color(Color::Muted).show(cx);
+                    let (online, status, problem) = relay_server_presentation(app, lang);
+                    let color = if online { Color::Success } else if problem.is_some() { Color::Danger } else { Color::Warning };
+                    text(status).font_size(11.).color(color).show(cx);
+                    if let Some(reason) = problem {
+                        column().width_full().show(cx, |cx| text(reason).font_size(11.).color(Color::Muted).show(cx));
+                    }
                 });
             });
 
@@ -6528,6 +6567,14 @@ fn microphone_button_label(
 
 fn connection_problem_text(problem: &Problem, lang: Lang) -> String {
     match problem {
+        Problem::ServerUnreachable { detail } if detail == "server handshake timed out" => tr!(lang,
+            "已建立加密连接，但中转服务器未及时响应握手请求。",
+            "The encrypted connection succeeded, but the relay handshake timed out."
+        ).into(),
+        Problem::ServerUnreachable { detail } if detail.starts_with("timed out connecting to ") || detail == "timed out" => tr!(lang,
+            "连接中转服务器超时，请检查网络是否允许访问该地址的 UDP 端口。",
+            "The relay connection timed out. Check UDP access to the relay address and port."
+        ).into(),
         Problem::ServerUnreachable { detail } => tr!(lang, format!("无法连接中转服务器：{detail}"), format!("Can't connect to the relay server: {detail}")),
         Problem::CertMismatch => tr!(lang,
             "中转服务器的安全证书发生变化。为防止连接被冒充，Airhand 已停止连接；请核对服务器指纹后再更新配置",
@@ -7698,6 +7745,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let preview_now = unix_time_ms();
             state.saved_devices = (0..count)
                 .map(|index| Device {
+                    server: state.details.server.clone(),
                     code: (482_913 + index * 10_001).to_string(),
                     alias: (index == 0).then(|| "设计工作站 · 超长名称也不会挤坏操作按钮".into()),
                     name: format!("thinkstation-{index}"),
@@ -7915,6 +7963,7 @@ mod tests {
 
     fn saved_device(code: &str, name: &str, last_used: i64) -> Device {
         Device {
+            server: String::new(),
             code: code.into(),
             alias: None,
             name: name.into(),
@@ -10880,6 +10929,46 @@ mod tests {
     }
 
     #[test]
+    fn closing_to_tray_releases_gpu_context_after_remote_widget_unmounts() {
+        use plico_renderer::{FrameSource, GpuContext, SemanticAction, SemanticRole, TextContext};
+
+        let app = Application {
+            mode: AppMode::Controller,
+            code: "482913".into(),
+            session: SessionState::Connected,
+            remote: RemoteSnapshot {
+                phase: RemotePhase::Connected,
+                ..Default::default()
+            },
+            ..Application::default()
+        };
+        let mut source = CloseAwareSurfaceSource::new(app, SwitchingRemoteSurface::preview_grid(1));
+        let mut text = TextContext::new();
+        let owner = std::sync::Arc::new(());
+        let window = std::sync::Arc::downgrade(&owner);
+        source.set_gpu_context(Some(GpuContext::new("test", owner)));
+        source.build_frame(&mut text, 980, 720);
+        assert!(source.close_requested());
+        source.build_frame(&mut text, 980, 720);
+        let target = source
+            .inner
+            .semantics()
+            .node_by_role(SemanticRole::Button, "断开并切换", None)
+            .unwrap()
+            .id;
+        assert!(source.handle_semantic_action(SemanticAction::Click { target }));
+        source.build_frame(&mut text, 980, 720);
+        assert_eq!(source.inner.view().mode, AppMode::Host);
+        assert!(!source.close_requested());
+        assert!(window.upgrade().is_some());
+        source.set_gpu_context(None);
+        assert!(
+            window.upgrade().is_none(),
+            "the hidden source retained the old window"
+        );
+    }
+
+    #[test]
     fn closing_an_active_controller_waits_for_confirmation_then_hides_as_host() {
         let mut app = Application {
             mode: AppMode::Controller,
@@ -11029,7 +11118,7 @@ mod tests {
         source.build_frame(&mut text, 720, 720);
         let settings = source
             .semantics()
-            .node_by_role(SemanticRole::Button, "Settings", None)
+            .node_by_role(SemanticRole::Button, "Quick menu", None)
             .expect("connected toolbar exposes settings")
             .id;
         assert!(source.handle_semantic_action(SemanticAction::Click { target: settings }));
@@ -11097,10 +11186,23 @@ mod tests {
         let mut text = TextContext::new();
         source.build_frame(&mut text, 720, 720);
 
-        let settings = source
+        let gear = source
             .inner
             .semantics()
             .node_by_role(SemanticRole::Button, "Settings", None)
+            .unwrap()
+            .id;
+        assert!(source.handle_semantic_action(SemanticAction::Click { target: gear }));
+        source.build_frame(&mut text, 720, 720);
+        assert!(source.inner.view().settings_open);
+        assert!(!source.inner.view().app_menu_open);
+        source.inner.update(|app| app.settings_open = false);
+        source.build_frame(&mut text, 720, 720);
+
+        let settings = source
+            .inner
+            .semantics()
+            .node_by_role(SemanticRole::Button, "Quick menu", None)
             .unwrap()
             .id;
         assert!(source.handle_semantic_action(SemanticAction::Click { target: settings }));
@@ -11179,7 +11281,7 @@ mod tests {
         let settings = source
             .inner
             .semantics()
-            .node_by_role(SemanticRole::Button, "Settings", None)
+            .node_by_role(SemanticRole::Button, "Quick menu", None)
             .unwrap()
             .id;
         assert_eq!(source.inner.semantics().focus, Some(settings));
@@ -11888,6 +11990,7 @@ mod tests {
     fn saved_device_changes_round_trip_through_airhand_config() {
         assert!(std::env::var_os("XDG_CONFIG_HOME").is_some());
         let mut original = saved_device("482913", "ThinkStation", 1_700_000_000_000);
+        original.server = airhand_lib::native_frontend::app_info().server;
         original.clipboard_sync = false;
         original.audio_enabled = false;
         original.mic_enabled = true;

@@ -1,19 +1,17 @@
 diff --git a/client/src-tauri/src/config.rs b/client/src-tauri/src/config.rs
-index 9389763..5533566 100644
+index 7b9c2d9..65afe9e 100644
 --- a/client/src-tauri/src/config.rs
 +++ b/client/src-tauri/src/config.rs
-@@ -973,6 +973,10 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
-     if let Some(item) = old.get("paired").filter(|i| i.is_array_of_tables()) {
-         doc["paired"] = item.clone();
+@@ -1008,7 +1008,7 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
+         put_trust(&mut doc, &server, &fp);
      }
-+    // 原生前端的本机显示偏好：配置文件被误删后也接着用。
-+    if let Some(item) = old.get("display").filter(|i| i.is_table()) {
-+        doc["display"] = item.clone();
-+    }
-     // 设备写在最后，前面有自己的说明
-     if let Some(item) = old.get("device").filter(|i| i.is_array_of_tables()) {
-         doc["device"] = item.clone();
-@@ -1156,6 +1160,83 @@ pub fn save_autostart(on: bool) -> Result<()> {
+     // 端到端加密的身份、配对码、配对过的控制端：丢了的话控制端会认为本机"身份变了"，配对过的也要重新配对
+-    for key in ["host", "controller"] {
++    for key in ["host", "controller", "display"] {
+         if let Some(item) = old.get(key).filter(|i| i.is_table()) {
+             doc[key] = item.clone();
+         }
+@@ -1197,6 +1197,83 @@ pub fn save_autostart(on: bool) -> Result<()> {
      })
  }
  
@@ -97,7 +95,7 @@ index 9389763..5533566 100644
  /// macOS：还没有按默认打开过登录时自动启动（配置文件里还没有 `autostart`）。
  ///
  /// macOS 的模板里没有这一项：第一次从"应用程序"文件夹运行时，Airhand 和 Windows 一样默认打开登录时自动启动，
-@@ -1981,6 +2062,51 @@ mod tests {
+@@ -2054,6 +2131,51 @@ mod tests {
          assert!(parse(&again).is_ok());
      }
  
@@ -149,7 +147,7 @@ index 9389763..5533566 100644
      #[test]
      fn fingerprint_check_matches_the_parser() {
          let hex = "ab".repeat(32);
-@@ -2309,6 +2435,11 @@ mod tests {
+@@ -2394,6 +2516,11 @@ mod tests {
              mouse: None,
              swap_ctrl_command: false,
              host_key: None,
@@ -161,7 +159,7 @@ index 9389763..5533566 100644
          }
      }
  
-@@ -2616,6 +2747,8 @@ mod tests {
+@@ -2713,6 +2840,8 @@ mod tests {
              secret: [3; 16],
          };
          save_code(Some(code)).unwrap();
@@ -169,8 +167,8 @@ index 9389763..5533566 100644
 +        save_display_local_cursor(false).unwrap();
          let mut d = device("482913");
          save_devices(&crate::devices::for_file(vec![d.clone()]).unwrap()).unwrap();
-         assert_eq!(crate::devices::load(), vec![d.clone()]);
-@@ -2632,6 +2765,8 @@ mod tests {
+         // 旧版没有写 server 的设备归主服务器，不属于新增的任何服务器。
+@@ -2731,6 +2860,8 @@ mod tests {
          let text = read_text().unwrap();
          assert!(text.starts_with("# Airhand"));
          assert_eq!(parse(&text).unwrap().code(), Some(code));
@@ -179,7 +177,7 @@ index 9389763..5533566 100644
          assert_eq!(crate::devices::load(), vec![d.clone()]);
  
          // 手动给设备起了个名字，然后整个目录被删掉
-@@ -2649,6 +2784,8 @@ mod tests {
+@@ -2748,6 +2879,8 @@ mod tests {
          wait_for("the directory to be recreated", &|| file.exists());
          assert_eq!(crate::devices::load(), vec![d]);
          assert_eq!(parse(&read_text().unwrap()).unwrap().code(), Some(code));
@@ -189,7 +187,7 @@ index 9389763..5533566 100644
          {
              assert_eq!(mode(&file), 0o600);
 diff --git a/client/src-tauri/src/devices.rs b/client/src-tauri/src/devices.rs
-index 3272546..cfb4795 100644
+index 9ced284..72f15e1 100644
 --- a/client/src-tauri/src/devices.rs
 +++ b/client/src-tauri/src/devices.rs
 @@ -9,6 +9,9 @@
@@ -202,7 +200,7 @@ index 3272546..cfb4795 100644
  //! resume = "q83vEjRWeJCrze8SNFZ4kA=="
  //! host_key = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
  //! ```
-@@ -74,6 +77,21 @@ pub struct Device {
+@@ -77,6 +80,21 @@ pub struct Device {
      pub mouse: Option<String>,
      #[serde(default)]
      pub swap_ctrl_command: bool,
@@ -224,7 +222,7 @@ index 3272546..cfb4795 100644
  }
  
  /// 认识的鼠标模式（自动是默认，不记）
-@@ -178,6 +196,26 @@ fn from_table(t: &Table) -> Option<Device> {
+@@ -191,6 +209,26 @@ fn from_table(t: &Table) -> Option<Device> {
              .map(Into::into),
          swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true),
          host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
@@ -251,7 +249,7 @@ index 3272546..cfb4795 100644
      })
  }
  
-@@ -274,6 +312,21 @@ pub fn to_table(d: &Device) -> Option<Table> {
+@@ -293,6 +331,21 @@ pub fn to_table(d: &Device) -> Option<Table> {
      if d.swap_ctrl_command {
          t["swap_ctrl_command"] = toml_edit::value(true);
      }
@@ -273,7 +271,7 @@ index 3272546..cfb4795 100644
      if let Some(r) = &d.resume {
          t["resume"] = toml_edit::value(STANDARD.encode(r));
      }
-@@ -371,6 +424,11 @@ mod tests {
+@@ -391,6 +444,11 @@ mod tests {
              mouse: Some("game".into()),
              swap_ctrl_command: true,
              host_key: Some("ab".repeat(32)),
@@ -285,7 +283,7 @@ index 3272546..cfb4795 100644
          }
      }
  
-@@ -394,6 +452,11 @@ mod tests {
+@@ -425,6 +483,11 @@ mod tests {
      fn table_roundtrip() {
          let mut d = device("482913", 1_762_597_230_000);
          d.alias = Some("设计部".into());
@@ -297,7 +295,7 @@ index 3272546..cfb4795 100644
          let t = to_table(&d).unwrap();
          assert_eq!(from_table(&t), Some(d.clone()));
          // 没有可选项的也行
-@@ -449,6 +512,11 @@ name = "no code"
+@@ -480,6 +543,11 @@ name = "no code"
          let list = entries(&doc);
          assert_eq!(list.len(), 3);
          assert_eq!(list[0].code, "123456");
@@ -310,10 +308,10 @@ index 3272546..cfb4795 100644
          assert!(list[1].last_used > 0);
          // 帧率超出范围：画质整个不要，用控制台的默认
 diff --git a/client/src-tauri/src/host/mod.rs b/client/src-tauri/src/host/mod.rs
-index 4ebbddb..f57936e 100644
+index 42458a1..88a0112 100644
 --- a/client/src-tauri/src/host/mod.rs
 +++ b/client/src-tauri/src/host/mod.rs
-@@ -193,8 +193,20 @@ pub struct HostService {
+@@ -195,8 +195,20 @@ pub struct HostService {
  
  impl HostService {
      /// 启动被控端，状态写进 `hub` 的 [`AppStatus::host`](crate::status::AppStatus::host)。
@@ -335,7 +333,7 @@ index 4ebbddb..f57936e 100644
          clock::init();
          let lock_on_end = Some(ending::lock_on_end());
          // 不自动睡眠只有 macOS 有（菜单里只在知道现在的设置时显示）
-@@ -224,7 +236,7 @@ impl HostService {
+@@ -226,7 +238,7 @@ impl HostService {
          });
          let gate = DesktopGate::load(hub.clone());
          let (cmd, rx) = mpsc::unbounded_channel();
@@ -344,7 +342,7 @@ index 4ebbddb..f57936e 100644
          Self {
              task,
              cmd,
-@@ -262,6 +274,7 @@ async fn run(
+@@ -264,6 +276,7 @@ async fn run(
      gate: Arc<DesktopGate>,
      code: HostCode,
      mut cmds: mpsc::UnboundedReceiver<HostCmd>,
@@ -352,7 +350,7 @@ index 4ebbddb..f57936e 100644
  ) {
      // 上次意外退出时虚拟显示器还启用着、防窥撤下的本机显示器还没放回来：先恢复，再接会话
      let _ = tokio::task::spawn_blocking(virtual_display::recover).await;
-@@ -270,7 +283,10 @@ async fn run(
+@@ -272,7 +285,10 @@ async fn run(
          gate: gate.clone(),
          code: code.clone(),
      });
@@ -365,10 +363,10 @@ index 4ebbddb..f57936e 100644
      let mut terminals = host_terms.subscribe();
      loop {
 diff --git a/client/src-tauri/src/lib.rs b/client/src-tauri/src/lib.rs
-index 9badbfc..adea686 100644
+index 5a86e05..8c71186 100644
 --- a/client/src-tauri/src/lib.rs
 +++ b/client/src-tauri/src/lib.rs
-@@ -62,6 +62,544 @@ use host::{HostCmd, HostCode, HostService};
+@@ -62,6 +62,559 @@ use host::{HostCmd, HostCode, HostService};
  use i18n::Lang;
  use status::StatusHub;
  
@@ -538,7 +536,7 @@ index 9badbfc..adea686 100644
 +
 +        /// Save normalized devices through the same owner as the host config.
 +        pub fn save_devices(&self, devices: Vec<Device>) -> anyhow::Result<Vec<Device>> {
-+            let devices = crate::devices::normalize(devices);
++            let devices = merge_devices(devices);
 +            let stored = crate::devices::for_file(devices.clone())?;
 +            match &self.backend {
 +                HostRuntimeBackend::InProcess(_) => crate::config::save_devices(&stored)?,
@@ -547,7 +545,7 @@ index 9badbfc..adea686 100644
 +                    link.send(crate::winsvc::ipc::ToAgent::SaveDevices { devices: stored });
 +                }
 +            }
-+            Ok(devices)
++            Ok(primary_devices(devices))
 +        }
 +    }
 +
@@ -887,15 +885,30 @@ index 9badbfc..adea686 100644
 +        identity
 +    }
 +
++    // Plico connects to the primary relay only. Never match credentials by
++    // code across relays, or drop other relays when saving the primary list.
++    fn primary_devices(mut devices: Vec<Device>) -> Vec<Device> {
++        let link = crate::config::link();
++        devices.retain(|device| device.server == link.server);
++        devices
++    }
++
++    fn merge_devices(mut devices: Vec<Device>) -> Vec<Device> {
++        let link = crate::config::link();
++        devices.retain(|device| device.server == link.server);
++        devices.extend(crate::devices::load().into_iter().filter(|d| d.server != link.server));
++        crate::devices::normalize(devices)
++    }
++
 +    pub fn load_devices() -> Vec<Device> {
-+        crate::devices::load()
++        primary_devices(crate::devices::load())
 +    }
 +
 +    pub fn save_devices(devices: Vec<Device>) -> anyhow::Result<Vec<Device>> {
-+        let devices = crate::devices::normalize(devices);
++        let devices = merge_devices(devices);
 +        let stored = crate::devices::for_file(devices.clone())?;
 +        crate::config::save_devices(&stored)?;
-+        Ok(devices)
++        Ok(primary_devices(devices))
 +    }
 +
 +    /// Create the same echo-suppressing system clipboard synchronizer used by
@@ -914,7 +927,7 @@ index 9badbfc..adea686 100644
  
  /// 登录时自动启动用的命令行参数：只在托盘里运行，不打开主窗口（Windows 的 Run 项带着它，见 `winsvc`）
 diff --git a/client/src-tauri/src/winsvc/ipc.rs b/client/src-tauri/src/winsvc/ipc.rs
-index f14463c..f261186 100644
+index 294cdf7..a3d691a 100644
 --- a/client/src-tauri/src/winsvc/ipc.rs
 +++ b/client/src-tauri/src/winsvc/ipc.rs
 @@ -7,6 +7,7 @@
@@ -925,18 +938,18 @@ index f14463c..f261186 100644
  use std::sync::Arc;
  use std::time::Duration;
  
-@@ -478,6 +479,7 @@ async fn run(
+@@ -531,6 +532,7 @@ async fn run(
      let name = pipe_name(my_session());
      let mut seen_running = false;
-     // 断开期间选的界面语言、外观、更新的设置：连上之后先发，不然就没记进配置文件
+     // 断开期间选的界面语言、外观、软件光标、更新的设置：连上之后先发，不然就没记进配置文件
 +    let mut pending_persistent = VecDeque::new();
      let mut lang = None;
      let mut theme = None;
-     let mut update = None;
-@@ -485,8 +487,16 @@ async fn run(
-         match open(&name) {
-             Ok(pipe) => {
-                 let first = [lang.take(), theme.take(), update.take()];
+     let mut software_cursor = None;
+@@ -544,8 +546,16 @@ async fn run(
+                     software_cursor.take(),
+                     update.take(),
+                 ];
 -                if let Err(e) =
 -                    talk(pipe, &hub, &mut rx, &mut reads, &mut seen_running, first).await
 +                if let Err(e) = talk(
@@ -952,15 +965,15 @@ index f14463c..f261186 100644
                  {
                      debug!("lost the connection to the host: {e:#}");
                  }
-@@ -509,6 +519,7 @@ async fn run(
-                 ToAgent::SetLanguage { .. } => lang = Some(msg),
+@@ -569,6 +579,7 @@ async fn run(
                  ToAgent::SetTheme { .. } => theme = Some(msg),
+                 ToAgent::SetSoftwareCursor { .. } => software_cursor = Some(msg),
                  ToAgent::SetUpdate { .. } => update = Some(msg),
 +                _ if persistent(&msg) => pending_persistent.push_back(msg),
                  _ => {}
              }
          }
-@@ -537,6 +548,15 @@ async fn run(
+@@ -597,6 +608,15 @@ async fn run(
      }
  }
  
@@ -976,15 +989,15 @@ index f14463c..f261186 100644
  /// 管道的所有者是不是 SYSTEM 或管理员（被控端以 SYSTEM 运行；普通用户开的管道属于这个用户）
  fn owned_by_system(handle: HANDLE) -> bool {
      unsafe {
-@@ -596,6 +616,7 @@ async fn talk(
+@@ -656,6 +676,7 @@ async fn talk(
      hub: &StatusHub,
      rx: &mut mpsc::UnboundedReceiver<ToAgent>,
      reads: &mut mpsc::Receiver<TerminalRead>,
 +    pending_persistent: &mut VecDeque<ToAgent>,
      seen_running: &mut bool,
-     first: [Option<ToAgent>; 3],
+     first: [Option<ToAgent>; 4],
  ) -> Result<()> {
-@@ -606,6 +627,10 @@ async fn talk(
+@@ -666,6 +687,10 @@ async fn talk(
      }
      // 同时只发一个读取请求，断管时丢掉等待中的回复，不把输出混进全局状态。
      let mut pending: Option<oneshot::Sender<Option<TerminalChunk>>> = None;
@@ -995,7 +1008,7 @@ index f14463c..f261186 100644
      loop {
          tokio::select! {
              line = lines.next_line() => {
-@@ -636,7 +661,12 @@ async fn talk(
+@@ -697,7 +722,12 @@ async fn talk(
              }
              msg = rx.recv() => {
                  let Some(msg) = msg else { return Ok(()) };
