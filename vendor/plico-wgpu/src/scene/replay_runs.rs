@@ -50,6 +50,55 @@ impl<'a> ReplayRunLookup<'a> {
     }
 }
 
+pub(super) struct Projection<'a> {
+    pub start: usize,
+    pub commands: &'a [PaintCommand],
+    cached: Option<&'a ReplayRun>,
+}
+
+// The projection identity proves that both the commands and their physical
+// placement match. A regular fragment run cannot stand in for a flat range.
+pub(super) fn projection<'a>(
+    previous: &'a PreparedScene,
+    current: &'a super::PreparedCommands,
+) -> Option<Projection<'a>> {
+    let range = current.shared_projection(&previous.flattened)?;
+    let commands = &current.contiguous_tail_from(range.start)[..range.len()];
+    if commands.len() < 128 || matches!(commands.first(), Some(PaintCommand::Fragment { .. })) {
+        return None;
+    }
+    let cached = previous
+        .replay_runs
+        .iter()
+        .find(|run| run.source_command == range.start);
+    Some(Projection {
+        start: range.start,
+        commands,
+        cached,
+    })
+}
+
+impl Projection<'_> {
+    pub fn prepare(
+        self,
+        renderer: &mut super::Renderer,
+        size: [u32; 2],
+        clip: kurbo::Rect,
+    ) -> crate::Result<std::rc::Rc<PreparedScene>> {
+        if let Some(run) = self.cached {
+            return Ok(run.scene.clone());
+        }
+        renderer
+            .prepare_scene_with_clip(super::SceneSource::Layer(self.commands), size, clip, None)
+            .map_err(|mut error| {
+                if let crate::Error::Unsupported { command, .. } = &mut error {
+                    *command += self.start;
+                }
+                error
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ReplayRunLookup;
@@ -60,6 +109,66 @@ mod tests {
     use std::rc::Rc;
 
     const SIZE: [u32; 2] = [256, 256];
+
+    #[test]
+    #[ignore = "requires a working wgpu adapter"]
+    fn projected_panel_reuses_draws_and_keeps_damage_granular() {
+        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+        let mut oracle = pollster::block_on(Renderer::new()).unwrap();
+        let mut panel = fragment(0, Color::BLACK);
+        panel.draw_box_shadow(
+            Affine::IDENTITY,
+            Rect::new(10., 10., 180., 160.),
+            Color::BLACK,
+            5.,
+            4.,
+        );
+        let mut retained = None;
+        for i in 0..7 {
+            if i == 6 {
+                panel.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::WHITE,
+                    None,
+                    &Rect::new(0., 0., 24., 24.),
+                );
+            }
+            let mut scene = Scene::new();
+            let x = if i < 4 { 8. } else { 24. };
+            scene.append_cached_scene(panel.clone(), Affine::translate((x, 8.)));
+            let left = 20. + f64::from(i);
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::WHITE,
+                None,
+                &Rect::new(left, 10., left + 5., 16.),
+            );
+            let prepared = renderer.prepare_scene(&scene, SIZE).unwrap();
+            let actual = renderer.render_scene(&scene, SIZE, [1.; 4], true).unwrap();
+            let expected = oracle
+                .render_scene(&scene.flattened(), SIZE, [1.; 4], false)
+                .unwrap();
+            assert!(actual == expected, "frame {i}");
+            match i {
+                2 => retained = Some(prepared.replay_runs[0].scene.clone()),
+                3 => {
+                    assert!(Rc::ptr_eq(
+                        retained.as_ref().unwrap(),
+                        &prepared.replay_runs[0].scene
+                    ));
+                    let damage = renderer.scene_damage_coverage(SIZE);
+                    assert!(damage > 0. && damage < 0.25, "{damage}");
+                }
+                5 => assert!(!Rc::ptr_eq(
+                    retained.as_ref().unwrap(),
+                    &prepared.replay_runs[0].scene
+                )),
+                _ => assert!(prepared.replay_runs.is_empty(), "frame {i}"),
+            }
+        }
+    }
 
     fn fragment(index: usize, color: Color) -> Scene {
         let x = (index % 32) as f64 * 4.;
@@ -157,5 +266,44 @@ mod tests {
             .render_scene(&reordered.flattened(), SIZE, bg, false)
             .unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[ignore = "requires a working wgpu adapter"]
+    fn clipped_grid_matches_full_replay_across_pan_zoom_and_reversal() {
+        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+        let mut oracle = pollster::block_on(Renderer::new()).unwrap();
+        let mut grid = Scene::new();
+        for i in 0..512 {
+            let mut item = Scene::new();
+            let rect = Rect::new(0., 0., 18., 18.);
+            item.draw_box_shadow(Affine::IDENTITY, rect, Color::BLACK, 3., 4.);
+            let color = Color::from_rgba8(i as u8, (i / 4) as u8, 210, 255);
+            item.fill(Fill::NonZero, Affine::IDENTITY, color, None, &rect);
+            grid.append_cached_scene(
+                item,
+                Affine::translate((f64::from(i % 32) * 24., f64::from(i / 32) * 24.)),
+            );
+        }
+        let bg = [0.2, 0.3, 0.4, 1.];
+        for (x, y, scale) in [
+            (0., 0., 1.),
+            (-200.5, -50., 1.25),
+            (-440., -100., 1.),
+            (0., 0., 1.),
+        ] {
+            let mut frame = Scene::new();
+            frame.push_clip_layer(Affine::IDENTITY, &Rect::new(26., 40., 206., 180.));
+            frame.append_cached_scene(
+                grid.clone(),
+                Affine::translate((x, y)) * Affine::scale(scale),
+            );
+            frame.pop_layer();
+            let actual = renderer.render_scene(&frame, SIZE, bg, true).unwrap();
+            let expected = oracle
+                .render_scene(&frame.flattened(), SIZE, bg, false)
+                .unwrap();
+            assert!(actual == expected, "grid at {x}, {y}, scale {scale}");
+        }
     }
 }

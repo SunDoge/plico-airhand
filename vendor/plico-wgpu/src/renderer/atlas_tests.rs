@@ -3,12 +3,12 @@ use super::*;
 #[ignore = "requires system fonts and a working wgpu adapter"]
 fn child_layer_cannot_recycle_parent_glyph_uvs() {
     use kurbo::{Affine, Rect};
-    use plico_renderer::{PaintCommand, Scene, paragraph::ParagraphRequest, style::Paint};
+    use plico_renderer::{PaintCommand, Scene, paragraph::request_from_paint, style::Paint};
     use std::sync::Arc;
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
     let request = |text: &str, color| {
         Arc::new(
-            ParagraphRequest::from_paint(
+            request_from_paint(
                 &Paint {
                     text: Some(text.into()),
                     font_size: 1000.,
@@ -62,7 +62,7 @@ fn child_layer_cannot_recycle_parent_glyph_uvs() {
         for phase in 0..4 {
             match atlas.get(glyph, phase) {
                 Ok(_) => {}
-                Err(plico_native::text::Error::AtlasFull) => {
+                Err(plico_text::text::Error::AtlasFull) => {
                     full = true;
                     break 'fill;
                 }
@@ -122,7 +122,7 @@ fn full_atlas_recycles_before_draw_without_stale_uvs() {
         for phase in 0..4 {
             match atlas.get(glyph, phase) {
                 Ok(_) => {}
-                Err(plico_native::text::Error::AtlasFull) => {
+                Err(plico_text::text::Error::AtlasFull) => {
                     full = true;
                     break 'fill;
                 }
@@ -142,4 +142,53 @@ fn full_atlas_recycles_before_draw_without_stale_uvs() {
     assert_eq!(stats.recycled_frames, 1);
     assert_eq!(stats.atlas_cpu_bytes, 16 * 1024 * 1024);
     assert_eq!(stats.atlas_gpu_bytes, 16 * 1024 * 1024);
+}
+
+#[test]
+#[ignore = "requires system fonts and a working wgpu adapter"]
+fn growing_native_atlas_preserves_warm_glyphs_in_the_same_batch() {
+    use crate::{
+        Draw,
+        text::{TextRequest, TextRun},
+    };
+    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    let small = renderer.layout_text(&TextRequest::new("Atlas")).unwrap();
+    let mut request = TextRequest::new("M");
+    request.size = 320.;
+    let large = renderer.layout_text(&request).unwrap();
+    let glyph = &large.glyphs()[0];
+    let origin = [
+        128. - glyph.x - glyph.ink_bounds[0],
+        8. - glyph.y - glyph.ink_bounds[1],
+    ];
+    let ink = [0., 0., 0., 1.];
+    let draws = [
+        Draw::Text(TextRun::new(&small, [4., 4.], ink)),
+        Draw::Text(TextRun::new(&large, origin, ink)),
+    ];
+    let mut draw = |count| {
+        let frame = renderer
+            .render_items(&draws[..count], [512, 320], [1.; 4], 0.)
+            .unwrap();
+        (frame, renderer.text_stats())
+    };
+    let (before, initial) = draw(1);
+    assert_eq!(initial.atlas_cpu_bytes, 1024 * 1024);
+    assert_eq!(initial.atlas_gpu_bytes, initial.atlas_cpu_bytes);
+    let (grown, after) = draw(2);
+    assert!(after.atlas_gpu_bytes > initial.atlas_gpu_bytes);
+    assert_eq!(after.atlas_cpu_bytes, after.atlas_gpu_bytes);
+    assert_ne!(before, grown);
+    assert!(before.iter().any(|&v| v < 128));
+    for (old, new) in before
+        .as_chunks::<{ 512 * 4 }>()
+        .0
+        .iter()
+        .zip(grown.as_chunks::<{ 512 * 4 }>().0)
+    {
+        assert_eq!(&old[..112 * 4], &new[..112 * 4]);
+    }
+    let (warm, stats) = draw(2);
+    assert_eq!(warm, grown);
+    assert_eq!(stats.uploaded_bytes, after.uploaded_bytes);
 }

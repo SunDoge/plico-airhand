@@ -14,14 +14,13 @@ mod backdrop_prefilter;
 pub mod bindings;
 mod blit;
 mod blur;
-mod byte_lru;
+use plico_cache as byte_lru;
 mod external;
 #[cfg(any(all(target_os = "macos", feature = "surface"), test))]
 mod frame_pass;
-#[cfg(any(test, feature = "system-text", not(target_os = "linux")))]
 mod glyph_raster;
 mod glyph_transform;
-#[cfg(all(target_os = "linux", feature = "system-text"))]
+#[cfg(target_os = "linux")]
 mod glyphs;
 #[cfg(not(target_os = "linux"))]
 #[path = "portable_glyphs.rs"]
@@ -53,10 +52,7 @@ mod retained_readback;
 #[cfg(all(feature = "recording", not(target_arch = "wasm32")))]
 pub use retained_readback::RetainedFrameReadback;
 mod shader;
-#[cfg(any(
-    all(target_os = "macos", feature = "surface"),
-    all(test, not(target_arch = "wasm32"))
-))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "surface", test)))]
 mod surface_acquire;
 #[cfg(any(all(target_os = "macos", feature = "surface"), test))]
 mod transaction_policy;
@@ -70,6 +66,8 @@ mod window;
 pub use window::WindowDeviceFactory;
 #[cfg(all(feature = "surface", target_os = "windows"))]
 pub use window::WindowsUnderlay;
+#[cfg(all(target_os = "linux", feature = "window"))]
+pub use window::with_private_gpu_queue;
 #[cfg(feature = "surface")]
 pub use window::{SurfaceHost, WgpuWindow};
 /// An observed host display-link callback, in the host's monotonic clock domain.
@@ -87,14 +85,12 @@ mod image_pixels;
 #[cfg(all(target_os = "macos", feature = "system-text"))]
 mod macos_paragraph;
 pub mod mask;
-#[cfg(any(all(target_os = "macos", feature = "system-text"), test))]
-mod native_raster_window;
+#[cfg(test)]
+use plico_text::native_raster_window;
 #[cfg(all(
     feature = "system-text",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
-mod native_text_engine;
-#[cfg(all(target_os = "linux", feature = "system-text"))]
 mod paragraph;
 #[cfg(all(target_os = "windows", feature = "system-text"))]
 mod windows_paragraph;
@@ -145,14 +141,12 @@ pub enum Error {
     #[snafu(display("window surface failed: {message}"))]
     Surface { message: String },
     #[snafu(display("paragraph preparation failed: {source}"))]
-    Paragraph {
-        source: plico_renderer::paragraph::ParagraphError,
-    },
+    Paragraph { source: plico_text::ParagraphError },
     #[snafu(display("unsupported paint command {command}: {reason}"))]
     Unsupported { command: usize, reason: String },
-    #[cfg(all(target_os = "linux", feature = "system-text"))]
+    #[cfg(target_os = "linux")]
     #[snafu(display("system glyph processing failed: {source}"))]
-    Text { source: plico_native::text::Error },
+    Text { source: plico_text::text::Error },
     #[snafu(display("could not acquire a GPU adapter: {source}"))]
     Adapter { source: wgpu::RequestAdapterError },
     #[snafu(display("could not create a GPU device: {source}"))]

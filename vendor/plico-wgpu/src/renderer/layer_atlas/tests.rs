@@ -137,7 +137,7 @@ fn card_scene(
 fn titled_cards(count: u32, changed: bool) -> plico_renderer::Scene {
     use kurbo::{Affine, Rect};
     use peniko::{BlendMode, Color, Fill};
-    use plico_renderer::{PaintCommand, Scene, paragraph::ParagraphRequest, style::Paint};
+    use plico_renderer::{PaintCommand, Scene, paragraph::request_from_paint, style::Paint};
     use std::sync::Arc;
 
     let mut cards = Scene::new();
@@ -153,7 +153,7 @@ fn titled_cards(count: u32, changed: bool) -> plico_renderer::Scene {
             None,
             &clip.to_rounded_rect(4.),
         );
-        let request = ParagraphRequest::from_paint(
+        let request = request_from_paint(
             &Paint {
                 text: Some(if changed && i == 0 {
                     "Renamed".into()

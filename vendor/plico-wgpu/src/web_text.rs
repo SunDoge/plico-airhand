@@ -4,13 +4,9 @@ use crate::byte_lru::ByteLru;
 use crate::{Error, Renderer, Result};
 use kurbo::Rect;
 use peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
-use plico_renderer::{
-    TextContext,
-    paragraph::{
-        NativeParagraph, ParagraphEngine, ParagraphError, ParagraphMetrics, ParagraphRequest,
-    },
-    style::TextAlign,
-    text::FontAsset,
+use plico_renderer::{TextContext, style::TextAlign};
+use plico_text::{
+    FontAsset, NativeParagraph, ParagraphEngine, ParagraphError, ParagraphMetrics, ParagraphRequest,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;

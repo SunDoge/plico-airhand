@@ -68,9 +68,7 @@ impl Renderer {
     ) -> Result<wgpu::CommandEncoder> {
         let result = (|| {
             let encoder = self.encode_scene_plan(plan)?;
-            let submit_started = Instant::now();
-            let submission = self.submit_frame_commands(encoder)?;
-            self.frame_budget.submit_ms += submit_started.elapsed().as_secs_f64() * 1e3;
+            let submission = self.submit_present_commands(encoder, Instant::now())?;
             let wait_started = Instant::now();
             self.device
                 .poll(wgpu::PollType::Wait {
@@ -140,6 +138,7 @@ impl Renderer {
             .unwrap()
             .encode(&self.device, &mut encoder, view, destination);
         self.submit_present_commands(encoder, submit_started)
+            .map(drop)
     }
 
     #[cfg(any(feature = "surface", test))]
@@ -156,6 +155,17 @@ impl Renderer {
         destination: &wgpu::Texture,
     ) -> Result<()> {
         let submit_started = Instant::now();
+        self.encode_present_copy(&mut encoder, destination);
+        self.submit_present_commands(encoder, submit_started)
+            .map(drop)
+    }
+
+    #[cfg(any(feature = "surface", test))]
+    pub(crate) fn encode_present_copy(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        destination: &wgpu::Texture,
+    ) {
         let source = &self.target.as_ref().unwrap().texture;
         debug_assert_eq!(source.format(), destination.format());
         debug_assert_eq!(source.size(), destination.size());
@@ -164,23 +174,108 @@ impl Renderer {
             destination.as_image_copy(),
             source.size(),
         );
-        self.submit_present_commands(encoder, submit_started)
     }
 
-    fn submit_present_commands(
+    pub(crate) fn submit_present_commands(
         &mut self,
         encoder: wgpu::CommandEncoder,
         started: Instant,
-    ) -> Result<()> {
-        self.submit_frame_commands(encoder)?;
+    ) -> Result<Option<wgpu::SubmissionIndex>> {
+        let submission = self.submit_frame_commands(encoder)?;
         self.frame_budget.submit_ms += started.elapsed().as_secs_f64() * 1e3;
-        Ok(())
+        Ok(submission)
     }
 }
 
 impl Renderer {
+    // GPU redraw heuristics can choose a full pass even when the logical
+    // change is partial. Both presentation paths advertise the latter.
+    #[cfg(all(feature = "surface", target_os = "linux", not(plico_wgpu_30)))]
+    pub(crate) fn presentation_damage<'a>(
+        &self,
+        hints: &'a mut [wgpu::Rect<u32>],
+    ) -> &'a [wgpu::Rect<u32>] {
+        present_damage(self.scene_damage.damage_rects(), hints)
+    }
+
+    /// Only window scene submissions have a matching damage baseline. Keep
+    /// filling the entire swapchain image even when the compositor can skip
+    /// most of it. An empty hint means full presentation.
+    #[cfg(feature = "surface")]
+    pub(crate) fn present_scene(&self, frame: wgpu::SurfaceTexture) {
+        #[cfg(all(target_os = "linux", not(plico_wgpu_30)))]
+        if self.info.backend == wgpu::Backend::Vulkan {
+            let mut hints = [wgpu::Rect::default(); 8];
+            let rects = self.presentation_damage(&mut hints);
+            if !rects.is_empty() {
+                self.queue.present_with_damage(frame, rects);
+                return;
+            }
+        }
+        self.present(frame);
+    }
+
     /// Present a frame submitted on this renderer's queue.
     pub fn present(&self, frame: wgpu::SurfaceTexture) {
         self.queue.present(frame);
     }
+}
+
+#[cfg(all(feature = "surface", target_os = "linux", not(plico_wgpu_30)))]
+fn present_damage<'a>(
+    damage: &plico_renderer::damage::DamageRects,
+    scratch: &'a mut [wgpu::Rect<u32>],
+) -> &'a [wgpu::Rect<u32>] {
+    if damage.is_full() {
+        return &[];
+    }
+    // Never truncate a list of disjoint dirty regions.
+    let Some(hints) = scratch.get_mut(..damage.rects().len()) else {
+        return &[];
+    };
+    for (hint, r) in hints.iter_mut().zip(damage.rects()) {
+        *hint = wgpu::Rect {
+            x: r.x0 as u32,
+            y: r.y0 as u32,
+            w: r.width() as u32,
+            h: r.height() as u32,
+        };
+    }
+    hints
+}
+
+#[cfg(all(test, feature = "surface", target_os = "linux", not(plico_wgpu_30)))]
+#[test]
+fn present_hints_cover_old_and_new_pixels_or_fall_back_to_full() {
+    let mut tracker = plico_renderer::damage::SceneDamageTracker::default();
+    tracker.set_multi_rect_damage(true);
+    let mut hints = [wgpu::Rect::default(); 8];
+    for (x, initial) in [(0., true), (81., false)] {
+        let mut scene = plico_renderer::Scene::new();
+        let rect = kurbo::Rect::new(x, 12.5, x + 10., 18.5);
+        scene.fill(
+            peniko::Fill::NonZero,
+            kurbo::Affine::IDENTITY,
+            peniko::Color::BLACK,
+            None,
+            &rect,
+        );
+        tracker.update(&scene, 100, 40, |_| Some(rect));
+        let damage = tracker.damage_rects();
+        if initial {
+            assert!(present_damage(damage, &mut hints).is_empty());
+        } else {
+            // Both the ink and clip guards contribute one pixel, then the
+            // tracker rounds outward and clips the old footprint at x = 0.
+            let mut rects: Vec<_> = present_damage(damage, &mut hints)
+                .iter()
+                .map(|r| [r.x, r.y, r.w, r.h])
+                .collect();
+            rects.sort_unstable();
+            assert_eq!(rects, [[0, 10, 12, 11], [79, 10, 14, 11]]);
+            assert!(present_damage(damage, &mut hints[..1]).is_empty());
+        }
+    }
+    tracker.invalidate();
+    assert!(present_damage(tracker.damage_rects(), &mut hints).is_empty());
 }

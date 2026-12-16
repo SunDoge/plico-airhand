@@ -11,6 +11,19 @@ fn rect(rect: [f32; 4], inset: f32) -> Option<[f32; 4]> {
         .then_some(out)
 }
 
+// Outside the corner reach on either axis, shadow_contour_coverage
+// only needs a straight edge. Inset the longer axis to skip more pixels.
+fn shadow_core(caster: [f32; 4], radius: f32) -> Option<[f32; 4]> {
+    let [left, top, right, bottom] = rect(caster, 2.)?;
+    let reach = 1.7 * radius;
+    let core = if caster[2] < caster[3] {
+        [left, top + reach, right, bottom - reach]
+    } else {
+        [left + reach, top, right - reach, bottom]
+    };
+    (radius >= 0. && core[0] < core[2] && core[1] < core[3]).then_some(core)
+}
+
 fn intersect(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
     let out = [
         a[0].max(b[0]),
@@ -329,7 +342,7 @@ impl Renderer {
         size: [u32; 2],
         origin: [f32; 2],
         encoder: &mut wgpu::CommandEncoder,
-        folded_background: bool,
+        background_count: usize,
         partial_frame: bool,
     ) -> Result<PreparedInstances> {
         #[cfg(all(target_os = "linux", feature = "system-text"))]
@@ -339,13 +352,13 @@ impl Renderer {
                 size,
                 origin,
                 encoder,
-                folded_background,
+                background_count,
                 partial_frame,
             );
             let result = if matches!(
                 result,
                 Err(Error::Text {
-                    source: plico_native::text::Error::AtlasFull
+                    source: plico_text::text::Error::AtlasFull
                 })
             ) {
                 self.atlas
@@ -358,7 +371,7 @@ impl Renderer {
                     size,
                     origin,
                     encoder,
-                    folded_background,
+                    background_count,
                     partial_frame,
                 )
             } else {
@@ -374,7 +387,7 @@ impl Renderer {
             size,
             origin,
             encoder,
-            folded_background,
+            background_count,
             partial_frame,
         )
     }
@@ -404,7 +417,7 @@ impl Renderer {
         for (index, item) in items.iter().enumerate() {
             match &item {
                 crate::Draw::Text(run) => {
-                    self.encode_text(run, size, |_| {})?;
+                    self.encode_text(run, size, 1., |_| {})?;
                 }
                 crate::Draw::Layer(layer)
                     if layer.alpha > 0.
@@ -477,7 +490,12 @@ impl Renderer {
     /// buffers still owned by encoded/submitted GPU work; this is not process RSS.
     pub fn instance_storage_bytes(&self) -> (u64, usize) {
         (
-            self.instances.size(),
+            self.instances.size()
+                + if self.instances == self.startup_instances {
+                    0
+                } else {
+                    self.startup_instances.size()
+                },
             self.pass_scratch.instance_bytes()
                 + self
                     .layer_pass_scratch
@@ -511,7 +529,7 @@ impl Renderer {
         }
         if self.capacity > INITIAL_INSTANCE_CAPACITY {
             self.capacity = INITIAL_INSTANCE_CAPACITY;
-            self.instances = Self::instance_buffer(&self.device, self.capacity);
+            self.instances = self.startup_instances.clone();
         }
     }
     /// Release the optional screenshot/readback buffer without changing final pixels.
@@ -557,10 +575,14 @@ impl Renderer {
         size: [u32; 2],
         origin: [f32; 2],
         encoder: &mut wgpu::CommandEncoder,
-        folded_background: bool,
+        background_count: usize,
         partial_frame: bool,
     ) -> Result<PreparedInstances> {
         let [width, height] = size;
+        // A child layer may grow the shared atlas in the middle of this batch.
+        // Use one denominator for the whole batch and fix up only on growth.
+        #[cfg(all(target_os = "linux", feature = "system-text"))]
+        let uv_height = self.atlas_texture.texture.height() as f32;
         let mut instances = std::mem::take(&mut self.pass_scratch.instances);
         instances.clear();
         let mut scissors = std::mem::take(&mut self.pass_scratch.scissors);
@@ -598,11 +620,7 @@ impl Renderer {
         let glyph_atlas_supported = crate::positioned_glyph_atlas::PositionedGlyphAtlas::supported(
             self.layer_texture_limit(),
         );
-        for (index, item) in items
-            .iter()
-            .enumerate()
-            .skip(usize::from(folded_background))
-        {
+        for (index, item) in items.iter().enumerate().skip(background_count) {
             let (analytic_clip, contour_rect) = draw_clip_contour(item);
             if analytic_clip != [0.; 4] && active_mask.is_some() {
                 return Err(Error::InvalidInput {
@@ -1109,7 +1127,7 @@ impl Renderer {
                 }
                 #[cfg(all(target_os = "linux", feature = "system-text"))]
                 crate::Draw::Text(run) => {
-                    self.encode_text(run, size, |instance| instances.push(instance))?
+                    self.encode_text(run, size, uv_height, |instance| instances.push(instance))?
                 }
             }
             if analytic_clip != [0.; 4] {
@@ -1140,10 +1158,9 @@ impl Renderer {
                 // MyGO shadowCore excludes the caster's fully covered center.
                 // Generate the four remaining strips in one instanced draw.
                 let [x, y, w, h] = instance.border;
-                let margin = 1.7 * instance.config[1] + 2.;
                 let caster = [instance.rect[0] + x, instance.rect[1] + y, w, h];
                 if let Some(bounds) = rect(instance.rect, -1.)
-                    && let Some(core) = rect(caster, margin)
+                    && let Some(core) = shadow_core(caster, instance.config[1])
                     && let Some(core) = intersect(bounds, core)
                 {
                     let area = (core[2] - core[0]) * (core[3] - core[1]);
@@ -1180,10 +1197,10 @@ impl Renderer {
                 } else {
                     let strips = strips.as_slice();
                     let instance = instances[first];
-                    scissors[first] = InstanceScissor::Ring(strips[0]);
+                    scissors[first] = InstanceScissor::Bounds(strips[0]);
                     for strip in &strips[1..] {
                         instances.push(instance);
-                        scissors.push(InstanceScissor::Ring(*strip));
+                        scissors.push(InstanceScissor::Bounds(*strip));
                     }
                 }
                 self.batch_stats.ring_split_quads += 1;
@@ -1211,11 +1228,38 @@ impl Renderer {
                 .expect("queued foreground filters have a compute pipeline")
                 .encode_many(encoder, &filters);
         }
+        #[cfg(all(target_os = "linux", feature = "system-text"))]
+        if let Some(atlas) = &self.atlas {
+            let height = atlas.height() as f32;
+            if height > uv_height {
+                let scale = uv_height / height;
+                for instance in &mut instances {
+                    if matches!(instance.config[2], 2. | 3.) && instance.config[3] == 0. {
+                        instance.uv[1] *= scale;
+                        instance.uv[3] *= scale;
+                    }
+                }
+            }
+        }
         Ok(PreparedInstances {
             instances,
             scissors,
         })
     }
+}
+
+#[test]
+fn shadow_core_preserves_corner_reach_on_the_long_axis() {
+    assert_eq!(
+        shadow_core([0.25, 0.5, 100., 20.], 10.),
+        Some([19.25, 2.5, 81.25, 18.5])
+    );
+    assert_eq!(
+        shadow_core([0.5, 0.25, 20., 100.], 10.),
+        Some([2.5, 19.25, 18.5, 81.25])
+    );
+    assert_eq!(shadow_core([0., 0., 20., 20.], 10.), None);
+    assert_eq!(shadow_core([0., 0., 4., 100.], 2.), None);
 }
 
 #[cfg(test)]

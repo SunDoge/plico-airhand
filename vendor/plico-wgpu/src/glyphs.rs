@@ -7,8 +7,8 @@ use crate::glyph_raster::{
 use crate::{Error, Result};
 use kurbo::Rect;
 use peniko::ImageData;
-use plico_native::text::positioned::{Font, Glyph, RasterStyle};
 use plico_renderer::PaintCommand;
+use plico_text::text::positioned::{Font, Glyph, RasterStyle};
 use std::{borrow::Cow, num::NonZeroUsize};
 
 type Key<'a> = RasterKey<'a, f64, [f64; 2], Glyph>;
@@ -39,6 +39,7 @@ impl Default for GlyphCache {
     }
 }
 impl GlyphCache {
+    #[cfg(feature = "system-text")]
     pub(crate) fn measure_ink(&mut self, command: &PaintCommand) -> Option<Rect> {
         let Some((_, ink)) = self.raster(command, Rect::ZERO).ok()? else {
             return Some(Rect::ZERO);

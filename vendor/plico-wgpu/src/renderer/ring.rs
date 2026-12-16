@@ -128,6 +128,56 @@ fn split_around_core(
     if area < RING_SPLIT_MIN_PIXELS || 4 * area < whole_area {
         return None;
     }
+    let strips = outside_core(whole, core);
+    (strips.len > 1).then_some(strips)
+}
+
+/// Reach of a continuous corner plus slack for its AA fringe.
+pub(super) fn panel_inset(radius: f32) -> f32 {
+    1.528665 * radius + 2.
+}
+
+/// As in MyGO's addOpaque, reserve a cheap replacement draw for fully
+/// covered pixels. Integral sides leave only top and bottom AA strips.
+pub(super) fn opaque_panel(panel: &Instance, area: [u32; 4]) -> Option<ScissorStrips> {
+    let [x, y, w, h] = panel.rect;
+    if panel.color[3] != 1.
+        || panel.config[1] != 0.
+        || panel.clip_params[0] > 1.
+        || panel.clip_params[2] != 0.
+        || x.fract() != 0.
+        || w.fract() != 0.
+        || panel.clip.iter().any(|v| v.fract() != 0.)
+    {
+        return None;
+    }
+    let [cx, cy, cw, ch] = panel.clip;
+    let left = x.max(cx) as u32;
+    let right = (x + w).min(cx + cw) as u32;
+    let top = (y.floor() - 1.).max(cy) as u32;
+    let bottom = ((y + h).ceil() + 1.).min(cy + ch) as u32;
+    let whole = intersect_scissor(
+        area,
+        [
+            left,
+            top,
+            right.checked_sub(left)?,
+            bottom.checked_sub(top)?,
+        ],
+    )?;
+    let inset = panel_inset(panel.config[0]);
+    let start = ((y + inset).ceil() as u32).max(whole[1]);
+    let end = (((y + h) - inset).floor() as u32).min(whole[1] + whole[3]);
+    let height = end.checked_sub(start)?;
+    if u64::from(whole[2]) * u64::from(height) < 16 * RING_SPLIT_MIN_PIXELS {
+        return None;
+    }
+    Some(outside_core(whole, [whole[0], start, whole[2], height]))
+}
+
+/// Partition the pixels outside a contained rectangle into disjoint strips.
+pub(super) fn outside_core(whole: [u32; 4], core: [u32; 4]) -> ScissorStrips {
+    debug_assert_eq!(intersect_scissor(whole, core), Some(core));
     let [wx, wy, ww, wh] = whole;
     let [cx, cy, cw, ch] = core;
     let right = wx + ww;
@@ -150,12 +200,77 @@ fn split_around_core(
             strips.len += 1;
         }
     }
-    (strips.len > 1).then_some(strips)
+    strips
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_panel_keeps_fractional_ends_and_rejects_ambiguous_coverage() {
+        let area = [0, 0, 640, 480];
+        let panel = Instance {
+            rect: [10., 4.25, 512., 440.],
+            clip: [12., 6., 490., 460.],
+            color: [1.; 4],
+            config: [12., 0., 5., 1.],
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let split = opaque_panel(&panel, area).unwrap();
+        assert_eq!(split.core, [12, 25, 490, 398]);
+        assert_eq!(split.as_slice(), &[[12, 6, 490, 19], [12, 423, 490, 23]]);
+        let inside = opaque_panel(&panel, [16, 60, 480, 160]).unwrap();
+        assert!(inside.as_slice().is_empty());
+        assert_eq!(inside.core, [16, 60, 480, 160]);
+        for change in [
+            (|p: &mut Instance| p.color[3] = 0.5) as fn(&mut Instance),
+            |p| p.rect[0] += 0.5,
+            |p| p.rect[2] += 0.5,
+            |p| p.clip[1] += 0.25,
+            |p| p.clip_params[0] = 2.,
+            |p| p.clip_params[2] = 1.,
+            |p| p.config[1] = 2.,
+            |p| p.rect[1] = -500.,
+        ] {
+            let mut changed = panel;
+            change(&mut changed);
+            assert!(opaque_panel(&changed, area).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a working wgpu adapter"]
+    fn opaque_panel_replay_matches_full_frame_at_both_ends_and_interior() {
+        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+        for pipeline in renderer.pipelines.classes.iter() {
+            pipeline.wait();
+        }
+        let size = [640, 480];
+        let bg = [0.3, 0.5, 0.8, 0.7];
+        for (top, height, calls) in [(4.25, 440., 3), (-5000.25, 156044., 1)] {
+            let mut panel = Quad::new([10., top, 512., height], [0.2, 0.6, 0.9, 1.]);
+            panel.radii = [12.; 4];
+            panel.shadow_smoothing = 1.;
+            panel.clip = Some([12., 6., 490., 460.]);
+            let ink = Quad::new([96., 36., 260., 24.], [0.8, 0.1, 0.2, 0.6]);
+            let draws = [crate::Draw::Quad(&panel), crate::Draw::Quad(&ink)];
+            let expected = renderer.render_items(&draws, size, bg, 0.).unwrap();
+            renderer.render_items(&[], size, bg, 0.).unwrap();
+            let encoder = renderer
+                .encode_frame_regions(
+                    DrawSource::Borrowed(&draws),
+                    size,
+                    bg,
+                    0.,
+                    Some(&[[8, 3, 540, 470]]),
+                )
+                .unwrap();
+            let actual = renderer.read_frame(encoder, size).unwrap();
+            assert_eq!(renderer.batch_stats().fill_draw_calls, calls);
+            assert_eq!(actual.iter().zip(&expected).position(|(a, b)| a != b), None);
+        }
+    }
 
     #[test]
     fn large_border_only_quads_split_around_a_conservative_core() {

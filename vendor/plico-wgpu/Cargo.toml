@@ -1,6 +1,6 @@
 [package]
 name = "plico-wgpu"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -12,21 +12,21 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(plico_wgpu_30)'] }
 
 [features]
 default = ["system-text"]
-system-text = ["dep:plico-native"]
-linux-bundled-freetype = ["system-text", "plico-native/linux-bundled-freetype"]
+system-text = ["plico-text/system"]
+linux-bundled-freetype = ["system-text", "plico-text/linux-bundled-freetype"]
 vulkan-dmabuf = ["dep:wgpu-dmabuf"]
 web = ["wgpu/webgl", "dep:web-sys", "dep:wasm-bindgen", "dep:js-sys", "dep:unicode-segmentation"]
-window = ["surface", "dep:winit"]
+window = ["surface", "dep:winit", "dep:ash"]
 recording = ["surface"]
 surface = ["dep:dpi", "dep:raw-window-handle", "dep:objc2", "dep:objc2-core-foundation", "dep:block2", "dep:objc2-app-kit", "dep:objc2-quartz-core", "dep:windows"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-plico-native = { git = "https://github.com/SunDoge/plico", tag = "v0.9.0", default-features = false, features = ["linux-text"], optional = true }
+ash = { version = "0.38", optional = true, default-features = false }
+plico-text = { git = "https://github.com/SunDoge/plico", tag = "v0.10.0", features = ["linux-glyphs"] }
 wgpu-dmabuf = { version = "0.1", features = ["gbm"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", default-features = false, optional = true, features = ["Win32_Foundation", "Win32_Graphics_DirectComposition", "Win32_UI_WindowsAndMessaging"] }
-plico-native = { git = "https://github.com/SunDoge/plico", tag = "v0.9.0", default-features = false, features = ["windows-text"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", optional = true }
@@ -35,15 +35,16 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["st
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFRunLoop", "block2"], optional = true }
 block2 = { version = "0.6", optional = true }
 libc = "0.2"
-plico-native = { git = "https://github.com/SunDoge/plico", tag = "v0.9.0", default-features = false, features = ["macos-text"], optional = true }
 
 [dependencies]
+plico-cache = { git = "https://github.com/SunDoge/plico", tag = "v0.10.0" }
+plico-text = { git = "https://github.com/SunDoge/plico", tag = "v0.10.0" }
 web-time = "1.1"
 dpi = { version = "0.1", optional = true }
 resvg = { version = "0.48.1", default-features = false, features = ["raster-images"] }
 winit = { version = "=0.31.0-beta.4", optional = true }
 raw-window-handle = {version="0.6",optional=true}
-plico-renderer = { git = "https://github.com/SunDoge/plico", tag = "v0.9.0" }
+plico-renderer = { git = "https://github.com/SunDoge/plico", tag = "v0.10.0" }
 kurbo = "0.13.1"
 peniko = "0.6.1"
 wgpu = "31.0.1"
@@ -72,8 +73,8 @@ unicode-segmentation = { version = "1.13", optional = true }
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-plico = { git = "https://github.com/SunDoge/plico", tag = "v0.9.0" }
-plico-tree = { git = "https://github.com/SunDoge/plico", tag = "v0.9.0" }
+plico = { git = "https://github.com/SunDoge/plico", tag = "v0.10.0" }
+plico-tree = { git = "https://github.com/SunDoge/plico", tag = "v0.10.0" }
 winit = "=0.31.0-beta.4"
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png"] }

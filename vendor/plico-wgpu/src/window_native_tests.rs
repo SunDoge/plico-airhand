@@ -14,13 +14,20 @@ use winit::{
 
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(super) fn run_event_loop(app: impl ApplicationHandler + 'static) {
+fn x11_loop() -> EventLoop {
     let mut builder = EventLoop::builder();
     builder.with_x11().with_any_thread(true);
-    builder.build().unwrap().run_app(app).unwrap();
+    builder.build().unwrap()
+}
+pub(super) fn run_event_loop(app: impl ApplicationHandler + 'static) {
+    x11_loop().run_app(app).unwrap();
 }
 
 pub(super) fn run_on_x11(test: impl FnOnce(&dyn ActiveEventLoop) + 'static) {
+    run_once(x11_loop(), test)
+}
+
+pub(super) fn run_once(event_loop: EventLoop, test: impl FnOnce(&dyn ActiveEventLoop) + 'static) {
     struct Probe<F>(Option<F>, Rc<Cell<bool>>);
 
     impl<F: FnOnce(&dyn ActiveEventLoop)> ApplicationHandler for Probe<F> {
@@ -34,7 +41,7 @@ pub(super) fn run_on_x11(test: impl FnOnce(&dyn ActiveEventLoop) + 'static) {
     }
 
     let ran = Rc::new(Cell::new(false));
-    run_event_loop(Probe(Some(test), ran.clone()));
+    event_loop.run_app(Probe(Some(test), ran.clone())).unwrap();
     assert!(ran.get());
 }
 
@@ -132,6 +139,15 @@ fn native_surface_resize_waits_for_presentation_and_uses_live_extent() {
         assert!(gpu.maintenance_deadline().is_none());
         assert_eq!(gpu.renderer.target_storage_bytes(), (0, 0));
         assert!(gpu.present(&scene, Color::BLACK).unwrap());
+        if gpu.config.usage.contains(wgpu::TextureUsages::COPY_DST) && !cfg!(feature = "recording")
+        {
+            assert!(gpu.direct_frame.is_some());
+            assert_eq!(
+                gpu.renderer.target_storage_bytes(),
+                (0, 0),
+                "a full redraw on a newly configured surface needs no offscreen target"
+            );
+        }
         let configured = gpu.surface.get_configuration().unwrap();
         assert_eq!(
             (configured.width, configured.height),
@@ -144,6 +160,60 @@ fn native_surface_resize_waits_for_presentation_and_uses_live_extent() {
         assert!(
             gpu.last_present_skipped(),
             "coalesced sizes do not invalidate unchanged content"
+        );
+        // Exercise Wayland's idle policy on the real X11 test target.
+        let mut marked = Scene::new();
+        marked.fill(
+            peniko::Fill::NonZero,
+            kurbo::Affine::IDENTITY,
+            Color::WHITE,
+            None,
+            &kurbo::Rect::new(10., 10., 30., 30.),
+        );
+        assert!(gpu.present(&marked, Color::BLACK).unwrap());
+        if gpu.config.usage.contains(wgpu::TextureUsages::COPY_DST) {
+            assert!(gpu.present(&scene, Color::WHITE).unwrap());
+            assert_eq!(gpu.direct_frame.is_some(), !cfg!(feature = "recording"));
+            assert!(gpu.present(&scene, Color::WHITE).unwrap());
+            assert!(gpu.last_present_skipped());
+            assert!(gpu.present(&marked, Color::WHITE).unwrap());
+            assert!(gpu.direct_frame.is_none());
+            assert!(gpu.last_damage_coverage() < 0.1);
+            let (_, pixels) = gpu.read_retained_rgba().unwrap().unwrap();
+            assert!(
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .all(|p| p == [255; 4])
+            );
+            assert!(gpu.present(&marked, Color::BLACK).unwrap());
+            let (_, pixels) = gpu.read_retained_rgba().unwrap().unwrap();
+            assert_eq!(&pixels[..4], &[0, 0, 0, 255]);
+            let inside = (actual.width as usize * 15 + 15) * 4;
+            assert_eq!(&pixels[inside..inside + 4], &[255; 4]);
+        }
+        gpu.wayland_clock = true;
+        gpu.maintain(gpu.maintenance_deadline().unwrap());
+        gpu.wayland_clock = false;
+        assert_eq!(gpu.renderer.target_storage_bytes(), (0, 0));
+        assert!(gpu.present(&marked, Color::BLACK).unwrap());
+        assert!(gpu.last_present_skipped());
+        assert!(gpu.read_retained_rgba().unwrap().is_none());
+        assert!(gpu.present(&scene, Color::BLACK).unwrap());
+        assert!(!gpu.last_present_skipped());
+        assert_eq!(gpu.last_damage_coverage(), 1.);
+        assert!(
+            gpu.read_retained_rgba()
+                .unwrap()
+                .unwrap()
+                .1
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .all(|pixel| pixel == [0, 0, 0, 255])
         );
         // A controlled in-flight real surface acquisition must not
         // block a changed frame or mark its encoder as presented.

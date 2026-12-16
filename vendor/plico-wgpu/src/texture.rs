@@ -50,8 +50,6 @@ pub(crate) struct AtlasTexture {
     pub bind: wgpu::BindGroup,
     #[cfg(all(target_os = "linux", feature = "system-text"))]
     pub texture: wgpu::Texture,
-    #[cfg(all(target_os = "linux", feature = "system-text"))]
-    pub side: u32,
 }
 impl AtlasTexture {
     pub fn binding_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -69,25 +67,23 @@ impl AtlasTexture {
     }
 
     pub fn new(device: &wgpu::Device, layout: wgpu::BindGroupLayout) -> Self {
-        let (_texture, bind) = Self::allocate(device, &layout, 1);
+        let (_texture, bind) = Self::allocate(device, &layout, [1, 1]);
         Self {
             layout,
             #[cfg(all(target_os = "linux", feature = "system-text"))]
             texture: _texture,
             bind,
-            #[cfg(all(target_os = "linux", feature = "system-text"))]
-            side: 1,
         }
     }
     fn allocate(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        side: u32,
+        size: [u32; 2],
     ) -> (wgpu::Texture, wgpu::BindGroup) {
         let texture = crate::texture::create_2d(
             device,
             Some("Plico glyph atlas"),
-            crate::texture::extent_2d([side, side]),
+            crate::texture::extent_2d(size),
             1,
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
@@ -111,12 +107,11 @@ impl AtlasTexture {
         (texture, bind)
     }
     #[cfg(all(target_os = "linux", feature = "system-text"))]
-    pub fn ensure_size(&mut self, device: &wgpu::Device, side: u32) {
-        if self.side != side {
-            let (texture, bind) = Self::allocate(device, &self.layout, side);
+    pub fn ensure_size(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+        if [self.texture.width(), self.texture.height()] != size {
+            let (texture, bind) = Self::allocate(device, &self.layout, size);
             self.texture = texture;
             self.bind = bind;
-            self.side = side;
         }
     }
 }

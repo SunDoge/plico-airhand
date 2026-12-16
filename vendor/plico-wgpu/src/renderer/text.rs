@@ -11,7 +11,7 @@ impl Renderer {
         request: &crate::text::TextRequest<'_>,
     ) -> Result<crate::text::GlyphLayout> {
         if self.atlas.is_none() {
-            self.atlas = Some(plico_native::text::atlas::Atlas::new().context(crate::TextSnafu)?);
+            self.atlas = Some(plico_text::text::atlas::Atlas::new().context(crate::TextSnafu)?);
         }
         self.atlas
             .as_ref()
@@ -21,7 +21,7 @@ impl Renderer {
     }
     pub(crate) fn trim_native_atlas(&mut self) {
         self.atlas = None;
-        self.atlas_texture.ensure_size(&self.device, 1);
+        self.atlas_texture.ensure_size(&self.device, [1, 1]);
     }
     pub fn text_stats(&self) -> crate::text::TextStats {
         let mut stats = self.text_stats;
@@ -29,21 +29,23 @@ impl Renderer {
             stats.cached_glyphs = atlas.entry_count();
             stats.atlas_cpu_bytes = atlas.pixels.len();
         }
-        stats.atlas_gpu_bytes = (self.atlas_texture.side * self.atlas_texture.side * 4) as usize;
+        stats.atlas_gpu_bytes =
+            (self.atlas_texture.texture.width() * self.atlas_texture.texture.height() * 4) as usize;
         stats
     }
     pub(super) fn encode_text(
         &mut self,
         run: &crate::text::TextRun<'_>,
         size: [u32; 2],
+        uv_height: f32,
         mut emit: impl FnMut(Instance),
     ) -> Result<()> {
         let clip = run.validated_clip(size)?;
         if self.atlas.is_none() {
-            self.atlas = Some(plico_native::text::atlas::Atlas::new().context(crate::TextSnafu)?);
+            self.atlas = Some(plico_text::text::atlas::Atlas::new().context(crate::TextSnafu)?);
         }
         let atlas = self.atlas.as_mut().unwrap();
-        let side = plico_native::text::atlas::ATLAS_SIZE as f32;
+        let side = plico_text::text::atlas::ATLAS_SIZE as f32;
         for glyph in run.layout.glyphs() {
             let x = glyph.x * run.scale + run.origin[0];
             let y = glyph.y * run.scale * run.vertical_ratio + run.origin[1];
@@ -96,9 +98,9 @@ impl Renderer {
                 clip_params: [if run.clip_antialias { 1. } else { 0. }, 0., 0., 0.],
                 uv: [
                     ax as f32 / side,
-                    ay as f32 / side,
+                    ay as f32 / uv_height,
                     w as f32 / side,
-                    h as f32 / side,
+                    h as f32 / uv_height,
                 ],
             });
         }
@@ -108,9 +110,20 @@ impl Renderer {
         let Some(atlas) = &mut self.atlas else {
             return;
         };
-        let side = plico_native::text::atlas::ATLAS_SIZE;
-        self.atlas_texture.ensure_size(&self.device, side);
-        for [x, y, w, h] in atlas.take_dirty() {
+        let side = plico_text::text::atlas::ATLAS_SIZE;
+        let height = atlas.height();
+        if height == 0 {
+            return;
+        }
+        let previous = self.atlas_texture.texture.height();
+        self.atlas_texture.ensure_size(&self.device, [side, height]);
+        let mut dirty = atlas.take_dirty();
+        if previous > 1 && height > previous {
+            // The old GPU texture held warm glyphs absent from today's dirty list.
+            dirty.retain(|[_, y, _, h]| y + h > previous);
+            dirty.push([0, 0, side, previous]);
+        }
+        for [x, y, w, h] in dirty {
             crate::atlas_uploads::write_rect(
                 &self.queue,
                 &self.atlas_texture.texture,

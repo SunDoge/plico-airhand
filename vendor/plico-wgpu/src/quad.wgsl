@@ -1,6 +1,5 @@
 struct Frame {
     size_time_scale: vec4f,
-    background: vec4f,
     origin: vec4f,
 }
 @group(0) @binding(0)
@@ -140,7 +139,9 @@ fn vs_main(
     out.clip_params = clip_params;
     out.mask_rect = mask_rect;
     out.radii = radii;
-    out.third_color = uv;
+    // Reconstruct shadow positions from a flat origin. Interpolating local
+    // coordinates across four strips can round differently from a full quad.
+    out.third_color = select(uv, rect, config.z == OUTER_SHADOW);
     out.gradient = select(gradient, vec4f(0.), split_image);
     out.uv = uv.xy + local / rect.zw * uv.zw;
     if config.z == 4. && config.x < 0. {
@@ -256,6 +257,39 @@ fn shadow_inset_field(p: vec2f, size: vec2f, radius: f32, smoothing: f32) -> f32
     return max(edge, extent * (curve - 1.));
 }
 
+// For an unclamped fully continuous corner the contour is scale invariant.
+// Fit its normalized inset in sqrt(height) to resolve the horizontal tangent.
+// scripts/check-shadow-inset.py reproduces the coefficients and checks
+// the sampled error (< 0.00022 of the extent). Use only for sigma >= r/2.
+fn full_corner_inset(v: f32, extent: f32) -> f32 {
+    if v >= extent {
+        return 0.;
+    }
+    let t = sqrt(max(v / extent, 0.));
+    var a: vec4f;
+    var b: vec2f;
+    var u: f32;
+    if t < 0.0625 {
+        u = 32. * t - 1.;
+        a = vec4f(0.91920294, -0.10282153, -0.03202473, -0.01117062);
+        b = vec2f(0.00388226, 0.00513586);
+    } else if t < 0.125 {
+        u = 32. * t - 3.;
+        a = vec4f(0.65771523, -0.09458693, 0.02242137, -0.00876253);
+        b = vec2f(0.00048466, 0.00161006);
+    } else if t < 0.44 {
+        u = (t - 0.2825) / 0.1575;
+        a = vec4f(0.34451435, -0.17826856, 0.03150943, -0.01158192);
+        b = vec2f(0.00805855, -0.00473149);
+    } else {
+        u = (t - 0.72) / 0.28;
+        a = vec4f(0.02448121, -0.0713469, 0.08294042, -0.03224802);
+        b = vec2f(-0.01276795, 0.00872956);
+    }
+    let fraction = a.x + u * (a.y + u * (a.z + u * (a.w + u * (b.x + u * b.y))));
+    return extent * clamp(fraction, 0., 1.);
+}
+
 // Horizontal contour inset at height v. The field blends before solving so
 // fractional smoothing follows exactly the CPU contour, rather than mixing spans.
 fn shadow_contour_inset(v: f32, size: vec2f, r: f32, smoothing: f32) -> f32 {
@@ -311,7 +345,7 @@ fn normal_cdf(x: f32) -> f32 {
     return select(tail, 1. - tail, x >= 0.);
 }
 // Integrate the horizontal Gaussian analytically, then use bounded midpoint
-// quadrature vertically (16-point Gauss-Legendre for continuous contours,
+// quadrature vertically (8/16-point Gauss-Legendre for continuous contours,
 // legacy 32-point midpoint for circles). Restrict to four sigma around this pixel.
 fn shadow_coverage(p: vec2f, size: vec2f, radius: f32, sigma: f32, smoothing: f32) -> f32 {
     let r = clamp(radius, 0., min(size.x, size.y) * 0.5);
@@ -320,6 +354,12 @@ fn shadow_coverage(p: vec2f, size: vec2f, radius: f32, sigma: f32, smoothing: f3
     }
     let continuous = smoothing > 0. && r > 0. && r < min(size.x, size.y) * 0.5;
     let extent = select(r, 1.528665 * r, continuous);
+    // Away from corners on a long edge, the other three sides
+    // are at least six sigma away. Only the nearest CDF contributes.
+    let nearest = min(p, size - p);
+    if min(size.x, size.y) >= 12. * sigma && max(nearest.x, nearest.y) >= max(6. * sigma, extent + 4. * sigma) {
+        return normal_cdf(min(nearest.x, nearest.y) / sigma);
+    }
     // Neither central strip can see a corner within the four-sigma kernel.
     // This keeps long panel edges analytic instead of solving a corner for
     // every top/bottom pixel across the entire panel width.
@@ -333,8 +373,30 @@ fn shadow_coverage(p: vec2f, size: vec2f, radius: f32, sigma: f32, smoothing: f3
     if hi <= lo {
         return 0.;
     }
-    let count = select(32u, 16u, continuous);
+    // Narrow kernels can cross a steep part of the contour in a single
+    // sample. Keep the denser rule there, even for a very large panel.
+    let broad = sigma * 2. >= r;
+    let count = select(32u, select(16u, 8u, broad), continuous);
     let step = (hi - lo) / f32(count);
+    let broad_nodes = array<f32, 4>(0.1834346425, 0.5255324099, 0.7966664774, 0.9602898565);
+    let broad_weights = array<f32, 4>(0.3626837834, 0.3137066459, 0.2223810345, 0.1012285363);
+    // For isolated corners the opposite edge is at least eight sigma
+    // away throughout the kernel. Fold to the nearest two edges and
+    // evaluate just one horizontal CDF per quadrature point.
+    if broad && continuous && smoothing == 1. && min(size.x, size.y) >= 2. * (extent + 6. * sigma) {
+        let near = min(p, size - p);
+        let lower = max(0., near.y - 4. * sigma);
+        let half_span = (near.y + 4. * sigma - lower) * 0.5;
+        var integral = 0.;
+        for(var k = 0u; k < 8u; k++) {
+            let node = broad_nodes[k % 4u];
+            let y = lower + half_span * (1. + select(-node, node, k >= 4u));
+            let horizontal = normal_cdf((near.x - full_corner_inset(y, extent)) / sigma);
+            let z = (y - near.y) / sigma;
+            integral += horizontal * exp(-0.5 * z * z) * broad_weights[k % 4u];
+        }
+        return clamp(integral * half_span * 0.39894228 / sigma, 0., 1.);
+    }
     let nodes = array<f32, 8>(
             0.0950125098,
             0.2816035508,
@@ -360,13 +422,21 @@ fn shadow_coverage(p: vec2f, size: vec2f, radius: f32, sigma: f32, smoothing: f3
         var y = lo + (f32(i) + 0.5) * step;
         var weight = step;
         if continuous {
-            let j = min(i, 15u - i);
-            y = (lo + hi) * 0.5 + select(-nodes[j], nodes[j], i >= 8u) * (hi - lo) * 0.5;
-            weight = weights[j] * (hi - lo) * 0.5;
+            let j = min(i, count - 1u - i);
+            var node = nodes[j];
+            weight = weights[j];
+            if broad {
+                node = broad_nodes[j];
+                weight = broad_weights[j];
+            }
+            y = (lo + hi) * 0.5 + select(-node, node, i >= count / 2u) * (hi - lo) * 0.5;
+            weight *= (hi - lo) * 0.5;
         }
         let dy = max(abs(y - size.y * 0.5) - (size.y * 0.5 - r), 0.);
         var inset = r - sqrt(max(r * r - dy * dy, 0.));
-        if continuous {
+        if broad && continuous && smoothing == 1. && extent <= min(size.x, size.y) * 0.5 {
+            inset = full_corner_inset(min(y, size.y - y), extent);
+        } else if continuous {
             inset = shadow_contour_inset(min(y, size.y - y), size, r, smoothing);
         }
         let horizontal = normal_cdf((size.x - inset - p.x) / sigma) - normal_cdf((inset - p.x) / sigma);
@@ -576,7 +646,9 @@ fn fs_main(input: Vertex) -> @location(0) vec4f {
         discard;
     }
     if input.config.z == OUTER_SHADOW {
-        let alpha = input.color.a * outer_shadow_coverage(input.local, input.config, input.gradient, input.border)
+        let alpha =
+            input.color.a
+            * outer_shadow_coverage(world - input.third_color.xy, input.config, input.gradient, input.border)
             * clip_alpha;
         return vec4f(input.color.rgb * alpha, alpha);
     }

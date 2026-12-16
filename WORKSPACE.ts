@@ -1,3 +1,4 @@
+import { workspace } from "anvix/workspace";
 import { git } from "anvix/git";
 
 workspace({ name: "plico_airhand" });

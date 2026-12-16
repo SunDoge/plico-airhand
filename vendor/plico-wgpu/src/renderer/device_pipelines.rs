@@ -58,7 +58,7 @@ impl DevicePipelines {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Instance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
                 })],
             },
             primitive: Default::default(),
@@ -366,6 +366,12 @@ impl DevicePipelines {
                 COLOR_GLYPH_CLASS_SHADER,
                 ("vs_color_glyph", "fs_main"),
                 "Plico color glyph quads",
+            ),
+            (
+                PipelineClass::PlainGlyph,
+                PLAIN_GLYPH_SHADER,
+                ("vs_main", "fs_plain_glyph"),
+                "Plico plain and glyph quads",
             ),
             (
                 PipelineClass::PathGradient,

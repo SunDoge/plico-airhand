@@ -24,21 +24,45 @@ thread_local! {
 }
 
 pub(super) struct WindowGpuPool {
+    pub(super) private: bool,
     pub(super) instance: wgpu::Instance,
     devices: RefCell<Vec<Weak<WindowDevice>>>,
     factory: Option<Rc<WindowDeviceFactory>>,
 }
 
 impl WindowGpuPool {
-    fn new(display: super::SharedWindow) -> Self {
+    fn new(display: Option<super::SharedWindow>) -> Self {
         let _span =
             tracing::trace_span!(target: "plico::perf::startup", "startup.wgpu_instance").entered();
         Self {
-            // GLES must enumerate adapters on the display that owns the surface.
-            instance: wgpu::Instance::new(crate::instance_descriptor().with_display_handle(Box::new(display))),
+            private: false,
+            instance: wgpu::Instance::new(match display {
+                Some(window) => crate::instance_descriptor().with_display_handle(Box::new(window)),
+                None => crate::instance_descriptor(),
+            }),
             devices: RefCell::new(Vec::new()),
             factory: DEVICE_FACTORY.with(|factory| factory.borrow().clone()),
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "window"))]
+    pub(super) fn with_private_queue<T>(run: impl FnOnce() -> T) -> T {
+        struct Restore(Weak<WindowGpuPool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                WINDOW_GPU.with(|slot| slot.replace(std::mem::take(&mut self.0)));
+            }
+        }
+        // A custom factory can keep queue handles outside this thread.
+        if DEVICE_FACTORY.with(|factory| factory.borrow().is_some()) || cfg!(feature = "recording")
+        {
+            return run();
+        }
+        let mut pool = Self::new(None);
+        pool.private = true;
+        let pool = Rc::new(pool);
+        let _restore = Restore(WINDOW_GPU.with(|slot| slot.replace(Rc::downgrade(&pool))));
+        run()
     }
 
     pub(super) fn current(display: super::SharedWindow) -> Rc<Self> {
@@ -47,7 +71,7 @@ impl WindowGpuPool {
             if let Some(pool) = entry.upgrade() {
                 return pool;
             }
-            let pool = Rc::new(Self::new(display));
+            let pool = Rc::new(Self::new(Some(display)));
             *entry = Rc::downgrade(&pool);
             pool
         })
@@ -142,8 +166,8 @@ impl WindowGpuPool {
 pub(super) struct WindowDevice {
     pipelines: Rc<DevicePipelines>,
     adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(super) device: wgpu::Device,
+    pub(super) queue: wgpu::Queue,
     loss: Arc<DeviceLoss>,
 }
 

@@ -18,7 +18,7 @@ impl OrderedRun {
         force_general: bool,
     ) -> Self {
         let instance = &instances[start];
-        let scissor = scissors[start].ring();
+        let scissor = scissors[start].bounds();
         let texture = RunTexture::for_instance(instance);
         let mask = RunMask::of(instance);
         let erase = instance.erases();
@@ -42,7 +42,7 @@ impl OrderedRun {
                 || RunMask::of(other) != mask
                 || additive(other) != plus
                 || pipeline_class(other, force_general) != class
-                || scissors[end].ring() != scissor
+                || scissors[end].bounds() != scissor
             {
                 break;
             }
@@ -83,7 +83,11 @@ impl OrderedRun {
             previous.end = next_draw.end;
             previous.texture = texture;
             if previous.class != next_draw.class {
-                previous.class = PipelineClass::General;
+                use PipelineClass::{Glyph, Plain, PlainGlyph};
+                previous.class = match (previous.class, next_draw.class) {
+                    (Plain | Glyph | PlainGlyph, Plain | Glyph | PlainGlyph) => PlainGlyph,
+                    _ => PipelineClass::General,
+                };
             }
             true
         } else {

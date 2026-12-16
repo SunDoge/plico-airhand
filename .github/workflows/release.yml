@@ -1,7 +1,8 @@
 name: Release
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/macos/**']
+    tags: ['macos-v*']
   workflow_dispatch:
     inputs:
       release:
@@ -38,13 +39,25 @@ jobs:
           install: false
       - &deps
         run: |
-          mise install github:SunDoge/anvix@0.2.2
-          mise exec github:SunDoge/anvix@0.2.2 -- anvix fetch airhand
-      # The composite action installs cargo-semver-checks even with semver_check disabled.
+          mise install github:SunDoge/anvix@0.3.1
+          mise exec github:SunDoge/anvix@0.3.1 -- anvix fetch airhand
+      # The static musl build hits a stack limit parsing the changelog template.
       - &install-release-plz
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
-        with:
-          tool: release-plz@0.3.172
+        name: Install release-plz (Linux GNU)
+        shell: bash
+        env:
+          VERSION: "0.3.172"
+          SHA256: "84b7013d164e1fc780b31dc9ef190977830599d6cb5ce81c993f6fcbd3cdc1aa"
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/release-plz/release-plz/releases/download/release-plz-v$VERSION/release-plz-x86_64-unknown-linux-gnu.tar.gz" \
+            --output release-plz.tar.gz
+          echo "$SHA256  release-plz.tar.gz" | sha256sum --check
+          mkdir -p release-plz-bin
+          tar -xzf release-plz.tar.gz -C release-plz-bin release-plz
+          ./release-plz-bin/release-plz --version
+          echo "$RUNNER_TEMP/release-plz-bin" >> "$GITHUB_PATH"
       - &git-config
         uses: release-plz/git-config@59144859caf016f8b817a2ac9b051578729173c4
         env:
@@ -112,24 +125,22 @@ jobs:
     needs: release
     if: >-
       !cancelled() && (needs.release.outputs.commit != '' ||
+      startsWith(github.ref, 'refs/heads/ci/macos/') ||
+      startsWith(github.ref, 'refs/tags/macos-v') ||
       (github.event_name == 'workflow_dispatch' && !inputs.release))
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - runner: windows-2025
-            target: x86_64-pc-windows-msvc
-          - runner: macos-26
-            target: aarch64-apple-darwin
-          - runner: macos-26
-            target: x86_64-apple-darwin
-    runs-on: ${{ matrix.runner }}
+        target: >-
+          ${{ fromJSON((startsWith(github.ref, 'refs/tags/macos-v') || startsWith(github.ref, 'refs/heads/ci/macos/'))
+            && '["aarch64-apple-darwin","x86_64-apple-darwin"]'
+            || '["aarch64-apple-darwin","x86_64-apple-darwin","x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu","x86_64-pc-windows-msvc"]') }}
+    runs-on: >-
+      ${{ endsWith(matrix.target, 'apple-darwin') && 'macos-26' ||
+          endsWith(matrix.target, 'windows-msvc') && 'windows-2025' ||
+          startsWith(matrix.target, 'aarch64-') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 120
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -171,8 +182,8 @@ jobs:
           # Keep Anvix labels and target triples intact under Git Bash.
           MSYS2_ARG_CONV_EXCL: '*'
         run: |
-          mise install github:SunDoge/anvix@0.2.2
-          mise exec github:SunDoge/anvix@0.2.2 -- python packaging/package.py --target "$TARGET"
+          mise install github:SunDoge/anvix@0.3.1
+          mise exec github:SunDoge/anvix@0.3.1 -- anvix package --target "$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: airhand-${{ matrix.target }}
@@ -227,3 +238,31 @@ jobs:
           cmp SHA256SUMS verify/SHA256SUMS
           (cd verify && sha256sum --check SHA256SUMS)
           gh release edit "$TAG" --draft=false --latest
+
+  publish-macos:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/macos-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: airhand-*-apple-darwin
+          path: dist
+          merge-multiple: true
+      - name: Publish verified macOS disk images
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          files=("plico-airhand-${TAG#macos-v}-macos-"{aarch64,x86_64}.dmg)
+          for file in "${files[@]}"; do
+            sha256sum "$file" | cmp - "$file.sha256"
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$TAG" --verify-tag --title "Airhand ${TAG#macos-v} for macOS" \
+            --notes "Choose aarch64 for Apple Silicon or x86_64 for Intel. The DMGs contain Airhand.app with an ad-hoc signature, without Apple notarization." \
+            "${files[@]}" SHA256SUMS

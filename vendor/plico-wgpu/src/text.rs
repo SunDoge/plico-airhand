@@ -1,6 +1,6 @@
 //! Retained system-shaped layouts, sampled at the physical pixel scale they were
 //! rasterized for. No paragraph bitmap scaling and no geometric emboldening.
-pub use plico_native::text::{TextRequest, atlas::GlyphLayout};
+pub use plico_text::text::{TextRequest, atlas::GlyphLayout};
 /// One text draw. Origin/clip are physical pixels; layout metrics remain logical.
 #[derive(Clone, Copy)]
 pub struct TextRun<'a> {

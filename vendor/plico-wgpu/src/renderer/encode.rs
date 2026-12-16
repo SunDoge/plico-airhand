@@ -43,17 +43,45 @@ impl DrawPassState {
     }
 }
 
-fn solid_background(items: DrawSource<'_>, [width, height]: [u32; 2]) -> Option<[f32; 4]> {
-    let crate::Draw::Quad(quad) = items.iter().next()? else {
+// The render pass only consumes its clear color inside the replay regions.
+// A panel covering every dirty pixel can replace the clear even when it
+// covers only part of the window.
+fn fold_backgrounds(
+    items: DrawSource<'_>,
+    areas: &[[u32; 4]],
+    mut background: [f32; 4],
+) -> (usize, [f32; 4]) {
+    let mut count = 0;
+    for item in items.iter() {
+        let Some(color) = solid_background(item, areas) else {
+            break;
+        };
+        count += 1;
+        background = color;
+    }
+    (count, background)
+}
+
+fn solid_background(item: crate::Draw<'_>, areas: &[[u32; 4]]) -> Option<[f32; 4]> {
+    let crate::Draw::Quad(quad) = item else {
         return None;
     };
-    let viewport = [0., 0., width as f32, height as f32];
+    // Restrict replacement to pixel-aligned rectangles with exact RGBA8 colors.
+    let covers = |[x, y, w, h]: [f32; 4]| {
+        [x, y, w, h].iter().all(|v| v.fract() == 0.)
+            && areas.iter().all(|&[left, top, width, height]| {
+                x <= left as f32
+                    && y <= top as f32
+                    && x + w >= (left + width) as f32
+                    && y + h >= (top + height) as f32
+            })
+    };
     let color = quad.colors[0];
-    // The first draw can become the pass clear only when it replaces every
-    // pixel. Limit this to unambiguous RGBA8 source colors.
-    (quad.rect == viewport
+    (!areas.is_empty()
         && matches!(quad.geometry, crate::QuadGeometry::AxisAligned)
-        && quad.clip.is_none_or(|clip| clip == viewport)
+        && covers(quad.rect)
+        && quad.clip.is_none_or(covers)
+        && quad.clip_contour.is_none()
         && quad.clip_radii == [0.; 4]
         && quad.radii == [0.; 4]
         && quad.shadow_sigma == 0.
@@ -188,7 +216,7 @@ impl Renderer {
                 gaussian.prepare_frame(&self.backdrop_read_keys, None);
             }
         }
-        self.encode_prepared_regions(items, size, background, time, regions)
+        self.encode_prepared_regions(items, size, background, time, regions, None)
     }
 
     pub(crate) fn encode_prepared_regions(
@@ -198,6 +226,7 @@ impl Renderer {
         background: [f32; 4],
         time: f32,
         regions: Option<&[[u32; 4]]>,
+        drawable: Option<crate::renderer::Drawable<'_>>,
     ) -> Result<wgpu::CommandEncoder> {
         self.batch_stats = FrameBatchStats::default();
         self.frame_budget = plico_renderer::FrameBudgetSample::default();
@@ -237,7 +266,7 @@ impl Renderer {
             }
             self.prepare_effect_frame(items)?;
         }
-        let result = self.encode_frame_at(items, size, background, time, regions);
+        let result = self.encode_frame_at(items, size, background, time, regions, drawable);
         if result.is_ok()
             && let Some(masks) = &mut self.path_masks
         {
@@ -349,6 +378,7 @@ impl Renderer {
         background: [f32; 4],
         time: f32,
         regions: Option<&[[u32; 4]]>,
+        drawable: Option<crate::renderer::Drawable<'_>>,
     ) -> Result<wgpu::CommandEncoder> {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.begin_gpu_budget(&mut encoder);
@@ -358,6 +388,7 @@ impl Renderer {
             background,
             time,
             regions,
+            drawable,
             [0.; 2],
             wgpu::TextureUsages::empty(),
             &mut encoder,
@@ -378,6 +409,7 @@ impl Renderer {
         background: [f32; 4],
         time: f32,
         regions: Option<&[[u32; 4]]>,
+        drawable: Option<crate::renderer::Drawable<'_>>,
         origin: [f32; 2],
         target_usage: wgpu::TextureUsages,
         encoder: &mut wgpu::CommandEncoder,
@@ -388,13 +420,24 @@ impl Renderer {
         }
         self.validate_frame(items.len(), size, background, time)?;
         let [width, height] = size;
-        // If the persistent target was recreated, partial preservation is impossible.
-        let regions = regions.filter(|_| self.target.as_ref().is_some_and(|t| t.size == size));
-        let selected;
+        // Only explicitly preserved images can load their own pixels.
+        // Fresh drawables need the complement restored from the retained target.
+        let regions = regions.filter(|r| match drawable {
+            Some(Drawable {
+                preserved: true, ..
+            }) => true,
+            _ => {
+                (drawable.is_none() || r.len() == 1)
+                    && self.target.as_ref().is_some_and(|t| t.size == size)
+            }
+        });
+        let mut selected;
         let items = if let Some(regions) = regions.filter(|regions| !regions.is_empty()) {
-            selected = items.select_damage(regions);
+            selected = std::mem::take(&mut self.pass_scratch.selected);
+            items.select_damage(regions, &mut selected);
             DrawSource::Borrowed(selected.as_slice())
         } else {
+            selected = Vec::new();
             items
         };
         if self.layer_depth == 0 {
@@ -404,14 +447,18 @@ impl Renderer {
                 items
             });
         }
-        let folded_background = if self.layer_depth == 0
+        let (background_count, background) = if self.layer_depth == 0
             && self.inherited_backdrop.is_none()
             && self.source == crate::DEFAULT_MATERIAL
             && !self.force_general
         {
-            solid_background(items, size)
+            fold_backgrounds(
+                items,
+                regions.unwrap_or(&[[0, 0, width, height]]),
+                background,
+            )
         } else {
-            None
+            (0, background)
         };
         let prepare_started = Instant::now();
         let mut prepared = if regions.is_some_and(|r| r.is_empty()) {
@@ -429,17 +476,25 @@ impl Renderer {
                 size,
                 origin,
                 encoder,
-                folded_background.is_some(),
+                background_count,
                 regions.is_some(),
             )?
         };
+        if selected.capacity() != 0 {
+            self.pass_scratch.recycle_selection(selected);
+        }
         if let Some(regions) = regions {
             let mut write = 0;
+            let mut span = None;
+            let sweep = self.layer_depth == 0
+                && origin == [0.; 2]
+                && !self.force_no_occlusion_culling
+                && regions.len() == 1;
             let combine = (2..=u8::BITS as usize).contains(&regions.len());
             for read in 0..prepared.instances.len() {
                 let instance = prepared.instances[read];
                 let mut scissor = prepared.scissors[read];
-                let keep = if let Some(split) = scissor.ring() {
+                let keep = if let Some(split) = scissor.bounds() {
                     regions
                         .iter()
                         .any(|&area| intersect_scissor(split, area).is_some())
@@ -466,7 +521,10 @@ impl Renderer {
                     }
                     first.is_some()
                 };
-                if keep {
+                if keep
+                    && (!sweep
+                        || solid_span::SolidSpan::keep(&mut span, &instance, &mut scissor, size))
+                {
                     prepared.instances[write] = instance;
                     prepared.scissors[write] = scissor;
                     write += 1;
@@ -474,6 +532,8 @@ impl Renderer {
             }
             prepared.instances.truncate(write);
             prepared.scissors.truncate(write);
+        } else if background_count > 0 && !self.force_no_occlusion_culling {
+            solid_span::skip_clear_fills(&mut prepared, background);
         }
         let PreparedInstances {
             instances: mut instance_data,
@@ -506,7 +566,16 @@ impl Renderer {
         }
         tracing::trace!(instances = instances.len(), "prepared ordered instances");
         let draw_count = instances.len();
-        let clear_regions = regions.unwrap_or_default();
+        let restore = match (drawable, regions) {
+            (
+                Some(Drawable {
+                    preserved: false, ..
+                }),
+                Some([dirty]),
+            ) => Some(ring::outside_core([0, 0, width, height], *dirty)),
+            _ => None,
+        };
+        let clear_regions = regions.filter(|_| restore.is_none()).unwrap_or_default();
         let upload_count = draw_count + clear_regions.len();
         if draw_count > 1_000_000
             || (upload_count.max(1).next_power_of_two() * std::mem::size_of::<Instance>()) as u64
@@ -516,22 +585,10 @@ impl Renderer {
                 reason: "instance stream exceeds GPU limits".into(),
             });
         }
-        if upload_count > self.capacity {
-            self.capacity = upload_count.next_power_of_two();
-            self.instances = Self::instance_buffer(&self.device, self.capacity);
-        }
         let upload_started = Instant::now();
-        // Append integer-pixel clear quads to the existing upload. The scene
-        // instancing and batch planner only see the preceding draw range.
-        instance_data.extend(clear_regions.iter().map(|rect| Instance {
-            rect: rect.map(|value| value as f32),
-            ..bytemuck::Zeroable::zeroed()
-        }));
-        let instances = &instance_data[..draw_count];
         // The retained target is RGBA8. Quantize both the load-op and
         // shader clear from the same values so replays cannot introduce a
         // one-byte seam when a channel falls on a quantization boundary.
-        let background = folded_background.unwrap_or(background);
         let clear = [
             background[0] * background[3],
             background[1] * background[3],
@@ -539,6 +596,14 @@ impl Renderer {
             background[3],
         ]
         .map(|channel| ((f64::from(channel) * 255.).round_ties_even() / 255.) as f32);
+        // Append integer-pixel clear quads to the existing upload. The scene
+        // instancing and batch planner only see the preceding draw range.
+        instance_data.extend(clear_regions.iter().map(|rect| Instance {
+            rect: rect.map(|value| value as f32),
+            color: clear,
+            ..bytemuck::Zeroable::zeroed()
+        }));
+        let instances = &instance_data[..draw_count];
         let bytes = bytemuck::cast_slice(&instance_data);
         // Small root streams on unified memory can be sampled as vertices
         // directly. Isolated layers keep their separate upload lifetimes.
@@ -573,6 +638,11 @@ impl Renderer {
                 Some((slice.buffer().clone(), start..start + slice.size()))
             }
             Some(_) => {
+                // Direct streams already supply their own vertex storage.
+                if upload_count > self.capacity {
+                    self.capacity = upload_count.next_power_of_two();
+                    self.instances = Self::instance_buffer(&self.device, self.capacity);
+                }
                 self.queue.write_buffer(&self.instances, 0, bytes);
                 None
             }
@@ -585,10 +655,6 @@ impl Renderer {
                 height as f32,
                 time,
                 1.,
-                clear[0],
-                clear[1],
-                clear[2],
-                clear[3],
                 origin[0],
                 origin[1],
                 0.,
@@ -598,13 +664,20 @@ impl Renderer {
         self.frame_budget.upload_ms += upload_started.elapsed().as_secs_f64() * 1e3;
         self.frame_budget.upload_bytes +=
             (upload_count * std::mem::size_of::<Instance>()) as u64 + frame_upload_bytes;
-        self.target(size, target_usage);
-        let view = self
-            .target
-            .as_ref()
-            .expect("target just created")
-            .view
-            .clone();
+        let view = if let Some(Drawable { view, .. }) = drawable {
+            debug_assert!(self.layer_depth == 0);
+            if restore.is_some() {
+                self.prepare_present(wgpu::TextureFormat::Rgba8Unorm)?;
+            }
+            view.clone()
+        } else {
+            self.target(size, target_usage);
+            self.target
+                .as_ref()
+                .expect("target just created")
+                .view
+                .clone()
+        };
         let mut flush_draws: u64 = 0;
         let mut class_draws = [0_u64; PipelineClass::COUNT];
         let encode_started = Instant::now();
@@ -641,7 +714,7 @@ impl Renderer {
                     timestamp_writes: color_stamp.as_ref().map(|stamp| stamp.render()),
                     color_attachments: &[Some(crate::pass::color_attachment(
                         &view,
-                        if regions.is_some()
+                        if (regions.is_some() && restore.is_none())
                             || segment_start > 0
                             || self.inherited_backdrop.is_some()
                         {
@@ -657,6 +730,22 @@ impl Renderer {
                     ))],
                     ..Default::default()
                 });
+                if let Some(strips) = &restore
+                    && segment_start == 0
+                {
+                    // Clear already supplied the dirty background. Restore the
+                    // static pixels in this pass before binding the scene.
+                    let src = &self.target.as_ref().expect("retained frame").view;
+                    self.blitter
+                        .as_mut()
+                        .expect("prepared blitter")
+                        .bind_source(&self.device, &mut pass, src);
+                    for &[x, y, w, h] in strips.as_slice() {
+                        pass.set_scissor_rect(x, y, w, h);
+                        pass.draw(0..3, 0..1);
+                        flush_draws += 1;
+                    }
+                }
                 let full = [[0, 0, width, height]];
                 let areas = regions.unwrap_or(&full);
                 if let Some(group) = pending_composite.take() {
@@ -911,15 +1000,7 @@ impl Renderer {
             segment_start = marker + 1;
         }
         self.batch_stats.draw_calls += flush_draws;
-        self.batch_stats.plain_draw_calls += class_draws[PipelineClass::Plain.slot().unwrap()];
-        self.batch_stats.fill_draw_calls += class_draws[PipelineClass::Fill.slot().unwrap()]
-            + class_draws[PipelineClass::Contour.slot().unwrap()];
-        self.batch_stats.shadow_draw_calls += class_draws[PipelineClass::Shadow.slot().unwrap()];
-        self.batch_stats.glyph_draw_calls += class_draws[PipelineClass::Glyph.slot().unwrap()];
-        self.batch_stats.color_glyph_draw_calls +=
-            class_draws[PipelineClass::ColorGlyph.slot().unwrap()];
-        self.batch_stats.image_draw_calls += class_draws[PipelineClass::Image.slot().unwrap()]
-            + class_draws[PipelineClass::PathGradient.slot().unwrap()];
+        self.batch_stats.record_classes(&class_draws);
         self.frame_budget.instances += instances.len() as u64;
         self.frame_budget.draw_calls += flush_draws;
         self.frame_budget.encode_ms += encode_started.elapsed().as_secs_f64() * 1e3;
@@ -1018,6 +1099,33 @@ impl Renderer {
         );
         let mut bound = false;
         let areas = combined.as_ref().map_or(areas, std::slice::from_ref);
+        // The middle and ends are disjoint, so replace the middle first
+        // and leave the analytic shader in charge of the original edges.
+        let strips;
+        let areas = if specialized
+            && matches!(run.class, PipelineClass::Contour)
+            && !self.force_no_ring_splitting
+            && self.layer_depth == 0
+            && regions.is_some()
+            && viewport_origin == [0, 0]
+            && run.scissor.is_none()
+            && let Some(slot) = run.class.slot()
+            && let [area] = areas
+            && let [panel] = run_instances
+            && let Some(split) = ring::opaque_panel(panel, *area)
+        {
+            let [x, y, w, h] = split.core;
+            pass.set_pipeline(&self.pipelines.clear_pipeline);
+            pass.set_scissor_rect(x, y, w, h);
+            pass.draw(0..6, run.start as u32..run.end as u32);
+            *pass_state = DrawPassState::default();
+            *draw_calls += 1;
+            class_draws[slot] += 1;
+            strips = split;
+            strips.as_slice()
+        } else {
+            areas
+        };
         for &area in areas {
             let Some([x, y, w, h]) = run
                 .scissor
@@ -1049,4 +1157,42 @@ impl Renderer {
             }
         }
     }
+}
+
+#[test]
+fn background_folding_stops_at_the_first_non_replacement() {
+    let full = Quad::new([0., 0., 32., 64.], [1.; 4]);
+    let mut translucent = full;
+    translucent.colors = [[0., 0., 0., 0.5]; 2];
+    let mut clipped = full;
+    clipped.clip = Some([0., 0., 32., 63.5]);
+    let mut rounded = full;
+    rounded.radii = [4.; 4];
+    for barrier in [translucent, clipped, rounded] {
+        let draws = [
+            crate::Draw::Quad(&full),
+            crate::Draw::Quad(&barrier),
+            crate::Draw::Quad(&full),
+        ];
+        assert_eq!(
+            fold_backgrounds(DrawSource::Borrowed(&draws), &[[0, 0, 32, 64]], [0.; 4]),
+            (1, [1.; 4])
+        );
+    }
+}
+
+#[test]
+fn panel_clear_requires_every_damage_rect_inside_both_panel_and_clip() {
+    let mut panel = Quad::new([4., 8., 80., 24.], [1.; 4]);
+    panel.clip = Some([8., 0., 80., 24.]);
+    let areas = [[8, 8, 10, 10], [76, 16, 8, 8]];
+    let color =
+        |panel: &Quad, areas: &[[u32; 4]]| solid_background(crate::Draw::Quad(panel), areas);
+    assert_eq!(color(&panel, &areas), Some([1.; 4]));
+    assert_eq!(color(&panel, &[]), None);
+    for outside in [[7, 8, 10, 10], [76, 16, 9, 8], [76, 16, 8, 9]] {
+        assert_eq!(color(&panel, &[areas[0], outside]), None);
+    }
+    panel.clip = Some([8.25, 0., 80., 24.]);
+    assert_eq!(color(&panel, &areas), None);
 }

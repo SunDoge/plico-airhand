@@ -75,17 +75,17 @@ mise install github:SunDoge/anvix
 mise exec -- anvix run --debug :plico-airhand
 ```
 
-首次构建会下载 Plico `v0.9.0`（锁定提交 `6255fb15`）的源码与 Rust 依赖。项目保留两个本地补丁，`vendor/plico-wgpu` 在创建 GLES 实例时传入窗口显示句柄，`vendor/plico-video` 在 0.9 的 mpv 后端上增加有界实时码流输入。
+首次构建会下载 Plico `v0.10.0`（锁定提交 `a5e49af4`）的源码与 Rust 依赖。项目保留两个本地补丁，`vendor/plico-wgpu` 在创建 GLES 实例时传入窗口显示句柄，`vendor/plico-video` 在本地精简的 mpv 后端上增加有界实时码流输入。
 
 ### 打包与发布
 
-本地 mise 跟随 Anvix 最新版，发布工作流固定使用 0.2.2。打包需要 Python 3.11+。在仓库根目录执行以下命令，Windows 可用上面的 PowerShell 入口。
+本地 mise 跟随 Anvix 最新版，发布工作流固定使用 0.3.1。打包需要 Python 3.11+。在仓库根目录执行以下命令，Windows 可用上面的 PowerShell 入口。
 
 ```bash
-mise exec -- python3 packaging/package.py
+mise exec -- anvix package
 ```
 
-脚本通过 Anvix 构建 `//packaging:installer` 和适用平台的 `//:portable`，读取 Anvix 返回的产物路径，按 Cargo.toml 版本导出到 `dist/`，每个文件附带 SHA-256。仅需 Linux 或 Windows 便携包时可用 `anvix package :portable`。
+Anvix 从 Cargo.toml 读取版本，将产物和 SHA-256 校验文件导出到 `dist/`。只要安装包可用 `anvix package :installer`，Linux 或 Windows 便携包可用 `anvix package :portable`。推送 `ci/macos/*` 分支可单独测试两种 macOS 架构。推送与 Cargo 版本对应的 `macos-vX.Y.Z` 标签会构建并发布两份内含 Airhand.app 的 DMG 和 SHA256SUMS。
 
 | 平台 | 架构 | 产物与要求 |
 | --- | --- | --- |

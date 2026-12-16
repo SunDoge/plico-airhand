@@ -82,6 +82,21 @@ impl Blitter {
         source: &wgpu::TextureView,
         destination: &wgpu::TextureView,
     ) {
+        let mut pass = crate::pass::color(
+            encoder,
+            Some("Plico window composite"),
+            destination,
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        );
+        self.bind_source(device, &mut pass, source);
+        pass.draw(0..3, 0..1);
+    }
+    pub(crate) fn bind_source(
+        &mut self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::RenderPass<'_>,
+        source: &wgpu::TextureView,
+    ) {
         if self.source.as_ref().is_none_or(|(view, _)| view != source) {
             let bind = bindings::group(
                 device,
@@ -92,15 +107,8 @@ impl Blitter {
             // One source only: replacing a target releases the old view/binding.
             self.source = Some((source.clone(), bind));
         }
-        let mut pass = crate::pass::color(
-            encoder,
-            Some("Plico window composite"),
-            destination,
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-        );
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.source.as_ref().unwrap().1, &[]);
-        pass.draw(0..3, 0..1);
     }
 }
 

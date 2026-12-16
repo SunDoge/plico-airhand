@@ -91,9 +91,9 @@ impl Renderer {
         if std::env::var("PLICO_GPU_TIMER").as_deref() == Ok("draws") {
             features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
         }
-        if info.backend == wgpu::Backend::Vulkan
-            && info.device_type == wgpu::DeviceType::IntegratedGpu
-        {
+        let integrated_vulkan = info.backend == wgpu::Backend::Vulkan
+            && info.device_type == wgpu::DeviceType::IntegratedGpu;
+        if integrated_vulkan {
             features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
         }
         let (device, queue) = adapter
@@ -108,6 +108,14 @@ impl Renderer {
                     wgpu::Limits::default().or_worse_values_from(&adapter.limits())
                 },
                 required_features: adapter.features() & features,
+                // A desktop UI on shared memory rarely fills Vulkan's
+                // default large allocation blocks. Keep host-owned devices
+                // and other platforms on their existing allocation policy.
+                memory_hints: if cfg!(target_os = "linux") && integrated_vulkan {
+                    wgpu::MemoryHints::MemoryUsage
+                } else {
+                    wgpu::MemoryHints::Performance
+                },
                 ..Default::default()
             })
             .await
@@ -185,6 +193,7 @@ impl Renderer {
             profile_no_clip_skip: false,
             source: DEFAULT_MATERIAL.into(),
             target: None,
+            startup_instances: instances.clone(),
             instances,
             capacity,
             pass_scratch: PassScratch::default(),
@@ -205,7 +214,7 @@ impl Renderer {
                 feature = "system-text",
                 any(target_os = "linux", target_os = "macos", target_os = "windows")
             ))]
-            native_paragraphs: None,
+            paragraphs: None,
             #[cfg(all(target_arch = "wasm32", feature = "web"))]
             web_paragraphs: None,
             prepared_cache: crate::scene::PreparedCache::default(),

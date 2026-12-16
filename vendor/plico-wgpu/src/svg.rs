@@ -11,6 +11,7 @@ struct Raster {
     _document: SvgDocument,
     image: RasterImage,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SvgRasterSize {
     input: [u32; 2],
     pub(crate) output: [u32; 2],
@@ -18,6 +19,47 @@ pub(crate) struct SvgRasterSize {
 }
 
 impl SvgRasterSize {
+    /// Keep the padded destination footprint, but sample a single upright
+    /// texture about its center for all angles. A transparent gutter keeps
+    /// clamp-to-edge sampling from extending artwork into the corners.
+    pub(crate) fn rotation_texture(
+        &self,
+        document: &SvgDocument,
+        rect: [f32; 4],
+    ) -> Option<(Self, [f32; 6])> {
+        let [w, h] = self.input;
+        if w.max(h) > 128 {
+            return None;
+        }
+        let bounds = document.0.root().abs_layer_bounding_box();
+        let size = document.0.size();
+        // Rounded paths can extend an epsilon past zero. Keep real
+        // overflow on the vector path so the gutter never clips artwork.
+        let dx = f32::EPSILON * size.width();
+        let dy = f32::EPSILON * size.height();
+        if bounds.left() < -dx
+            || bounds.top() < -dy
+            || bounds.right() > size.width() + dx
+            || bounds.bottom() > size.height() + dy
+        {
+            return None;
+        }
+        let [x, y, width, height] = rect.map(f64::from);
+        let [tw, th] = [w + 4, h + 4];
+        let map = kurbo::Affine::translate((0.5, 0.5))
+            * kurbo::Affine::scale_non_uniform(1. / f64::from(tw), 1. / f64::from(th))
+            * kurbo::Affine::rotate(-(f64::from(self.ticks) / 16.).to_radians())
+            * kurbo::Affine::translate((-x - width * 0.5, -y - height * 0.5));
+        Some((
+            Self {
+                input: self.input,
+                output: [tw, th],
+                ticks: 0,
+            },
+            map.as_coeffs().map(|v| v as f32),
+        ))
+    }
+
     pub(crate) fn new(width: u32, height: u32, ticks: u16) -> Result<Self> {
         let ticks = ticks % 5760;
         // MyGO ui/svg.go drawIcon: pad the rotated footprint and keep its
@@ -52,7 +94,7 @@ impl SvgRasterSize {
 }
 
 pub(crate) struct SvgCache {
-    entries: ByteLru<(usize, u32, u32, u16, bool), Raster>,
+    entries: ByteLru<(usize, SvgRasterSize, bool), Raster>,
     mask_scratch: Vec<u8>,
 }
 impl Default for SvgCache {
@@ -78,13 +120,7 @@ impl SvgCache {
         let [width, height] = raster.input;
         let [cw, ch] = raster.output;
         let ticks = raster.ticks;
-        let key = (
-            Arc::as_ptr(&document.0) as usize,
-            width,
-            height,
-            ticks,
-            mask,
-        );
+        let key = (Arc::as_ptr(&document.0) as usize, raster, mask);
         if let Some(entry) = self.entries.get(&key) {
             return Ok(entry.image.clone());
         }

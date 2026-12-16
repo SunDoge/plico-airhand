@@ -2007,8 +2007,8 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plico"
-version = "0.9.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.9.0#6255fb153a11dd3651f37bc554bf91c797010f3d"
+version = "0.10.0"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
 dependencies = [
  "bitflags",
  "chrono",
@@ -2032,9 +2032,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "plico-cache"
+version = "0.10.0"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+dependencies = [
+ "lru",
+]
+
+[[package]]
 name = "plico-macros"
-version = "0.9.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.9.0#6255fb153a11dd3651f37bc554bf91c797010f3d"
+version = "0.10.0"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2043,32 +2051,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "plico-native"
-version = "0.9.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.9.0#6255fb153a11dd3651f37bc554bf91c797010f3d"
-dependencies = [
- "cairo-rs",
- "freetype-rs",
- "lru",
- "objc2",
- "objc2-app-kit",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-text",
- "pango",
- "pangocairo",
- "snafu",
- "tempfile",
- "unicode-bidi",
- "windows",
- "windows-core",
- "yeslogic-fontconfig-sys",
-]
-
-[[package]]
 name = "plico-platform"
-version = "0.9.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.9.0#6255fb153a11dd3651f37bc554bf91c797010f3d"
+version = "0.10.0"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
 dependencies = [
  "bitflags",
  "directories",
@@ -2079,8 +2064,8 @@ dependencies = [
 
 [[package]]
 name = "plico-renderer"
-version = "0.9.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.9.0#6255fb153a11dd3651f37bc554bf91c797010f3d"
+version = "0.10.0"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -2094,6 +2079,7 @@ dependencies = [
  "peniko",
  "plico",
  "plico-platform",
+ "plico-text",
  "png",
  "portable-atomic",
  "rustc-hash 2.1.4",
@@ -2107,17 +2093,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "plico-text"
+version = "0.10.0"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+dependencies = [
+ "cairo-rs",
+ "freetype-rs",
+ "linebender_resource_handle",
+ "lru",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "pango",
+ "pangocairo",
+ "peniko",
+ "plico-cache",
+ "rustc-hash 2.1.4",
+ "snafu",
+ "tempfile",
+ "tracing",
+ "unicode-bidi",
+ "unicode-segmentation",
+ "windows",
+ "windows-core",
+ "yeslogic-fontconfig-sys",
+]
+
+[[package]]
 name = "plico-tree"
-version = "0.9.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.9.0#6255fb153a11dd3651f37bc554bf91c797010f3d"
+version = "0.10.0"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
 dependencies = [
  "bitflags",
  "kurbo",
- "parley",
  "peniko",
  "plico",
  "plico-macros",
  "plico-renderer",
+ "plico-text",
  "rmp-serde",
  "rustc-hash 2.1.4",
  "serde",
@@ -2128,8 +2143,9 @@ dependencies = [
 
 [[package]]
 name = "plico-wgpu"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
+ "ash",
  "block2",
  "bytemuck",
  "dpi",
@@ -2146,8 +2162,9 @@ dependencies = [
  "objc2-quartz-core",
  "peniko",
  "plico",
- "plico-native",
+ "plico-cache",
  "plico-renderer",
+ "plico-text",
  "plico-tree",
  "pollster",
  "raw-window-handle",

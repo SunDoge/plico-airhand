@@ -202,3 +202,136 @@ fn windows_share_one_device_and_keep_independent_frames() {
         assert!(last_pool.upgrade().is_none());
     });
 }
+
+#[cfg(not(feature = "recording"))]
+#[test]
+#[ignore = "requires X11 and a wgpu adapter; run separately from other event-loop tests"]
+fn private_windows_never_export_the_shared_queue() {
+    run_on_x11(|event_loop| {
+        let open = || WgpuWindow::new(create_window(event_loop), false).unwrap();
+        let public = open();
+        let private = crate::with_private_gpu_queue(|| {
+            let mut a = open();
+            let b = open();
+            assert!(Rc::ptr_eq(&a.device, &b.device));
+            assert!(!Rc::ptr_eq(&a.device, &public.device));
+            assert!(b.gpu_context().is_none());
+            drop(b);
+            assert!(a.present_initial(&Scene::new(), Color::BLACK).unwrap());
+            a
+        });
+        assert!(private.gpu_context().is_none());
+        let next = open();
+        assert!(next.gpu_context().is_some());
+        assert!(Rc::ptr_eq(&next.device, &public.device));
+    });
+}
+
+#[cfg(not(feature = "recording"))]
+#[test]
+#[ignore = "requires Wayland, opaque RGBA8 Vulkan presentation and a separate test process"]
+fn wayland_private_swapchains_retire_independently() {
+    use kurbo::{Affine, Rect};
+    use plico_renderer::{ShaderEffectId, ShaderEffectSource, TextContext, widget::PaintContext};
+    use winit::{event_loop::EventLoop, platform::wayland::EventLoopBuilderExtWayland};
+    let mut builder = EventLoop::builder();
+    builder.with_wayland().with_any_thread(true);
+    crate::with_private_gpu_queue(|| {
+        crate::window::native_tests::run_once(builder.build().unwrap(), |event_loop| {
+            let open = || {
+                let mut gpu =
+                    WgpuWindow::new_with_wayland_clock(create_window(event_loop), false).unwrap();
+                assert!(gpu.swap.is_some());
+                gpu.set_damage_tracking(true);
+                assert!(gpu.present_initial(&Scene::new(), Color::BLACK).unwrap());
+                assert_eq!(gpu.swap.as_ref().unwrap().cached_views().count(), 0);
+                gpu
+            };
+            let mut a = open();
+            let mut b = open();
+            assert!(Rc::ptr_eq(&a.device, &b.device));
+            let draw = |gpu: &mut WgpuWindow, x: f64| {
+                let mut scene = Scene::new();
+                scene.fill(
+                    peniko::Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::WHITE,
+                    None,
+                    &Rect::new(x, 2., x + 12., 14.),
+                );
+                assert!((0..8).any(|_| gpu.present(&scene, Color::BLACK).unwrap()));
+                assert!(gpu.swap.is_some());
+                assert!(!gpu.last_present_skipped());
+            };
+            let size = b.configured_size;
+            let layout = crate::readback::Layout {
+                size,
+                pitch: (size[0] * 4).div_ceil(256) * 256,
+            };
+            let buffer = layout.allocate(&b.device.device, "Wayland presented pixels");
+            b.swap.as_mut().unwrap().capture = Some((layout, buffer.clone()));
+            let verify = |gpu: &mut WgpuWindow| {
+                let rx = layout.map(&buffer);
+                gpu.device
+                    .device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+                rx.recv().unwrap().unwrap();
+                let actual = layout.pixels(&buffer).unwrap();
+                let (_, expected) = gpu.read_retained_rgba().unwrap().unwrap();
+                assert!(
+                    actual == expected,
+                    "swapchain image differs from a full replay"
+                );
+            };
+            for i in 0..10 {
+                draw(&mut a, i as f64);
+                draw(&mut b, (20 - i) as f64);
+            }
+            verify(&mut b);
+            // Exercise the same swapchain handoff as a resize, without
+            // relying on the compositor accepting a requested window size.
+            b.configure_window_surface().unwrap();
+            b.swap.as_mut().unwrap().capture = Some((layout, buffer.clone()));
+            draw(&mut b, 23.);
+            verify(&mut b);
+            let views: Vec<_> = a.swap.as_ref().unwrap().cached_views().cloned().collect();
+            assert!(!views.is_empty());
+            // An effect reading its backdrop needs a conventional retained target.
+            let mut text = TextContext::new();
+            let mut paint = PaintContext::new(96., 64., 1., &mut text);
+            let effect = ShaderEffectSource::with_backdrop(
+                "fn plico_effect(uv:vec2f)->vec4f { return plico_backdrop_at(uv); }",
+                true,
+            )
+            .unwrap();
+            paint.draw_shader_effect(ShaderEffectId::new(), effect, 0., [].as_slice().into());
+            let mut scene = Scene::new();
+            scene.append_scene(paint.finish(), Affine::IDENTITY);
+            assert_eq!(a.configured_size, size);
+            a.swap.as_mut().unwrap().capture = Some((layout, buffer.clone()));
+            assert!((0..8).any(|_| a.present(&scene, Color::WHITE).unwrap()));
+            assert!(a.swap.as_ref().unwrap().capture.is_some());
+            assert!(a.direct_frame.is_none());
+            verify(&mut a);
+            let (_, pixels) = a.read_retained_rgba().unwrap().unwrap();
+            assert!(pixels.iter().all(|&channel| channel == 255));
+            // Rotate through the copied image again after resuming direct draws.
+            for i in 0..10 {
+                draw(&mut a, (30 + i) as f64);
+                assert!(a.direct_frame.is_some());
+                verify(&mut a);
+            }
+            for view in views {
+                assert!(a.swap.as_ref().unwrap().cached_views().any(|v| *v == view));
+            }
+            a.retire_preserved(None).unwrap();
+            assert!(a.swap.is_none());
+            assert!(a.gpu_context().is_none());
+            drop(a);
+            b.trim_gpu_cache();
+            draw(&mut b, 30.);
+            verify(&mut b);
+        })
+    });
+}

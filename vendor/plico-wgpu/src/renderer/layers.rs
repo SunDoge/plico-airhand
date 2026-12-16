@@ -553,6 +553,7 @@ impl Renderer {
             [0.; 4],
             0.,
             None,
+            None,
             [x, y],
             target_usage,
             encoder,

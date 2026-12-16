@@ -9,6 +9,8 @@ use std::cell::OnceCell;
 
 mod analytic_clip;
 mod damage_selection;
+pub(crate) mod image_history;
+pub use image_history::RetainedImages;
 mod flat_opacity;
 pub(crate) mod path_gradient;
 mod prepared_cache;
@@ -117,18 +119,16 @@ impl<'a> DrawSource<'a> {
             )
     }
 
-    pub(crate) fn select_damage(self, regions: &[[u32; 4]]) -> Vec<Draw<'a>> {
+    pub(crate) fn select_damage(self, regions: &[[u32; 4]], selected: &mut Vec<Draw<'a>>) {
+        debug_assert!(selected.is_empty());
         match self {
-            Self::Borrowed(items) => items
-                .iter()
-                .copied()
-                .filter(|draw| crate::renderer::draw_intersects(draw, regions))
-                .collect(),
-            Self::Prepared(scene) => {
-                let mut selected = Vec::new();
-                scene.append_damage_draws(regions, &mut selected);
-                selected
-            }
+            Self::Borrowed(items) => selected.extend(
+                items
+                    .iter()
+                    .copied()
+                    .filter(|draw| crate::renderer::draw_intersects(draw, regions)),
+            ),
+            Self::Prepared(scene) => scene.append_damage_draws(regions, selected),
         }
     }
 }
@@ -725,13 +725,10 @@ fn unsupported(index: usize, reason: impl Into<String>) -> Error {
     )
 ))]
 fn paragraph_raster(
-    request: &std::sync::Arc<plico_renderer::paragraph::ParagraphRequest>,
+    request: &std::sync::Arc<plico_text::ParagraphRequest>,
     scale: f64,
     index: usize,
-) -> Result<(
-    std::sync::Arc<plico_renderer::paragraph::ParagraphRequest>,
-    f64,
-)> {
+) -> Result<(std::sync::Arc<plico_text::ParagraphRequest>, f64)> {
     let density = request.raster_scale_hint.unwrap_or(scale);
     if !density.is_finite() || density <= 0. {
         return Err(unsupported(index, "invalid paragraph raster density"));
@@ -1298,12 +1295,12 @@ impl Renderer {
         });
         let flattened = PreparedCommands::expand_for_replay(&source, retained, true);
         let scene = &flattened;
+        let compatible_previous = previous.as_ref();
         #[cfg(all(target_os = "linux", feature = "system-text"))]
-        let previous_text_scene = previous
-            .as_ref()
+        let compatible_previous = compatible_previous
             .filter(|prepared| prepared.paragraph_generation == paragraph_generation);
         #[cfg(all(target_os = "linux", feature = "system-text"))]
-        let mut previous_text = previous_text_scene
+        let mut previous_text = compatible_previous
             .iter()
             .flat_map(|prepared| prepared.payloads.text.iter())
             .peekable();
@@ -1343,15 +1340,42 @@ impl Renderer {
         let mut gpu_path_gradients = Vec::new();
         let mut inserted = 0;
         let mut ink = vec![None; scene.len() - reused_root_fills];
+        let mut shared = compatible_previous
+            .filter(|_| self.scene_prepare_depth == 1)
+            .and_then(|old| replay_runs::projection(old, scene));
         let mut commands = scene.iter_from(reused_root_fills).enumerate();
         while let Some((offset, command)) = commands.nth(std::mem::take(&mut skip_children)) {
             let index = offset + reused_root_fills;
+            if clips.len() == 1
+                && let Some(span) = shared.take_if(|span| span.start == index)
+            {
+                let count = span.commands.len();
+                let prepared = span.prepare(self, size, root_clip)?;
+                // Keep per-command ink for damage tracking, even though the
+                // ordered draw stream can reference this whole range at once.
+                for (i, slot) in ink[offset..offset + count].iter_mut().enumerate() {
+                    *slot = prepared.ink_at(i);
+                }
+                let start = reused_root_fills + draws.len() + inserted;
+                inserted += prepared.draw_count();
+                has_child_image_sources |= prepared.has_image_sources;
+                replay_runs.push(ReplayRun {
+                    bounds: prepared.content_bounds().map(|r| r.inflate(1., 1.)),
+                    scene: prepared,
+                    source_command: index,
+                    start,
+                    inserted,
+                });
+                skip_children = count - 1;
+                continue;
+            }
             let ink_slot = &mut ink[index - reused_root_fills];
             let clip = *clips.last().unwrap();
             let first_draw = draws.len();
             // Lower picture filters to the existing SVG/brush geometry paths.
             // Keep the sampling flag on this draw, including affine masked images.
             let mut rotation_ticks = 0;
+            let mut spinning = false;
             let mut grayscale = false;
             let mut tint = None;
             let picture;
@@ -1375,7 +1399,9 @@ impl Renderer {
                             0.1,
                         ),
                     },
-                    plico_renderer::PictureSource::RotatedSvg(document, ticks) => {
+                    plico_renderer::PictureSource::RotatedSvg(document, ticks)
+                    | plico_renderer::PictureSource::SpinningSvg(document, ticks) => {
+                        spinning = matches!(source, plico_renderer::PictureSource::SpinningSvg(..));
                         rotation_ticks = *ticks;
                         PaintCommand::Svg {
                             document: document.clone(),
@@ -2501,7 +2527,20 @@ impl Renderer {
                             *ink_slot = Some(Rect::ZERO);
                             continue;
                         }
-                        let image = self.svgs.raster(document, raster, tint.is_some())?;
+                        let rotation = if spinning {
+                            raster.rotation_texture(document, q.rect)
+                        } else {
+                            None
+                        };
+                        let (raster, uv_transform) = match rotation {
+                            Some((texture, uv)) => (texture, Some(uv)),
+                            None => (raster, None),
+                        };
+                        let image = self.svgs.raster(
+                            document,
+                            raster,
+                            tint.is_some() && uv_transform.is_none(),
+                        )?;
                         let draw = match image {
                             crate::path::RasterImage::Coverage(image) => {
                                 let Some(crate::image::ImageTint::Color(color)) = tint else {
@@ -2521,7 +2560,13 @@ impl Renderer {
                                 &mut payloads,
                                 crate::image::ImageQuad {
                                     grayscale,
-                                    quality: peniko::ImageQuality::Low,
+                                    tint,
+                                    uv_transform,
+                                    quality: if uv_transform.is_some() {
+                                        peniko::ImageQuality::Medium
+                                    } else {
+                                        peniko::ImageQuality::Low
+                                    },
                                     ..crate::image::ImageQuad::new(q, image)
                                 },
                             ),
@@ -2557,19 +2602,38 @@ impl Renderer {
                             ];
                             while previous_text.next_if(|text| text.index < index).is_some() {}
                             let retained = previous_text.next_if(|text| text.index == index);
+                            let ([scale, sy], origin) = axis_scales(*transform, index)?;
+                            // Scrolling changes placement, not shaping. Reuse the previous
+                            // layout even when a long document exceeds the paragraph LRU.
                             let prepared = if let Some(text) = retained
-                                && let Some(previous) = previous_text_scene
-                                && previous.flattened.get(index) == Some(command)
+                                && let Some(previous) = compatible_previous
+                                && let Some(
+                                    PaintCommand::Paragraph {
+                                        request: old,
+                                        transform: prior,
+                                    }
+                                    | PaintCommand::MovingParagraph {
+                                        request: old,
+                                        transform: prior,
+                                        ..
+                                    },
+                                ) = previous.flattened.get(index)
+                                && old == request
+                                && prior.as_coeffs()[..4] == transform.as_coeffs()[..4]
                             {
-                                *ink_slot = previous.ink_at(index);
+                                // The new subpixel phase can change snapped ink bounds.
+                                if text.origin == origin && text.text_offset == text_offset {
+                                    *ink_slot = previous.ink_at(index);
+                                }
                                 PreparedText {
+                                    origin,
+                                    text_offset,
                                     clip,
                                     clip_radii: [0.; 4],
                                     clip_contour: None,
                                     ..text.clone()
                                 }
                             } else {
-                                let ([scale, sy], origin) = axis_scales(*transform, index)?;
                                 let moving_density = request.raster_scale_hint.is_some();
                                 let unhinted = request.raster_unhinted;
                                 let (request, density) = paragraph_raster(request, scale, index)?;
@@ -2933,6 +2997,7 @@ pub(crate) struct PreparedFrame {
     background: [f32; 4],
 }
 
+#[derive(Clone)]
 pub(crate) struct SceneFramePlan {
     prepared: std::rc::Rc<PreparedScene>,
     size: [u32; 2],
@@ -2940,6 +3005,74 @@ pub(crate) struct SceneFramePlan {
     regions: Option<Vec<[u32; 4]>>,
 }
 impl SceneFramePlan {
+    const VIEWPORT_REDRAW_CUTOFF: f64 = 0.8;
+
+    #[cfg(all(target_os = "linux", feature = "window"))]
+    pub(crate) fn supports_preserved_target(&self) -> bool {
+        self.prepared.reusable_raster()
+    }
+    #[cfg(feature = "surface")]
+    pub(crate) fn can_draw_direct(&self, previous: Option<&Self>) -> bool {
+        // Never read a swapchain image as a backdrop. Require a self-contained
+        // snapshot so a later readback can reproduce the submitted pixels.
+        if !self.prepared.reusable_raster() {
+            return false;
+        }
+        let Some(regions) = &self.regions else {
+            return true;
+        };
+        // Large scrolling viewports cost less to redraw directly and
+        // restore the static strips than to copy a whole retained frame.
+        // After a direct frame the retained pixels are stale inside its
+        // damage, so only reuse the same viewport. Full direct frames
+        // leave no valid strips. Other changes repair the target before reuse.
+        let [[_, _, w, h]] = regions.as_slice() else {
+            return false;
+        };
+        u64::from(*w) * u64::from(*h) * 2 >= u64::from(self.size[0]) * u64::from(self.size[1])
+            && previous.is_none_or(|p| p.size == self.size && p.regions == self.regions)
+    }
+
+    /// Direct presentation left the retained target stale only in the last
+    /// viewport. Repeated partial direct draws all used that same viewport.
+    #[cfg(feature = "surface")]
+    pub(crate) fn repair_after_direct(&mut self, previous: &Self) {
+        let Some(current) = &self.regions else { return };
+        let Some(stale) = previous
+            .regions
+            .as_deref()
+            .filter(|_| self.size == previous.size && self.prepared.reusable_raster())
+        else {
+            self.require_full_redraw();
+            return;
+        };
+        let repair =
+            plico_renderer::damage::DamageRects::merge_scissors(self.size, &[stale, current]);
+        self.regions = self.repair_scissors(repair);
+    }
+
+    fn repair_scissors(
+        &self,
+        repair: plico_renderer::damage::DamageRects,
+    ) -> Option<Vec<[u32; 4]>> {
+        if repair.coverage(self.size[0], self.size[1]) >= Self::VIEWPORT_REDRAW_CUTOFF {
+            None
+        } else {
+            repair.scissors()
+        }
+    }
+
+    #[cfg(feature = "surface")]
+    pub(crate) fn require_full_redraw(&mut self) {
+        self.regions = None;
+    }
+
+    #[cfg(feature = "surface")]
+    pub(crate) fn read_pixels(&self, renderer: &mut Renderer) -> Result<Vec<u8>> {
+        let encoder = renderer.encode_scene_target(self, None)?;
+        renderer.read_frame(encoder, self.size)
+    }
+
     pub(crate) fn unchanged(&self) -> bool {
         self.regions.as_ref().is_some_and(|r| r.is_empty())
     }
@@ -3007,12 +3140,22 @@ impl Renderer {
                 retained.sort_unstable();
                 retained
             });
-        // Like MyGO's gpu.Part.Set: past half the frame, replaying separate
-        // scissors costs more than one full pass (notably while scrolling).
-        // Keep the tracker's new history: a full replay still establishes the
-        // correct retained target for a later small update or unchanged frame.
-        let coverage = self.scene_damage.damage_rects().coverage(size[0], size[1]);
-        let full_redraw = matches!(region, plico_renderer::DamageRegion::Full) || coverage >= 0.5;
+        // Keep MyGO's half-frame cutoff for multiple scissors. With one
+        // contiguous viewport on Linux integrated Vulkan, clipping out a
+        // stationary sidebar still pays off at three quarters of the frame.
+        let damage = self.scene_damage.damage_rects();
+        let coverage = damage.coverage(size[0], size[1]);
+        let cutoff = if cfg!(target_os = "linux")
+            && damage.rects().len() == 1
+            && self.adapter_info().backend == wgpu::Backend::Vulkan
+            && self.adapter_info().device_type == wgpu::DeviceType::IntegratedGpu
+        {
+            SceneFramePlan::VIEWPORT_REDRAW_CUTOFF
+        } else {
+            0.5
+        };
+        let full_redraw =
+            matches!(region, plico_renderer::DamageRegion::Full) || coverage >= cutoff;
         if let Some(started) = started {
             tracing::trace!(
                 target: "plico::perf::damage",
@@ -3026,21 +3169,7 @@ impl Renderer {
         if full_redraw {
             return None;
         }
-        let rects: Vec<[u32; 4]> = self
-            .scene_damage
-            .damage_rects()
-            .rects()
-            .iter()
-            .map(|r| {
-                [
-                    r.x0 as u32,
-                    r.y0 as u32,
-                    r.width() as u32,
-                    r.height() as u32,
-                ]
-            })
-            .collect();
-        Some(rects)
+        damage.scissors()
     }
 
     /// GPU-only scene replay into a window view. Returns false when identical
@@ -3160,12 +3289,21 @@ impl Renderer {
         &mut self,
         plan: SceneFramePlan,
     ) -> Result<wgpu::CommandEncoder> {
+        self.encode_scene_target(&plan, None)
+    }
+
+    pub(crate) fn encode_scene_target(
+        &mut self,
+        plan: &SceneFramePlan,
+        drawable: Option<crate::renderer::Drawable<'_>>,
+    ) -> Result<wgpu::CommandEncoder> {
         let result = self.encode_prepared_regions(
             DrawSource::Prepared(&plan.prepared),
             plan.size,
             plan.background,
             0.,
             plan.regions.as_deref(),
+            drawable,
         );
         if result.is_err() {
             self.invalidate_scene_damage();
@@ -3217,6 +3355,98 @@ impl Renderer {
 #[cfg(test)]
 mod storage_profile {
     use super::*;
+
+    #[cfg(feature = "surface")]
+    #[test]
+    #[ignore = "requires a working wgpu adapter"]
+    fn direct_viewport_repair_updates_retained_pixels_after_scroll() {
+        use peniko::{Color, Fill};
+        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+        let size = [200, 100];
+        let background = [0.2, 0.3, 0.4, 0.7];
+        let scene = |color, x: f64| {
+            let mut scene = Scene::new();
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                color,
+                None,
+                &Rect::new(40., 0., 160., 100.),
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(0, 255, 0, 128),
+                None,
+                &Rect::new(x, 10., x + 6., 20.),
+            );
+            scene
+        };
+        for x in [4., 36., 90.] {
+            let initial = scene(Color::BLACK, x);
+            renderer
+                .render_scene(&initial, size, background, false)
+                .unwrap();
+            // Skip updating the retained target, as when scrolling directly to the surface.
+            let direct = renderer
+                .plan_scene_frame(&scene(Color::WHITE, x), size, background, true)
+                .unwrap();
+            let updated = scene(Color::WHITE, x + 3.);
+            let mut next = renderer
+                .plan_scene_frame(&updated, size, background, true)
+                .unwrap();
+            // The full-redraw cutoff is adapter-dependent. Model the
+            // directly rendered viewport on all adapters.
+            let mut viewport = direct;
+            viewport.regions = Some(vec![[40, 0, 120, 100]]);
+            assert!(viewport.can_draw_direct(None));
+            next.repair_after_direct(&viewport);
+            let regions = next.regions.as_ref().unwrap();
+            assert_eq!(regions.len(), if x == 4. { 2 } else { 1 });
+            let actual = next.read_pixels(&mut renderer).unwrap();
+            let full = renderer
+                .render_scene(&updated, size, background, false)
+                .unwrap();
+            assert!(actual == full, "x={x}");
+        }
+    }
+
+    #[cfg(feature = "surface")]
+    #[test]
+    #[ignore = "requires a working wgpu adapter"]
+    fn direct_viewport_requires_valid_static_pixels() {
+        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+        let frame = renderer
+            .prepare_scene_frame(&Scene::new(), [200, 100], [0.; 4])
+            .unwrap();
+        let full = renderer.plan_prepared_frame(frame, true);
+        let mut viewport = full.clone();
+        viewport.regions = Some(vec![[20, 10, 160, 80]]);
+        assert!(viewport.can_draw_direct(None));
+        assert!(viewport.can_draw_direct(Some(&viewport)));
+        assert!(!viewport.can_draw_direct(Some(&full)));
+        assert!(full.can_draw_direct(Some(&viewport)));
+
+        let mut changed = viewport.clone();
+        changed.size = [201, 100];
+        assert!(!viewport.can_draw_direct(Some(&changed)));
+        for stale in [&changed, &full] {
+            let mut repair = viewport.clone();
+            repair.repair_after_direct(stale);
+            assert!(repair.regions.is_none());
+        }
+        changed.size = viewport.size;
+        changed.regions = Some(vec![[19, 10, 160, 80]]);
+        assert!(!viewport.can_draw_direct(Some(&changed)));
+        for damage in [
+            vec![],
+            vec![[0, 0, 40, 20]],
+            vec![[0, 0, 150, 80], [155, 10, 20, 20]],
+        ] {
+            changed.regions = Some(damage);
+            assert!(!changed.can_draw_direct(None));
+        }
+    }
 
     #[test]
     fn external_rect_accepts_independent_positive_pixel_scales() {
@@ -3457,7 +3687,8 @@ mod storage_profile {
                 .filter(|draw| crate::renderer::draw_intersects(draw, &regions))
                 .collect();
             for _ in 0..3 {
-                let indexed = DrawSource::Prepared(&next).select_damage(&regions);
+                let mut indexed = Vec::new();
+                DrawSource::Prepared(&next).select_damage(&regions, &mut indexed);
                 assert_eq!(indexed.len(), scan.len());
                 assert!(indexed.into_iter().zip(&scan).all(|(actual, expected)| {
                     match (actual, *expected) {
