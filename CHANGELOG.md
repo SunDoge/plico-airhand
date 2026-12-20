@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4](https://github.com/SunDoge/plico-airhand/compare/v0.2.3...v0.2.4) - 2026-12-20
+
+### Added
+
+- *(windows)* isolate PlicoAirhand and offer per-user or system installation
+
+### Other
+
+- package Linux deb and AppImage with system GStreamer
+- sign GStreamer modules as macOS app plug-ins
+- put GStreamer notices in macOS app resources for code signing
+- prepare patched Airhand sources on Linux for Windows releases
+- resume release-plz drafts after Windows and macOS packaging fixes
+
 ## [0.2.3](https://github.com/SunDoge/plico-airhand/releases/tag/v0.2.3) - 2026-12-20
 
 ### Added
