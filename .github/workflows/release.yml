@@ -118,6 +118,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          export RELEASE_CARGO="$(command -v cargo)"
+          export PATH="$GITHUB_WORKSPACE/.github/release-plz:$PATH"
           release-plz release-pr --git-token "$GITHUB_TOKEN" \
             --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
 

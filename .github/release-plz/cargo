@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# release-plz runs Cargo inside temporary Git copies without ignored Anvix sources.
+if [[ "$PWD" != "$GITHUB_WORKSPACE" && -f Cargo.toml && ! -e .anvix ]] &&
+   grep -Fq '.anvix/external/by-name/airhand/' Cargo.toml; then
+  src="$GITHUB_WORKSPACE/.anvix/external/by-name/airhand"
+  test -f "$src/crates/airhand-link/Cargo.toml"
+  mkdir -p .anvix/external/by-name
+  ln -s "$src" .anvix/external/by-name/airhand
+fi
+exec "$RELEASE_CARGO" "$@"
