@@ -7,5 +7,5 @@ git.repository({
   name: "airhand",
   url: "https://github.com/sqlpxc/airhand.git",
   commit: "737a54eded943d5aea5eda20af95b9c88141c3ce",
-  patches: ["patches/airhand-native-frontend.patch"],
+  patches: ["patches/airhand-native-frontend.patch", "patches/airhand-windows-identity.patch"],
 });

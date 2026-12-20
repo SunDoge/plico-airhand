@@ -1,0 +1,331 @@
+--- a/client/src-tauri/src/winsvc/mod.rs
++++ b/client/src-tauri/src/winsvc/mod.rs
+@@ -93,7 +93,7 @@
+ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+ 
+ /// 系统服务的名称
+-pub const SERVICE_NAME: &str = "Airhand";
++pub const SERVICE_NAME: &str = "PlicoAirhand";
+ /// 开机启动托盘的注册表位置（为所有用户安装时在 HKLM 下，仅为当前用户安装时在 HKCU 下）
+-const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
++pub(crate) const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+ /// 任务管理器的"启动应用"（还有"设置 → 应用 → 启动"）里启用 / 禁用过的启动项记在这里：一项一个值，值名和 [`RUN_KEY`]
+@@ -105,7 +105,7 @@
+     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+ /// 让托盘退出的命名事件（见 [`watch_quit`]）。每个会话一个，和单实例的互斥体一样（见 `crate::single_instance`）。
+ /// 安装包（`windows/hooks.nsh`）看它在不在，判断升级前托盘开着没有
+-const QUIT_EVENT: &str = r"Local\Airhand.Quit";
++const QUIT_EVENT: &str = r"Local\PlicoAirhand.Quit";
+ /// 服务的访问权限：在系统默认的基础上，允许交互登录的用户（IU）启动（RP）和停止（WP）服务——
+ /// 打开 Airhand 时启动被控端、在托盘里"退出"时停止它，都不需要管理员权限
+ const SERVICE_SDDL: &str = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+@@ -209,7 +209,7 @@
+             if self.0.is_empty() {
+                 return;
+             }
+-            let text = format!("Airhand: {}", String::from_utf8_lossy(&self.0));
++            let text = format!("PlicoAirhand: {}", String::from_utf8_lossy(&self.0));
+             unsafe {
+                 windows::Win32::System::Diagnostics::Debug::OutputDebugStringW(&HSTRING::from(text))
+             };
+@@ -338,7 +338,7 @@
+         Ok(same_file(&service_exe(&svc)?, &std::env::current_exe()?))
+     };
+     check().unwrap_or_else(|e| {
+-        warn!("can't check the Airhand service: {e:#}");
++        warn!("can't check the PlicoAirhand service: {e:#}");
+         false
+     })
+ }
+@@ -353,7 +353,7 @@
+         Ok(service_exe(&svc)?.exists())
+     };
+     check().unwrap_or_else(|e| {
+-        warn!("can't check the Airhand service: {e:#}");
++        warn!("can't check the PlicoAirhand service: {e:#}");
+         false
+     })
+ }
+@@ -389,7 +389,7 @@
+     if QUITTING.load(Ordering::Acquire) {
+         return Ok(());
+     }
+-    let svc = open_service(SERVICE_START)?.context("the Airhand service isn't installed")?;
++    let svc = open_service(SERVICE_START)?.context("the PlicoAirhand service isn't installed")?;
+     match unsafe { StartServiceW(svc.0, None) } {
+         Err(e) if e.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => Ok(()),
+         r => r.context("StartService"),
+@@ -406,16 +406,16 @@
+             use windows::Win32::UI::WindowsAndMessaging::{
+                 MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+             };
+-            warn!("can't stop the Airhand service: {e:#}");
++            warn!("can't stop the PlicoAirhand service: {e:#}");
+             let text = HSTRING::from(tr!(
+-                "无法确认 Airhand 服务已停止，本机仍可能被远程控制。请重试退出，或在 Windows 的“服务”中停止 Airhand。\n\n{e:#}",
+-                "Couldn't confirm that the Airhand service stopped. This computer may still be controlled remotely. Try quitting again or stop Airhand in Windows Services.\n\n{e:#}"
++                "无法确认 PlicoAirhand 服务已停止，本机仍可能被远程控制。请重试退出，或在 Windows 的“服务”中停止 PlicoAirhand。\n\n{e:#}",
++                "Couldn't confirm that the PlicoAirhand service stopped. This computer may still be controlled remotely. Try quitting again or stop PlicoAirhand in Windows Services.\n\n{e:#}"
+             ));
+             unsafe {
+                 MessageBoxW(
+                     None,
+                     &text,
+-                    w!("Airhand"),
++                    w!("PlicoAirhand"),
+                     MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+                 );
+             }
+@@ -456,7 +456,7 @@
+ /// 开机自动启动：服务的启动类型（自动 / 手动）+ 登录时启动托盘。需要管理员或 SYSTEM 权限
+ pub fn apply_autostart(on: bool) -> Result<()> {
+     let svc =
+-        open_service(SERVICE_CHANGE_CONFIG)?.context("the Airhand service isn't installed")?;
++        open_service(SERVICE_CHANGE_CONFIG)?.context("the PlicoAirhand service isn't installed")?;
+     let start_type = if on {
+         SERVICE_AUTO_START
+     } else {
+@@ -546,7 +546,7 @@
+ fn install() -> Result<()> {
+     let exe = std::env::current_exe()?;
+     let bin = HSTRING::from(format!("\"{}\" --service", exe.display()));
+-    let display = HSTRING::from("Airhand");
++    let display = HSTRING::from("PlicoAirhand");
+     crate::config::ensure_file().context("can't create config.toml")?;
+     let autostart = crate::config::settings().autostart;
+     let start_type: SERVICE_START_TYPE = if autostart {
+@@ -599,7 +599,7 @@
+     };
+ 
+     unsafe {
+-        let mut desc: Vec<u16> = "Airhand remote desktop host: lets this computer be controlled remotely, including the sign-in screen and UAC prompts."
++        let mut desc: Vec<u16> = "PlicoAirhand remote desktop host: lets this computer be controlled remotely, including the sign-in screen and UAC prompts."
+             .encode_utf16()
+             .chain([0])
+             .collect();
+@@ -649,7 +649,7 @@
+         }
+     }
+     info!(
+-        "the Airhand service is installed ({}, autostart {})",
++        "the PlicoAirhand service is installed ({}, autostart {})",
+         exe.display(),
+         if autostart { "on" } else { "off" }
+     );
+@@ -691,7 +691,7 @@
+                 Err(e) if e.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() => {}
+                 r => r.context("DeleteService")?,
+             }
+-            info!("the Airhand service is removed");
++            info!("the PlicoAirhand service is removed");
+         }
+         set_run_key(false)?;
+         // 被控端停下来了：它没来得及恢复的（虚拟显示器启用着、防窥撤下了本机的显示器）这里恢复，之后没人再管了
+@@ -735,7 +735,7 @@
+     let raw = event.0 as usize;
+     std::thread::spawn(move || {
+         if unsafe { WaitForSingleObject(HANDLE(raw as _), INFINITE) } == WAIT_OBJECT_0 {
+-            info!("the installer asked Airhand to quit");
++            info!("the installer asked PlicoAirhand to quit");
+             on_quit();
+         }
+     });
+@@ -775,7 +775,7 @@
+             return;
+         }
+         if Instant::now() >= deadline {
+-            warn!("{n} other Airhand process(es) are still running");
++            warn!("{n} other PlicoAirhand process(es) are still running");
+             return;
+         }
+         std::thread::sleep(Duration::from_millis(200));
+@@ -839,11 +839,11 @@
+ pub fn show_not_installed() {
+     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+     let text = HSTRING::from(tr!(
+-        "Airhand 需要安装后才能使用：请运行 Airhand 安装程序。\n\n为所有用户安装时，Airhand 作为系统服务运行，锁屏、登录界面和 UAC 确认框也能被远程控制（需要管理员权限）。没有管理员权限也可以仅为自己安装，只是这些不能控制。",
+-        "Airhand needs to be installed: please run the Airhand installer.\n\nInstalled for all users, Airhand runs as a system service, so the lock screen, the sign-in screen and UAC prompts can be controlled remotely too (needs administrator rights). Without administrator rights you can install it just for yourself, only those can't be controlled."
++        "PlicoAirhand 需要安装后才能使用：请运行 PlicoAirhand 安装程序。\n\n为所有用户安装时，PlicoAirhand 作为系统服务运行，锁屏、登录界面和 UAC 确认框也能被远程控制（需要管理员权限）。没有管理员权限也可以仅为自己安装，只是这些不能控制。",
++        "PlicoAirhand needs to be installed: please run the PlicoAirhand installer.\n\nInstalled for all users, PlicoAirhand runs as a system service, so the lock screen, the sign-in screen and UAC prompts can be controlled remotely too (needs administrator rights). Without administrator rights you can install it just for yourself, only those can't be controlled."
+     ));
+     unsafe {
+-        MessageBoxW(None, &text, w!("Airhand"), MB_OK | MB_ICONINFORMATION);
++        MessageBoxW(None, &text, w!("PlicoAirhand"), MB_OK | MB_ICONINFORMATION);
+     }
+ }
+ 
+--- a/client/src-tauri/src/winsvc/user.rs
++++ b/client/src-tauri/src/winsvc/user.rs
+@@ -27,7 +27,7 @@
+ /// 记下安装位置的注册表项（`HKCU` 下）和值。安装包（`windows/hooks.nsh`）也用到它们。
+ /// 注册表的键名不分大小写：这个键也是 Tauri 安装包的 `Software\airhand`（它在里面记安装位置和语言），
+ /// 所以只增删自己的值，不动整个键
+-const KEY: &str = r"Software\Airhand";
++const KEY: &str = r"Software\PlicoAirhand";
+ const VALUE: &str = "UserInstall";
+ 
+ /// 这个 airhand.exe 是不是仅为当前用户安装好的（安装包运行 `--install-user` 时记下了它的位置）。
+@@ -75,7 +75,7 @@
+         warn!("can't apply the autostart setting: {e:#}");
+     }
+     info!(
+-        "Airhand is installed for this user ({}, autostart {})",
++        "PlicoAirhand is installed for this user ({}, autostart {})",
+         exe.display(),
+         if autostart { "on" } else { "off" }
+     );
+@@ -156,10 +156,10 @@
+         warn!("can't turn off autostart: {e:#}");
+     }
+     let text = HSTRING::from(tr!(
+-        "这台电脑已经为所有用户安装了 Airhand（作为系统服务运行）。仅为你安装的这一份不再运行，以免两个被控端同时运行，登录时也不再自动启动。\n\n要现在卸载仅为你安装的这一份吗？",
+-        "Airhand is also installed for all users on this computer (as a system service). The copy installed just for you no longer runs, so that two hosts don't run at the same time, and no longer starts when you sign in.\n\nUninstall the copy installed just for you now?"
++        "这台电脑已经为所有用户安装了 PlicoAirhand（作为系统服务运行）。仅为你安装的这一份不再运行，以免两个被控端同时运行，登录时也不再自动启动。\n\n要现在卸载仅为你安装的这一份吗？",
++        "PlicoAirhand is also installed for all users on this computer (as a system service). The copy installed just for you no longer runs, so that two hosts don't run at the same time, and no longer starts when you sign in.\n\nUninstall the copy installed just for you now?"
+     ));
+-    let answer = unsafe { MessageBoxW(None, &text, w!("Airhand"), MB_YESNO | MB_ICONINFORMATION) };
++    let answer = unsafe { MessageBoxW(None, &text, w!("PlicoAirhand"), MB_YESNO | MB_ICONINFORMATION) };
+     if answer != IDYES {
+         return;
+     }
+--- a/client/src-tauri/src/winsvc/agent.rs
++++ b/client/src-tauri/src/winsvc/agent.rs
+@@ -36,10 +36,10 @@
+ 
+     // 同一时刻只能有一个被控端（服务保证这一点；这里防止手动运行的 --agent 和服务里的同时注册）
+     let _single = unsafe {
+-        match CreateMutexW(None, true, w!("Global\\Airhand.Host")) {
++        match CreateMutexW(None, true, w!("Global\\PlicoAirhand.Host")) {
+             Ok(h) if GetLastError() != ERROR_ALREADY_EXISTS => h,
+             _ => {
+-                warn!("another Airhand host is already running");
++                warn!("another PlicoAirhand host is already running");
+                 return 1;
+             }
+         }
+--- a/client/src-tauri/src/winsvc/ipc.rs
++++ b/client/src-tauri/src/winsvc/ipc.rs
+@@ -60,7 +60,7 @@
+ }
+ 
+ fn pipe_name(session: u32) -> String {
+-    format!(r"\\.\pipe\airhand-host-{session}")
++    format!(r"\\.\pipe\plico-airhand-host-{session}")
+ }
+ 
+ /// 被控端 → 托盘
+@@ -255,7 +255,7 @@
+             listener.first = Some(
+                 tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                     .await
+-                    .context("no Airhand tray in this session")?,
++                    .context("no PlicoAirhand tray in this session")?,
+             );
+         }
+         Ok(listener)
+@@ -282,7 +282,7 @@
+             if is_tray(&client) {
+                 return client;
+             }
+-            warn!("rejected a pipe client that isn't this session's Airhand tray");
++            warn!("rejected a pipe client that isn't this session's PlicoAirhand tray");
+         }
+     }
+ 
+@@ -672,7 +672,7 @@
+             && matches!(state, super::State::Missing | super::State::Stopped)
+             && !super::QUITTING.load(std::sync::atomic::Ordering::Acquire)
+         {
+-            info!(?state, "the Airhand service stopped");
++            info!(?state, "the PlicoAirhand service stopped");
+             on_stopped();
+             return;
+         }
+@@ -750,7 +750,7 @@
+         unsafe {
+             let _ = CloseHandle(handle);
+         }
+-        warn!("{name} isn't served by Airhand, ignoring it");
++        warn!("{name} isn't served by PlicoAirhand, ignoring it");
+         return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+     }
+     unsafe { NamedPipeClient::from_raw_handle(handle.0) }
+@@ -830,7 +830,7 @@
+     use crate::status;
+ 
+     fn pipe() -> String {
+-        format!(r"\\.\pipe\airhand-test-{:016x}", rand::random::<u64>())
++        format!(r"\\.\pipe\plico-airhand-test-{:016x}", rand::random::<u64>())
+     }
+ 
+     fn test_agent(hub: &StatusHub, autostart: bool) -> Agent {
+--- a/client/src-tauri/src/winsvc/clip.rs
++++ b/client/src-tauri/src/winsvc/clip.rs
+@@ -45,7 +45,7 @@
+ const KEEP_OFFERS: usize = 4;
+ 
+ fn pipe_name(session: u32) -> String {
+-    format!(r"\\.\pipe\airhand-clip-{session}")
++    format!(r"\\.\pipe\plico-airhand-clip-{session}")
+ }
+ 
+ /// 管道上的消息（见模块说明）
+--- a/client/src-tauri/src/lib.rs
++++ b/client/src-tauri/src/lib.rs
+@@ -92,7 +92,20 @@
+         }
+         #[cfg(windows)]
+         {
+-            return crate::winsvc::cli();
++            use crate::winsvc;
++            if let Some(code) = winsvc::cli() {
++                return Some(code);
++            }
++            if winsvc::user::installed_here() {
++                if winsvc::service_present() {
++                    winsvc::user::step_aside();
++                    return Some(0);
++                }
++                if let Err(error) = winsvc::user::apply_autostart(crate::config::settings().autostart) {
++                    tracing::warn!("can't apply login startup: {error:#}");
++                }
++                winsvc::watch_quit(|| std::process::exit(0));
++            }
+         }
+         #[allow(unreachable_code)]
+         None
+@@ -390,6 +403,18 @@
+ 
+     /// Current per-user startup registration for native frontends.
+     pub fn startup_status() -> StartupStatus {
++        #[cfg(windows)]
++        if crate::winsvc::user::installed_here() {
++            use winreg::{RegKey, enums::HKEY_CURRENT_USER};
++            let run = RegKey::predef(HKEY_CURRENT_USER)
++                .open_subkey(crate::winsvc::RUN_KEY)
++                .and_then(|key| key.get_value::<String, _>(crate::winsvc::SERVICE_NAME));
++            return match run {
++                Ok(_) => StartupStatus::On,
++                Err(e) if e.kind() == std::io::ErrorKind::NotFound => StartupStatus::Off,
++                Err(_) => StartupStatus::Unavailable,
++            };
++        }
+         #[cfg(target_os = "macos")]
+         {
+             return match crate::login_item::state() {
+@@ -417,7 +442,14 @@
+     /// Change per-user startup registration. macOS may wait for an XPC reply,
+     /// so callers should run this outside the UI thread.
+     pub fn set_startup(on: bool) -> Result<StartupStatus, String> {
+-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
++        #[cfg(windows)]
++        if crate::winsvc::user::installed_here() {
++            crate::config::save_autostart(on)
++                .and_then(|()| crate::winsvc::user::choose_autostart(on))
++                .map_err(|e| format!("{e:#}"))?;
++            return Ok(if on { StartupStatus::On } else { StartupStatus::Off });
++        }
++        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+         let _ = on;
+         #[cfg(target_os = "macos")]
+         {

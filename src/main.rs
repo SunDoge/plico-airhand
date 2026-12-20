@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use plico::{SvgAsset, Track};
 use plico_desktop::{EffectPayload, EffectQueue};
 #[derive(Debug, PartialEq)]
@@ -47,6 +49,14 @@ use remote::{
     problem_waits_for_server,
 };
 
+const APP_NAME: &str = if cfg!(windows) {
+    "PlicoAirhand"
+} else {
+    "Airhand"
+};
+#[cfg(windows)]
+static LOGO: SvgAsset = plico::svg_asset!("../assets/plico-airhand.svg");
+#[cfg(not(windows))]
 static LOGO: SvgAsset = plico::svg_asset!("../assets/icon.svg");
 
 // Airhand client/src/components/Icons.tsx at 5bbca7b. See assets/airhand-icons.LICENSE.
@@ -3529,7 +3539,7 @@ fn title_bar(cx: &mut Ui, app: &mut Application) {
             .show_children(cx, |cx| {
                 row().align(Align::Center).gap(7.).show(cx, |cx| {
                     svg(&LOGO).size(16., 16.).show(cx);
-                    text(if has_sessions { tr!(lang, "主页", "Home") } else { "Airhand" }).font_size(12.).weight(650).show(cx);
+                    text(if has_sessions { tr!(lang, "主页", "Home") } else { APP_NAME }).font_size(12.).weight(650).show(cx);
                 });
             }).response.clicked() {
             app.close_grid();
@@ -3675,7 +3685,7 @@ fn app_menu_panel(cx: &mut Ui, app: &mut Application) {
         row().align(Align::Center).gap(11.).show(cx, |cx| {
             svg(&LOGO).size(34., 34.).show(cx);
             column().width(0.).grow(1.).gap(2.).show(cx, |cx| {
-                text("Airhand").font_size(15.).weight(730).show(cx);
+                text(APP_NAME).font_size(15.).weight(730).show(cx);
                 column().width_percent(100.).show(cx, |cx| text(tr!(lang,
                     format!("版本 {}", if app.details.version.is_empty() { "—" } else { app.details.version.as_str() }),
                     format!("Version {}", if app.details.version.is_empty() { "—" } else { app.details.version.as_str() })
@@ -3951,7 +3961,7 @@ fn settings_view(cx: &mut Ui, app: &mut Application) {
         column().width_full().gap(16.).show(cx, |cx| {
             column().gap(5.).show(cx, |cx| {
                 text(tr!(lang, "设置与关于", "Settings & About")).font_size(24.).weight(730).show(cx);
-                text(tr!(lang, "与 Airhand Tauri 版共用连接配置、控制码和“我的设备”", "Uses the same connection settings, control code and My devices as Airhand Tauri")).font_size(12.).color(Color::Muted).show(cx);
+                text(if cfg!(windows) { tr!(lang, "PlicoAirhand 使用独立的配置、控制码和设备列表", "PlicoAirhand has separate settings, control codes and devices") } else { tr!(lang, "与 Airhand Tauri 版共用连接配置、控制码和“我的设备”", "Uses the same connection settings, control code and My devices as Airhand Tauri") }).font_size(12.).color(Color::Muted).show(cx);
             });
 
             appearance_settings_card(cx, app);
@@ -4185,7 +4195,7 @@ fn startup_settings_row(cx: &mut Ui, app: &mut Application) {
             tr!(lang, "已开启", "On"),
             Color::Success,
             if service_mode {
-                tr!(lang, "Windows 启动时自动运行 Airhand 系统服务，登录前也可等待远程连接。", "The Airhand system service starts with Windows and can wait for remote connections before sign-in.")
+                tr!(lang, "Windows 启动时自动运行 PlicoAirhand 系统服务，登录前也可等待远程连接。", "The PlicoAirhand system service starts with Windows and can wait for remote connections before sign-in.")
             } else {
                 tr!(lang, "登录桌面后自动启动 Airhand，并在后台等待远程连接。", "Airhand opens after desktop sign-in and waits for remote connections in the background.")
             },
@@ -7188,6 +7198,17 @@ impl TreeView for Application {
     }
 }
 
+#[cfg(windows)]
+fn tray_image() -> TrayImage {
+    TrayImage {
+        rgba: include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba")).to_vec(),
+        width: 32,
+        height: 32,
+        macos_template: false,
+    }
+}
+
+#[cfg(not(windows))]
 fn tray_image() -> TrayImage {
     const SIZE: u32 = 32;
     let mut rgba = vec![0; (SIZE * SIZE * 4) as usize];
@@ -7244,6 +7265,7 @@ fn tray_image() -> TrayImage {
     }
 }
 
+#[cfg(not(windows))]
 fn point_in_polygon(x: f32, y: f32, polygon: &[(f32, f32)]) -> bool {
     let mut inside = false;
     let mut previous = polygon.len() - 1;
@@ -7350,7 +7372,7 @@ fn desktop_options(lang: Lang) -> DesktopOptions {
     }
     DesktopOptions {
         app_id: "app.airhand.plico".into(),
-        title: "Airhand".into(),
+        title: APP_NAME.into(),
         window: plico_desktop::initial_window_resource_key(0),
         image: tray_image(),
         menu,
@@ -7453,7 +7475,7 @@ impl TreeView for GridPreview {
                     .border(1., Color::Border)
                     .show(cx, |cx| {
                         svg(&LOGO).size(28., 28.).show(cx);
-                        text("Airhand").font_size(17.).weight(700).show(cx);
+                        text(APP_NAME).font_size(17.).weight(700).show(cx);
                         text("／").font_size(13.).color(Color::Muted).show(cx);
                         text("设备总览").font_size(13.).weight(600).show(cx);
                     });
@@ -7968,13 +7990,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         activation_wake,
     );
     apply_initial_activation(&mut application, &activation);
+    let window = plico_desktop::WindowOptions::new()
+        .title(APP_NAME)
+        .initial_inner_size(980, 720)
+        .min_inner_size(720, 560);
+    #[cfg(windows)]
+    let window = window.icon(plico_desktop::WindowIcon::Rgba {
+        size: 32,
+        pixels: tray_image().rgba,
+    });
     plico_desktop::run_windows(
         vec![(
             Box::new(CloseAwareSurfaceSource::new(application, surface)),
-            plico_desktop::WindowOptions::new()
-                .title("Airhand")
-                .initial_inner_size(980, 720)
-                .min_inner_size(720, 560),
+            window,
         )],
         plico_desktop::EventLoopOptions {
             extensions: vec![Box::new(desktop_extension), Box::new(cursor_extension)],

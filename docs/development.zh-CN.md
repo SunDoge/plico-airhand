@@ -33,7 +33,7 @@ anvix run --debug :plico-airhand -- --background
 anvix build --release :plico-airhand
 ```
 
-`BUILD.ts` 通过 `cargoWorkspace` 统一启用 `--locked` 和 `externalSources`。Anvix 按 `WORKSPACE.ts` 中固定的 v0.5.4 提交（`737a54ed`）从 [官方 Airhand](https://github.com/sqlpxc/airhand) 拉取源码，应用 `patches/airhand-native-frontend.patch`，再把源码准备到 `.anvix/external/by-name/airhand`。无需单独拉取依赖或维护 fork。
+`BUILD.ts` 通过 `cargoWorkspace` 统一启用 `--locked` 和 `externalSources`。Anvix 按 `WORKSPACE.ts` 中固定的 v0.5.4 提交（`737a54ed`）从 [官方 Airhand](https://github.com/sqlpxc/airhand) 拉取源码，应用 `patches/airhand-native-frontend.patch` 和 `patches/airhand-windows-identity.patch`，再把源码准备到 `.anvix/external/by-name/airhand`。无需单独拉取依赖或维护 fork。
 
 单独使用 Cargo 或 rust-analyzer 前，可执行 `anvix fetch airhand` 准备路径依赖。切换分支或修改补丁后重新执行该命令，或直接用 Anvix 构建。请在 `patches/` 中维护改动。
 
@@ -117,8 +117,15 @@ Anvix 从 Cargo.toml 读取版本，将产物和 SHA-256 校验文件导出到 `
 | 平台 | 架构 | 产物与要求 |
 | --- | --- | --- |
 | Linux | x86_64、aarch64 | .deb 和 AppImage 共用系统 GStreamer，AppImage 用户需自行安装依赖 |
-| Windows | x86_64 MSVC | NSIS 安装包和 ZIP 均内置 GStreamer，需要 VC++ 运行库。安装包管理 SYSTEM 服务，ZIP 不安装服务 |
+| Windows | x86_64 MSVC | NSIS 安装包和 ZIP 均内置 GStreamer，需要 VC++ 运行库。安装包可选安装范围，ZIP 不安装服务 |
 | macOS | Apple Silicon、Intel | 每种架构一个 DMG，应用内置 GStreamer。使用 macOS SDK 和 hdiutil，保留上游隐私说明和权限，应用仅做 ad-hoc 签名 |
+
+Windows 首次安装时可选择安装范围，主程序均为 `PlicoAirhand.exe`。
+
+- **仅为我安装**（默认）使用 `%LOCALAPPDATA%\Programs\PlicoAirhand`，无需管理员权限。登录后可远程访问，无法操作锁屏、登录界面、UAC 弹窗或管理员窗口。
+- **为所有用户安装**使用 `%ProgramFiles%\PlicoAirhand`，需要管理员授权并注册 `PlicoAirhand` 系统服务，支持登录前远程访问。
+
+升级沿用已有安装范围。切换范围前请备份安装目录中的 `config.toml`，卸载后再安装。旧版与原版 Airhand 共用目录，新安装包不会接管旧服务或迁移旧目录的 `config.toml`。旧服务可能仍在运行。
 
 在 GitHub Actions 的 Release 工作流中手动运行，保持 `release` 关闭即可测试全部平台，只上传 Actions artifacts。macOS 两种架构都在 Apple Silicon runner 上编译。Windows 未签名，macOS 未做 Developer ID 签名和公证。
 

@@ -14,7 +14,7 @@ const source = external("airhand");
 const client = (path: string) => source.path("client/src-tauri/" + path);
 const formats = {
   linux: { ext: "deb", inputs: ["packaging/linux.desktop", client("icons/128x128.png")] },
-  windows: { ext: "exe", inputs: ["packaging/windows/Airhand.nsi", client("icons/icon.ico")] },
+  windows: { ext: "exe", inputs: ["packaging/windows/Airhand.nsi", "assets/plico-airhand.ico"] },
   macos: { ext: "dmg", inputs: [client("Info.plist"), client("icons/icon.icns"), client("Entitlements.plist")] },
 };
 const format = formats[platform.os as keyof typeof formats];

@@ -101,12 +101,12 @@ def portable(
     import zipfile
 
     bundle(sdk_root(), root, False, lgpl, notice)
-    shutil.copy(binary, root / "Airhand.exe")
+    shutil.copy(binary, root / "PlicoAirhand.exe")
     shutil.copy(license_file, root / "Airhand-LICENSE")
     shutil.copy(readme, root / "README.md")
     shutil.copy(icons, root / "airhand-icons.LICENSE")
     if sys.platform == "win32":
-        run(root / "Airhand.exe", "--check-video")
+        run(root / "PlicoAirhand.exe", "--check-video")
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for file in sorted(root.rglob("*")):
             if file.is_file():
