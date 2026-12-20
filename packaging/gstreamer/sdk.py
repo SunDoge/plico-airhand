@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,10 +37,12 @@ def prepare():
     for label in ("//:gst-runtime", "//:gst-devel"):
         package = files[label]
         if windows:
-            # Administrative extraction also includes optional codec plugins.
-            subprocess.check_call(
-                ["msiexec.exe", "/a", package, "/qn", f"TARGETDIR={dest}"]
-            )
+            # msiexec rejects the extended-length cache paths returned by Anvix.
+            with tempfile.TemporaryDirectory() as staging:
+                local = shutil.copyfile(package, Path(staging) / Path(package).name)
+                subprocess.check_call(
+                    ["msiexec.exe", "/a", str(local), "/qn", f"TARGETDIR={dest}"]
+                )
         else:
             subprocess.check_call(
                 ["sudo", "installer", "-pkg", package, "-target", "/"]

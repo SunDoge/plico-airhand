@@ -88,7 +88,11 @@ jobs:
           fi
           if [[ "$sha" != "$GITHUB_SHA" && "$sha" != "$parent" ]]; then
             [[ "$CREATED" != true ]] || { echo "::error::Unexpected tag target $sha"; exit 1; }
-            exit 0
+            # Retry an existing draft after packaging-only fixes on main.
+            git merge-base --is-ancestor "$sha" "$GITHUB_SHA" || exit 0
+            git diff --quiet "$sha" "$GITHUB_SHA" -- . \
+              ':(exclude).github/workflows/release.yml' \
+              ':(exclude)packaging/installer.py' ':(exclude)packaging/gstreamer/sdk.py' || exit 0
           fi
           draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
           if [[ "$draft" == true ]]; then
@@ -151,7 +155,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.release.outputs.commit || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+      - name: Use the current packaging scripts with the tagged application
+        if: needs.release.outputs.commit != '' && runner.os != 'Linux'
+        shell: bash
+        run: git restore --source="$GITHUB_SHA" -- packaging/installer.py packaging/gstreamer/sdk.py
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
         with:
           target: ${{ matrix.target }}

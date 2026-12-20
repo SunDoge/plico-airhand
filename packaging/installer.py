@@ -43,6 +43,9 @@ def bundle(sdk, dest, mac, license_text, notice):
         if mac:
             imports = subprocess.check_output(["otool", "-L", path], text=True)
             for line in imports.splitlines():
+                # otool prints an absolute filename header for each architecture.
+                if line.endswith(":"):
+                    continue
                 dep = line.strip().split(" (compatibility")[0]
                 if dep.startswith("@rpath/") and Path(dep).name != path.name:
                     pending.append(libs[Path(dep).name.lower()])
