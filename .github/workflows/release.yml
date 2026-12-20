@@ -205,7 +205,9 @@ jobs:
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
             libxdo-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxfixes-dev libasound2-dev \
             libpulse-dev libpipewire-0.3-dev libudev-dev libclang-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev squashfs-tools \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+            gstreamer1.0-pipewire gstreamer1.0-libav
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -245,10 +247,21 @@ jobs:
         run: |
           mise install
           packages=(:installer)
-          if [[ "$TARGET" != *-apple-darwin ]]; then
+          if [[ "$TARGET" == *-linux-gnu ]]; then
+            packages+=(:appimage)
+          elif [[ "$TARGET" == *-windows-msvc ]]; then
             packages+=(:portable)
           fi
           mise exec -- anvix package --target "$TARGET" "${packages[@]}"
+      - name: Check Linux packages without FUSE
+        if: runner.os == 'Linux'
+        run: |
+          dpkg-deb --info dist/*.deb
+          chmod +x dist/*.AppImage
+          dist/*.AppImage --appimage-extract > /dev/null
+          test ! -d squashfs-root/usr/lib
+          test ! -d squashfs-root/usr/libexec
+          squashfs-root/AppRun --check-video
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: airhand-${{ matrix.target }}
@@ -257,53 +270,8 @@ jobs:
           compression-level: 0
           overwrite: true
 
-  package-gstreamer:
-    needs: release
-    if: >-
-      !cancelled() && (needs.release.outputs.commit != '' ||
-      (github.event_name == 'workflow_dispatch' && !inputs.release &&
-      !startsWith(github.ref, 'refs/heads/ci/macos/') &&
-      !startsWith(github.ref, 'refs/tags/macos-v')))
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
-    # Match the SDK ABI and system SONAMEs in packaging/gstreamer/debian13-amd64.toml.
-    container: rust:1-trixie
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ needs.release.outputs.commit || github.sha }}
-          persist-credentials: false
-      - name: Install Debian build and runtime dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config nasm dpkg-dev libssl-dev \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            libxdo-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxfixes-dev \
-            libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libclang-dev \
-            libaom3 libavfilter10 libgudev-1.0-0 libva-drm2 liborc-0.4-dev libegl1 libgl1 libgbm1 \
-            libwayland-egl1 libwayland-cursor0 libx11-xcb-dev libwayland-dev xz-utils bzip2 zstd unzip
-      - *mise
-      - *deps
-      - name: Package the Debian runtime and corresponding sources with Anvix
-        run: |
-          mise exec -- anvix package :gst-portable :gst-sources
-          bash packaging/gstreamer/verify.sh dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: airhand-debian13-amd64-gst
-          path: dist/plico-airhand-*-debian13-amd64-gst*
-          if-no-files-found: error
-          compression-level: 0
-          overwrite: true
-
   publish:
-    needs: [release, package, package-gstreamer]
+    needs: [release, package]
     if: needs.release.outputs.commit != ''
     runs-on: ubuntu-24.04
     permissions:
@@ -323,10 +291,9 @@ jobs:
         shell: bash
         run: |
           files=(
-            "plico-airhand-${TAG#v}-linux-"{x86_64,aarch64}.{deb,tar.gz}
+            "plico-airhand-${TAG#v}-linux-"{x86_64,aarch64}.{deb,AppImage}
             "plico-airhand-${TAG#v}-macos-"{x86_64,aarch64}.dmg
             "plico-airhand-${TAG#v}-windows-x86_64".{exe,zip}
-            "plico-airhand-${TAG#v}-debian13-amd64-gst"{,-sources}.tar.gz
           )
           for file in "${files[@]}"; do
             test -s "$file"
