@@ -238,6 +238,19 @@ impl ShaderRenderer {
         }
     }
 
+    /// Release frame-sized allocations without recompiling shader pipelines
+    /// on the next interaction. The remaining pipeline LRUs are bounded.
+    pub(crate) fn trim_frame_resources(&mut self) {
+        self.targets = Default::default();
+        self.direct_uniforms = Vec::new();
+        self.direct_uniform_pages = Vec::new();
+        self.effect_uniform_binds = Vec::new();
+        self.effect_uniform_pages = Vec::new();
+        self.offscreen_outputs_pending = false;
+        self.direct_used = 0;
+        self.effect_uniform_used = 0;
+    }
+
     /// Live output targets, output pixel payload and cached pipelines.
     pub fn resource_stats(&self) -> (usize, u64, usize) {
         let mut count = 0;

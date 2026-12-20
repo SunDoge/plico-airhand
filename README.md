@@ -10,7 +10,7 @@
 - Host：复用 Airhand 的原生平台采集、硬件编码和 OpenH264 回退、音频链路及键鼠注入
 - 直接复用 `airhand-link` 的 QUIC 信令、配对与端到端加密会话
 - 远程终端：输入控制码后选择「终端」，或点击「我的设备」卡片上的终端图标。连接通过 Airhand 的配对和端到端认证建立。支持 ANSI 输出、交互输入、滚动、复制粘贴、尺寸同步和短线重连。关闭终端标签会结束远端 shell。被控端可在共享 Airhand 配置中设置 `remote_terminal = false` 禁用终端。
-- Controller：接收 Airhand 原生媒体包并显示真实远程桌面；Linux 默认走 GStreamer 逐包解码，H.264 保留 OpenH264 兜底。H.264/H.265 的 libmpv 外部纹理路径可通过实验性的 `gpu-video` feature 开启。Windows 对 H.265/AV1 使用系统 Media Foundation 硬件 MFT；macOS 对 H.265/AV1 使用硬件 VideoToolbox。只有系统明确支持且能建立对应解码路径的格式才参与能力协商
+- Controller：Linux、Windows 和 macOS 共用 GStreamer 解码管线。Linux 的实验性 `gpu-video` 功能仍可使用 libmpv 外部纹理。
 - 远程画面等比缩放、实时分辨率 / FPS / 码率 / RTT / 直连状态，并显示实际编码器名称及软件/硬件编码类型；连接状态可打开与 Tauri 版同等信息的说明，解释直连/中转路径、自动选路和端到端加密安全码的核验方法；窄窗口优先保留会话标签和操控按钮；画质、快捷键、显示器、会话切换、连接安全和中转详情面板均可按 `Esc` 关闭，关闭按键不会误发给远端
 - 鼠标移动与按键、滚轮、W3C 物理键码回传；高精度触控板的小数滚动量会像 Tauri 版一样累计后发送，慢速双指滚动不再被逐帧取整丢失；Plico Shell 的逻辑后退/前进事件会还原为远端鼠标侧键，不再被空物理键码过滤
 - 6 位控制码、首次连接配对码，以及与 Tauri 版一致的省流、均衡、流畅、高清、原画五档预设；空闲连接页会直接说明怎样从远端 Windows 托盘或 macOS 菜单栏找到控制码，需要配对时显示明确字段名和取码位置，中转异常时说明正在自动重试、无需反复点击连接；手动输入控制码始终使用表单选择的画质（已保存设备仍恢复自己的声音、剪贴板等开关），只有点击“我的设备”连接时才用该设备保存的画质覆盖草稿
@@ -57,7 +57,19 @@ Windows 发布机按下文安装 mise、Anvix 和构建依赖后，再安装 Pyt
 脚本会构建 MSVC release 可执行文件，输出安装包和 ZIP 到 `dist\windows`。安装器原地升级前会停止服务并等待旧进程退出，安装后注册 SYSTEM 服务；卸载时移除服务、开机启动项、配置文件和开始菜单入口。
 - plico 确定性离屏预览，便于无桌面环境下做视觉回归
 
-控制端尊重用户保存的编码选择；只有本机无法解码或对方无法编码时，才按 AV1、H.265、H.264 的能力顺序回退。Linux 将每个视频访问单元通过 `appsrc` 送入 GStreamer，并从 `appsink` 读取 RGBA。AV1 和 HEVC 优先尝试 VA-API 或 NVDEC，H.264 优先使用低延迟的 GStreamer libav 解码器。硬件插件失败时先尝试 GStreamer 软件解码，必要时协商回退到 H.264，由 OpenH264 兜底。当前 RGBA 路径需要上传到 wgpu。Windows 会枚举并实际配置 `MFT_ENUM_FLAG_HARDWARE` 解码器，以异步 NeedInput/HaveOutput 事件驱动 H.265/AV1 解码，把系统内存 NV12 转成渲染器使用的 RGBA；缺少系统编解码扩展、硬件 MFT 无法激活或类型协商失败时不会对远端声明该格式。macOS 先用 `VTIsHardwareDecodeSupported` 判断 HEVC/AV1 硬解能力：HEVC 收到 VPS/SPS/PPS 后把 Annex-B NAL 转成 CoreMedia 样本；AV1 从 low-overhead temporal unit 解析 Sequence Header、生成 AOM `av1C` 配置记录并把完整 OBU 样本交给 VideoToolbox。两者均使用硬件专用会话并输出 RGBA，不支持的机器不会声明相应格式。Windows 与 macOS 路径仍需对应真机码流烟测。本地“适应/100%”不会改写用户保存的画质：适应模式只对本次会话临时采用更严格的显示区域上限，100% 模式解除该临时上限。
+在远程桌面的「画质设置 → 编码」中选择 **AV1 4:4:4** 可启用真彩模式。两端均支持时按钮才可用。GStreamer 通过 dav1d 或 aom 软件解码 AV1 High，强制保留 8 位 Y444，再转为 RGBA。插件不可用时由内置 libaom 兜底。该模式仅在手动选择或恢复已保存的选择时启用。
+
+控制端优先使用已保存的编码，自动选择顺序是 AV1、H.265、H.264。各平台都通过 `appsrc → parser → decoder → videoconvert → appsink` 接收逐包码流，再将 RGBA 上传到 wgpu。
+
+| 控制端 | H.264 / H.265 硬解 | AV1 硬解 |
+| --- | --- | --- |
+| Linux | VA-API、NVDEC | VA-API、NVDEC |
+| Windows | D3D11、D3D12 | D3D11、D3D12 |
+| macOS | VideoToolbox（`vtdec_hw`） | 1.26.10 的 applemedia 未提供 AV1，使用 dav1d |
+
+实际路径取决于插件和设备。硬件解码失败或超时后切换 GStreamer 软件解码，关键帧会立即重试，差分帧会等待下一关键帧。H.264 还有 OpenH264 兜底。设置 `PLICO_VIDEO_DEBUG=1` 查看首帧实际使用的插件。
+
+本地“适应/100%”不会改写用户保存的画质：适应模式只对本次会话临时采用更严格的显示区域上限，100% 模式解除该临时上限。
 
 麦克风功能与 Tauri 版使用同一协议。控制端会根据远端报告的虚拟麦克风能力显示开关和驱动状态。
 
@@ -67,22 +79,29 @@ Plico 的窗口句柄扩展现已用于隐藏系统光标，远端光标由渲�
 
 ## 运行
 
+Windows 和 macOS 开发机需要 GStreamer 1.22 以上的运行包和开发包。打包使用 `mise exec -- anvix build :gst-runtime :gst-devel` 输出的 1.26.10 官方安装包。安装后将 `GSTREAMER_ROOT` 指向 SDK 根目录（macOS 为 `/Library/Frameworks/GStreamer.framework/Versions/1.0`，Windows 选择 MSVC x86_64），将其 `bin` 加入 PATH，`lib/pkgconfig` 加入 PKG_CONFIG_PATH。Windows 打包还需要 `python -m pip install pefile==2024.8.26`。CI 自动准备这些依赖。
+
 安装 Git、Rust 和 [mise](https://mise.jdx.dev/) 后，在仓库根目录执行：
 
 ```bash
 mise trust
-mise install github:SunDoge/anvix
+mise install
 mise exec -- anvix run --debug :plico-airhand
 ```
 
-首次构建会下载 Plico `v0.10.0`（锁定提交 `a5e49af4`）的源码与 Rust 依赖。项目保留两个本地补丁，`vendor/plico-wgpu` 在创建 GLES 实例时传入窗口显示句柄，`vendor/plico-video` 在本地精简的 mpv 后端上增加有界实时码流输入。
+首次构建会下载 Plico `v0.10.1`（锁定提交 `6fc5785f`）的源码与 Rust 依赖。项目保留两个本地补丁，`vendor/plico-wgpu` 在创建 GLES 实例时传入窗口显示句柄，`vendor/plico-video` 作为可选的 `plico-live-mpv` 提供 Linux mpv 实时码流输入。
+
+默认解码路径直接使用上游 `plico-video` 的 `LiveFrameQueue` 按音画同步时钟安排显示，最多等待四帧。队列满时保留最早要显示的一帧和最新画面。显示线程唤醒较晚时只展示已经到期的最新帧，继续保留未来帧。该队列只接收解码后的图像，压缩码流和关键帧恢复仍由 Airhand 会话处理。
 
 ### 打包与发布
 
-本地 mise 跟随 Anvix 最新版，发布工作流固定使用 0.3.1。打包需要 Python 3.11+。在仓库根目录执行以下命令，Windows 可用上面的 PowerShell 入口。
+本地与 CI 统一通过 `mise.toml` 固定 Anvix 0.4.0。打包需要 Python 3.11+。在仓库根目录执行以下命令，Windows 可用上面的 PowerShell 入口。
 
 ```bash
-mise exec -- anvix package
+# Linux 和 Windows
+mise exec -- anvix package :installer :portable
+# macOS
+mise exec -- anvix package :installer
 ```
 
 Anvix 从 Cargo.toml 读取版本，将产物和 SHA-256 校验文件导出到 `dist/`。只要安装包可用 `anvix package :installer`，Linux 或 Windows 便携包可用 `anvix package :portable`。推送 `ci/macos/*` 分支可单独测试两种 macOS 架构。推送与 Cargo 版本对应的 `macos-vX.Y.Z` 标签会构建并发布两份内含 Airhand.app 的 DMG 和 SHA256SUMS。
@@ -90,12 +109,31 @@ Anvix 从 Cargo.toml 读取版本，将产物和 SHA-256 校验文件导出到 `
 | 平台 | 架构 | 产物与要求 |
 | --- | --- | --- |
 | Ubuntu 24.04 | x86_64、aarch64 | deb、tar.gz。打包需要 dpkg-dev，deb 自动推导动态库依赖，tar.gz 仍需系统 GStreamer 和解码插件 |
-| Windows | x86_64 MSVC | NSIS 安装包、ZIP。安装包管理 SYSTEM 服务，ZIP 不安装服务 |
-| macOS | Apple Silicon、Intel | 每种架构一个 DMG。使用 macOS SDK 和 hdiutil，保留上游隐私说明和权限，应用仅做 ad-hoc 签名 |
+| Debian 13 | x86_64 | 内含 GStreamer 的 tar.gz 和对应的第三方源码包，仍需下文列出的系统运行库 |
+| Windows | x86_64 MSVC | NSIS 安装包和 ZIP 均内置 GStreamer，需要 VC++ 运行库。安装包管理 SYSTEM 服务，ZIP 不安装服务 |
+| macOS | Apple Silicon、Intel | 每种架构一个 DMG，应用内置 GStreamer。使用 macOS SDK 和 hdiutil，保留上游隐私说明和权限，应用仅做 ad-hoc 签名 |
 
 在 GitHub Actions 的 Release 工作流中手动运行，保持 `release` 关闭即可测试全部平台，只上传 Actions artifacts。macOS 两种架构都在 Apple Silicon runner 上编译。Windows 未签名，macOS 未做 Developer ID 签名和公证。
 
-推送 main 后，release-plz 维护版本和 CHANGELOG 的 PR。需在仓库 Settings → Actions → General → Workflow permissions 允许 GitHub Actions 创建 PR。合并发布 PR 后生成 `vX.Y.Z` 标签和 GitHub Release 草稿，不向 crates.io 发布。五个构建任务全部成功且八个产物校验通过后，上传安装包、便携包和 SHA256SUMS，回读校验后公开。失败时可在原工作流重跑失败的任务。手动勾选 `release` 仅在 main 上运行正式流程。
+推送 main 后，release-plz 维护版本和 CHANGELOG 的 PR。需在仓库 Settings → Actions → General → Workflow permissions 允许 GitHub Actions 创建 PR。合并发布 PR 后生成 `vX.Y.Z` 标签和 GitHub Release 草稿，不向 crates.io 发布。六个 Anvix 打包任务全部成功且十个产物校验通过后，上传安装包、便携包和 SHA256SUMS，回读校验后公开。失败时可在原工作流重跑失败的任务。手动勾选 `release` 仅在 main 上运行正式流程。
+
+### 随包携带 GStreamer（Debian 13 x86_64）
+
+在 Debian 13 x86_64 上执行以下命令。CI 在 Debian 13 容器中执行相同的打包和检查，校验脚本需要 dpkg-dev。Windows 和 macOS 沿用各自的原生视频后端。
+
+```bash
+mise exec -- anvix package :gst-portable :gst-sources --out-dir dist/experimental
+bash packaging/gstreamer/verify.sh dist/experimental
+dir=$(mktemp -d)
+tar -xzf dist/experimental/plico-airhand-*-debian13-amd64-gst.tar.gz -C "$dir"
+"$dir/plico-airhand/plico-airhand"
+```
+
+- `:gst-sdk` 通过 Anvix `native.prebuilt` 下载、校验并合并 10 个 Debian 开发包和运行包。`packaging/gstreamer/debian13-amd64.toml` 固定下载地址、SHA-256 和系统库清单。镜像清理旧包后需更新版本和校验值，或换用同一文件的快照地址。
+- `:gst-client` 让 Cargo 使用 SDK 的头文件、链接库和重定位后的 pkg-config 文件。其他 Linux 开发依赖仍需安装。常规 `:plico-airhand` 使用系统开发包。
+- `:gst-runtime` 使用 Anvix `app` 和固定版本的 patchelf 递归收集 GStreamer 库、修正相对搜索路径、检查系统依赖并生成 `libraries.json`。随包提供 9 个插件，覆盖 aom、视频转换、码流解析、VA、NVCodec、PipeWire、gst-libav、app 和 coreelements。系统仍需提供 libaom3、GLib、FFmpeg 7 运行库、PipeWire 和图形驱动等。
+- `:gst-portable` 合入插件扫描器、启动脚本和许可证。使用顶层脚本启动以隔离插件搜索路径。可用 `GST_DEBUG=GST_PLUGIN_LOADING:4` 查看实际加载路径。
+- `:gst-sources` 根据 `packaging/gstreamer/sources.toml` 生成同版本的 `-gst-sources.tar.gz`，包含 Debian 源码、补丁和重建说明。CI 校验两个归档的 SHA-256，逐个解开 Debian 源码包，检查程序、扫描器与插件的动态库依赖，确保 GStreamer 库从包内加载。
 
 ### Airhand 依赖
 
@@ -108,7 +146,7 @@ anvix run --debug :plico-airhand -- --background
 anvix build --release :plico-airhand
 ```
 
-`BUILD.ts` 通过 `cargoWorkspace` 统一启用 `--locked` 和 `externalSources`。Anvix 按 `WORKSPACE.ts` 中固定的 v0.4.7 提交从 [官方 Airhand](https://github.com/sqlpxc/airhand) 拉取源码，应用 `patches/airhand-native-frontend.patch`，再把源码准备到 `.anvix/external/by-name/airhand`。无需单独拉取依赖或维护 fork。
+`BUILD.ts` 通过 `cargoWorkspace` 统一启用 `--locked` 和 `externalSources`。Anvix 按 `WORKSPACE.ts` 中固定的 v0.5.4 提交（`737a54ed`）从 [官方 Airhand](https://github.com/sqlpxc/airhand) 拉取源码，应用 `patches/airhand-native-frontend.patch`，再把源码准备到 `.anvix/external/by-name/airhand`。无需单独拉取依赖或维护 fork。
 
 单独使用 Cargo 或 rust-analyzer 前，可执行 `anvix fetch airhand` 准备路径依赖。切换分支或修改补丁后重新执行该命令，或直接用 Anvix 构建。请在 `patches/` 中维护改动。
 
@@ -116,7 +154,7 @@ anvix build --release :plico-airhand
 
 ### 系统依赖
 
-Linux 构建需要 PipeWire 和 GStreamer 开发文件。Debian/Ubuntu 可安装 `libpipewire-0.3-dev libspa-0.2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev pkg-config libclang-dev`。实验性的 `cargo run --locked --features gpu-video` 还需要 `libmpv-dev`，并会自动选择 OpenGL 后端。
+编译 Airhand 的 libaom 需要 CMake，x86_64 目标还需要 NASM 或 Yasm。Linux 构建需要 PipeWire 和 GStreamer 开发文件。Debian/Ubuntu 可安装 `cmake nasm libxkbcommon-x11-dev libxcb1-dev libpipewire-0.3-dev libspa-0.2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev pkg-config libclang-dev`。实验性的 `cargo run --locked --features gpu-video` 还需要 `libmpv-dev`，并会自动选择 OpenGL 后端。
 Linux 运行时可安装 `gstreamer1.0-plugins-base gstreamer1.0-plugins-bad gstreamer1.0-libav`，以提供视频转换、码流解析与 VA-API/libav 解码插件。
 Linux Controller 只会在真实 GPU 适配器上启用 libmpv 外部纹理路径。Xvfb 常见的 llvmpipe/softpipe/lavapipe 等软件光栅器会自动回退 CPU 解码，避免建立表面后只显示黑屏；`PLICO_VIDEO_ALLOW_SOFTWARE_GPU=1` 仅用于开发诊断，不建议日常运行。
 默认使用官方中继地址和证书指纹。也可以改用支持 v10 的自建服务器：
@@ -213,36 +251,32 @@ WGPU_BACKEND=gl PLICO_VIDEO_ZERO_COPY=1 \
 
 若探针运行在只有 llvmpipe 的 Xvfb 中，需要额外设置 `PLICO_VIDEO_ALLOW_SOFTWARE_GPU=1`；这只能验证内存流和 GL 合成，不代表硬件解码或 zero-copy 性能。
 
-原生 Wayland 测试会验证断开后能再次采集画面。请在真实 Wayland 会话中运行，并在系统弹窗出现时确认授权：
+原生 Wayland 测试每次采集一帧。请在 Wayland 会话中运行，在系统弹窗中允许共享。检查重连时，连续运行两次最后一条命令。
 
 ```bash
 anvix fetch airhand
 cd .anvix/external/by-name/airhand/client/src-tauri
-cargo test --lib wayland_portal_capture -- --ignored --nocapture
+cargo test --lib host::wayland::tests::wayland_capture -- --ignored --nocapture
 ```
 
-Linux 的真实 H.264、HEVC、AV1 单包解码测试默认忽略。系统 `ffmpeg` 生成样本，GStreamer 必须在下一包送入前输出画面：
+排查 macOS 连接 KDE Wayland 黑屏时，先在控制端的画质设置中选择 H.264，再移动被控端窗口观察画面。需要日志时，先完全退出两端的 Airhand（包括托盘），在各自的项目根目录运行以下对应命令。
+
+```bash
+# Linux 被控端
+AIRHAND_LOG=airhand_lib::host::wayland=info,airhand_lib::host::capture=info,airhand_lib::host::pipeline=info mise exec -- anvix run --debug :plico-airhand
+
+# macOS 控制端
+PLICO_VIDEO_DEBUG=1 mise exec -- anvix run --debug :plico-airhand
+```
+
+控制端的 `first packet`、`first decoded image`、`first image ready for display` 分别表示视频包进入解码器、解码产生图像、图像交给界面。最后一步仍无法确认屏幕实际显示结果。分享日志前请隐藏设备名、会话标识和连接信息。
+
+真实 H.264、HEVC、AV1 单包解码测试默认忽略。系统 `ffmpeg` 生成样本，GStreamer 必须在下一包送入前输出画面：
 
 ```bash
 cargo test gstreamer_decodes_one_access_unit_without_waiting_for_the_next -- --ignored --nocapture
 ```
 
-Windows Media Foundation 硬件路径的实机烟测需要分别提供一个完整 H.265 Annex-B 关键帧和 AV1 OBU 关键帧：
-
-```powershell
-$env:AIRHAND_WINDOWS_HW_DECODE_TEST = "1"
-$env:AIRHAND_HEVC_FIXTURE = "C:\path\keyframe.hevc"
-$env:AIRHAND_AV1_FIXTURE = "C:\path\keyframe.obu"
-cargo test decodes_real_hevc_and_av1_frames_through_media_foundation -- --ignored --nocapture
-```
-
-macOS VideoToolbox 硬件路径分别使用包含 VPS/SPS/PPS 的完整 HEVC Annex-B 关键帧，以及包含 Sequence Header OBU 的 AV1 temporal unit 烟测：
-
-```bash
-AIRHAND_MACOS_HW_DECODE_TEST=1 \
-AIRHAND_HEVC_FIXTURE=/path/keyframe.hevc \
-AIRHAND_AV1_FIXTURE=/path/keyframe.obu \
-cargo test decodes_real_hevc_and_av1_frames_through_video_toolbox -- --ignored --nocapture
-```
+三平台均可运行 `plico-airhand --check-video`，无需连接远端。它强制通过 GStreamer 软件插件解码 H.264 和 AV1 4:4:4 单帧，检查彩条细节，并创建 HEVC 软件管线。验证硬解时，查看真实会话日志中的 `GStreamer decoded` 和插件名。
 
 真实链路可用两个 Xvfb 显示器各运行一个 `plico-airhand` 实例。若从 Wayland 桌面内启动 Xvfb，两个实例都要显式设置 `XDG_SESSION_TYPE=x11` 并清空 `WAYLAND_DISPLAY`，否则 Host 会按父会话类型错误地等待 portal。测试已验证第一个实例作为 Host 显示真实控制码/配对码，第二个实例作为 Controller 与其配对、经直连显示第一个实例的实时桌面，并从 Plico surface 回传点击、文本和回车执行命令，结果再由视频传回 Controller。Xvfb 的 llvmpipe 按设计使用 CPU 视频回退。快捷键也已用 Host 端 `xev` 验证，组合键的按下顺序和释放逆序与 Tauri 版一致。

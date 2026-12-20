@@ -34,6 +34,10 @@ mod mipmap;
 pub mod pass;
 #[doc(hidden)]
 pub mod pipeline;
+#[cfg(all(feature = "profiling", feature = "surface"))]
+mod window_profile;
+#[cfg(all(feature = "profiling", feature = "surface"))]
+pub use window_profile::{FrameProbe, SurfaceTimings};
 #[cfg(all(test, target_os = "linux"))]
 mod portable_glyphs;
 mod positioned_glyph_atlas;
@@ -41,12 +45,16 @@ mod positioned_glyph_atlas;
 // A viewport can use hundreds of individual glyphs at multiple device-pixel
 // phases. Keep the working set while still bounding each cache by bytes.
 const POSITIONED_GLYPH_RASTERS: usize = 4096;
+mod gpu_budget;
 #[cfg(test)]
 #[path = "glyphs/tests.rs"]
 mod positioned_glyph_tests;
 mod raster_atlas;
 mod readback;
+#[cfg(test)]
+mod render_fixture;
 mod renderer;
+pub use gpu_budget::{GpuFrameBudget, GpuFrameReport};
 #[cfg(all(feature = "recording", not(target_arch = "wasm32")))]
 mod retained_readback;
 #[cfg(all(feature = "recording", not(target_arch = "wasm32")))]
@@ -66,7 +74,7 @@ mod window;
 pub use window::WindowDeviceFactory;
 #[cfg(all(feature = "surface", target_os = "windows"))]
 pub use window::WindowsUnderlay;
-#[cfg(all(target_os = "linux", feature = "window"))]
+#[cfg(all(target_os = "linux", feature = "wayland-presentation"))]
 pub use window::with_private_gpu_queue;
 #[cfg(feature = "surface")]
 pub use window::{SurfaceHost, WgpuWindow};
@@ -107,7 +115,8 @@ pub mod scene;
 mod svg;
 #[cfg(all(target_os = "linux", feature = "system-text"))]
 pub mod text;
-mod texture;
+#[doc(hidden)]
+pub mod texture;
 pub use external::{ChromaSiting, ExternalNv12Texture, ExternalTexture, YuvMatrix};
 pub use renderer::LayerPoolStats;
 pub use renderer::{ForegroundGpuTiming, FrameBatchStats, GpuPassTotal, GpuStageSample, Renderer};

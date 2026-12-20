@@ -407,7 +407,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -514,7 +514,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -791,7 +791,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1575,7 +1575,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2007,8 +2007,8 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plico"
-version = "0.10.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
 dependencies = [
  "bitflags",
  "chrono",
@@ -2033,16 +2033,16 @@ dependencies = [
 
 [[package]]
 name = "plico-cache"
-version = "0.10.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
 dependencies = [
  "lru",
 ]
 
 [[package]]
 name = "plico-macros"
-version = "0.10.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2052,8 +2052,8 @@ dependencies = [
 
 [[package]]
 name = "plico-platform"
-version = "0.10.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
 dependencies = [
  "bitflags",
  "directories",
@@ -2064,8 +2064,8 @@ dependencies = [
 
 [[package]]
 name = "plico-renderer"
-version = "0.10.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -2093,9 +2093,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "plico-test"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "plico-text"
-version = "0.10.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
 dependencies = [
  "cairo-rs",
  "freetype-rs",
@@ -2123,8 +2133,8 @@ dependencies = [
 
 [[package]]
 name = "plico-tree"
-version = "0.10.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
 dependencies = [
  "bitflags",
  "kurbo",
@@ -2143,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "plico-wgpu"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "ash",
  "block2",
@@ -2164,6 +2174,7 @@ dependencies = [
  "plico",
  "plico-cache",
  "plico-renderer",
+ "plico-test",
  "plico-text",
  "plico-tree",
  "pollster",
@@ -2176,6 +2187,8 @@ dependencies = [
  "tracing-subscriber",
  "unicode-segmentation",
  "wasm-bindgen",
+ "wayland-client",
+ "wayland-protocols",
  "web-sys",
  "web-time",
  "wgpu 31.0.1",
@@ -2514,7 +2527,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2866,7 +2879,7 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3800,7 +3813,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

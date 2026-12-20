@@ -25,13 +25,15 @@ use airhand_proto::{
     },
     signal::ResumeToken,
 };
+#[cfg(all(target_os = "linux", feature = "gpu-video"))]
+use plico_live_mpv::{
+    GpuPlayer, GpuVideoSurface, LiveFormat, LiveStream, PlayerOptions, PushResult,
+};
 use plico_renderer::{
     GpuContext, PaintContext, PointerButton, PointerPhase, UiEvent, WakeCallback, Widget,
     WidgetChanges, WidgetEventResult, WidgetGeometry, WidgetRasterImage, shader::ShaderEffectId,
     shader::ShaderEffectSource,
 };
-#[cfg(all(target_os = "linux", feature = "gpu-video"))]
-use plico_video::{GpuPlayer, GpuVideoSurface, LiveFormat, LiveStream, PlayerOptions, PushResult};
 
 use crate::audio::{AudioBackend, AudioSink};
 use crate::avsync::AvSync;
@@ -155,8 +157,8 @@ impl RemoteNoticeState {
         match self {
             Self::NoDisplays => tr!(lang, "对方电脑没有可采集的显示器", "The remote computer has no display to capture").into(),
             Self::Wayland => tr!(lang,
-                "对方电脑正在使用旧版 Wayland 兼容模式，只能采集 XWayland 程序。请升级对方的 Airhand；新版可通过系统屏幕共享窗口采集并控制原生 Wayland 桌面",
-                "The remote computer is using the legacy Wayland compatibility mode, which can only capture XWayland apps. Upgrade Airhand on the remote computer; current versions can capture and control the native Wayland desktop through the system sharing dialog"
+                "对方电脑无法共享 Wayland 桌面。请在被控端检查桌面门户、PipeWire 和 GStreamer 的 pipewiresrc 插件，再重新连接",
+                "The remote computer could not share its Wayland desktop. Check the desktop portal, PipeWire and the GStreamer pipewiresrc plugin on the host, then reconnect."
             ).into(),
             Self::WaylandPermission => tr!(lang,
                 "请在被控端本机解锁 Wayland 桌面，再重新连接。如果系统弹出授权窗口，请选择显示器并允许共享与控制",
@@ -292,7 +294,46 @@ pub struct RemoteConnectOptions {
     pub av_sync_enabled: bool,
 }
 
+// A packet acknowledged by the transport may still be dropped by the decoder
+// queue. Track actual presentation independently of the network frame count.
+#[derive(Default)]
+enum FirstImage {
+    #[default]
+    Pending,
+    Waiting {
+        start: Instant,
+        next: Instant,
+        retries: usize,
+    },
+    Ready,
+}
+
+impl FirstImage {
+    fn encoder_started(&mut self, now: Instant) {
+        if matches!(self, Self::Pending) {
+            *self = Self::Waiting {
+                start: now,
+                next: now + Duration::from_secs(2),
+                retries: 0,
+            };
+        }
+    }
+
+    fn retry_due(&mut self, now: Instant) -> bool {
+        let Self::Waiting { next, retries, .. } = self else {
+            return false;
+        };
+        if now < *next || *retries >= 3 {
+            return false;
+        }
+        *retries += 1;
+        *next = now + Duration::from_secs(2 << *retries);
+        true
+    }
+}
+
 struct Shared {
+    first_image: FirstImage,
     frame: Option<WidgetRasterImage>,
     cursor_image: Option<WidgetRasterImage>,
     revision: u64,
@@ -683,6 +724,7 @@ struct ConnectingState {
 }
 
 fn prepare_connecting(shared: &mut Shared, next: ConnectingState) -> WakeCallback {
+    shared.first_image = FirstImage::Pending;
     let preserve_workspace = !shared.snapshot.host_name.trim().is_empty();
     if !preserve_workspace {
         shared.frame = None;
@@ -899,10 +941,19 @@ struct Presentation {
     sync: crate::avsync::AvSyncStats,
 }
 
-#[derive(Default)]
 struct PresentationState {
-    pending: Option<Presentation>,
+    pending: plico_video::LiveFrameQueue<Presentation>,
     stop: bool,
+}
+
+impl Default for PresentationState {
+    fn default() -> Self {
+        Self {
+            // Four decoded RGBA frames already cost ~32 MiB at 1080p.
+            pending: plico_video::LiveFrameQueue::new(4),
+            stop: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -913,12 +964,18 @@ struct Presenter {
 
 impl Presenter {
     fn push(&self, presentation: Presentation) {
-        self.state.lock().unwrap().pending = Some(presentation);
+        let mut state = self.state.lock().unwrap();
+        let before = state.pending.next_deadline();
+        state.pending.push(presentation.due, presentation);
+        if state.pending.next_deadline() == before {
+            return;
+        }
+        drop(state);
         self.changed.notify_one();
     }
 
     fn clear(&self) {
-        self.state.lock().unwrap().pending = None;
+        self.state.lock().unwrap().pending.clear();
         self.changed.notify_one();
     }
 
@@ -1099,6 +1156,7 @@ impl RemoteBackend {
         let runtime = hub.runtime.clone();
         let shared = Arc::new(Mutex::new(Shared {
             frame: None,
+            first_image: FirstImage::default(),
             cursor_image: None,
             revision: 0,
             snapshot: RemoteSnapshot {
@@ -1519,8 +1577,8 @@ impl RemoteBackend {
                     }
                     if std::env::var_os("PLICO_VIDEO_DEBUG").is_some() {
                         eprintln!(
-                            "airhand controller session {} initial settings: {:?}",
-                            info.sid, settings_result
+                            "airhand controller session {} initial settings: {:?} codec={:?} paused={}",
+                            info.sid, settings_result, current_settings.codec, current_settings.video_paused
                         );
                     }
                     let seq = session.last_seq.load(Ordering::Acquire);
@@ -2102,7 +2160,10 @@ impl SessionUi for SessionSink {
         #[cfg(all(target_os = "linux", feature = "gpu-video"))]
         if let Some(payload) = media::payload(&packet) {
             match self.gpu_video.push(payload, header.key) {
-                GpuPacketRoute::Gpu => return Ok(()),
+                GpuPacketRoute::Gpu => {
+                    self.shared.lock().unwrap().first_image = FirstImage::Ready;
+                    return Ok(());
+                }
                 GpuPacketRoute::RequestKeyframe => {
                     if sid != 0
                         && self.gpu_video.should_request_keyframe()
@@ -2156,6 +2217,10 @@ impl SessionUi for SessionSink {
                 } => eprintln!(
                     "airhand video encoder: {codec:?} {name} {width}x{height} hardware={hardware}"
                 ),
+                SessionEvent::Notice { notice } => eprintln!("airhand video notice: {notice:?}"),
+                SessionEvent::Displays { displays, .. } => {
+                    eprintln!("airhand video displays: {}", displays.len());
+                }
                 SessionEvent::Closed { reason, retry } => {
                     eprintln!("airhand video session closed: {reason} retry={retry}");
                 }
@@ -2196,10 +2261,28 @@ impl SessionUi for SessionSink {
             }
             _ => None,
         };
+        let mut retry_sid = None;
         let mut microphone_enabled = None;
         let mut remote_microphone_enabled = None;
         let wake = {
             let mut state = self.shared.lock().unwrap();
+            match &event {
+                SessionEvent::Encoder {
+                    stream: DESKTOP_STREAM,
+                    ..
+                } => {
+                    state.first_image.encoder_started(Instant::now());
+                }
+                SessionEvent::Stats { .. }
+                    if !self.session.window_hidden.load(Ordering::Acquire) =>
+                {
+                    let sid = self.session.sid.load(Ordering::Acquire);
+                    if sid != 0 && state.first_image.retry_due(Instant::now()) {
+                        retry_sid = Some(sid);
+                    }
+                }
+                _ => {}
+            }
             state.mutate(|snapshot| match event {
                 SessionEvent::Hello {
                     hostname,
@@ -2288,6 +2371,20 @@ impl SessionUi for SessionSink {
                 _ => {}
             })
         };
+        if let Some(sid) = retry_sid
+            && let Some(service) = self.service.upgrade()
+        {
+            if std::env::var_os("PLICO_VIDEO_DEBUG").is_some() {
+                eprintln!(
+                    "airhand video waiting for first image, requesting keyframe, last seq={}",
+                    self.session.last_seq.load(Ordering::Acquire)
+                );
+            }
+            let _ = service.command(Command::Keyframe {
+                sid,
+                stream: DESKTOP_STREAM,
+            });
+        }
         if let Some(enabled) = microphone_enabled {
             self.microphone.enabled(enabled);
         }
@@ -2630,10 +2727,12 @@ fn combo_events(keys: &[&str]) -> Vec<InputEvent> {
     events.extend(keys.iter().map(|code| InputEvent::Key {
         code: (*code).to_owned(),
         down: true,
+        caps_lock: None,
     }));
     events.extend(keys.iter().rev().map(|code| InputEvent::Key {
         code: (*code).to_owned(),
         down: false,
+        caps_lock: None,
     }));
     events
 }
@@ -2680,6 +2779,7 @@ fn remote_key_events(
         return vec![InputEvent::Key {
             code: code.to_owned(),
             down: true,
+            caps_lock: None,
         }];
     }
 
@@ -2696,12 +2796,14 @@ fn remote_key_events(
             events.push(InputEvent::Key {
                 code: held_code,
                 down: false,
+                caps_lock: None,
             });
         }
     }
     events.push(InputEvent::Key {
         code: code.to_owned(),
         down: false,
+        caps_lock: None,
     });
     events
 }
@@ -2728,6 +2830,38 @@ fn accumulated_wheel_event(
     let dx = whole_x.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
     let dy = whole_y.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
     (dx != 0 || dy != 0).then_some(InputEvent::Wheel { dx, dy })
+}
+
+// AppKit in Plico 0.10.1 supplies logical keys without physical codes.
+// Only translate unambiguous names and US-layout symbols for the remote surface.
+#[cfg(any(target_os = "macos", test))]
+fn appkit_code(key: &str) -> Option<String> {
+    let code = match key {
+        " " | "Space" => "Space",
+        "Enter" | "Tab" | "Escape" | "Backspace" | "Delete" | "Home" | "End" | "PageUp"
+        | "PageDown" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" => key,
+        "-" | "_" => "Minus",
+        "=" | "+" => "Equal",
+        "[" | "{" => "BracketLeft",
+        "]" | "}" => "BracketRight",
+        "\\" | "|" => "Backslash",
+        ";" | ":" => "Semicolon",
+        "'" | "\"" => "Quote",
+        "," | "<" => "Comma",
+        "." | ">" => "Period",
+        "/" | "?" => "Slash",
+        "`" | "~" => "Backquote",
+        _ if key.len() == 1 => {
+            let ch = key.as_bytes()[0];
+            if ch.is_ascii_alphabetic() {
+                return Some(format!("Key{}", ch.to_ascii_uppercase() as char));
+            }
+            let digit = "0123456789".find(key).or_else(|| ")!@#$%^&*(".find(key))?;
+            return Some(format!("Digit{digit}"));
+        }
+        _ => return None,
+    };
+    Some(code.to_owned())
 }
 
 fn logical_mouse_button(code: &str, key: &str) -> Option<MouseButton> {
@@ -2854,6 +2988,18 @@ fn handle_decoder_failure(
     true
 }
 
+// Airhand keyframes are complete, independently decodable access units.
+// A quiet desktop may send nothing else until we explicitly ask for a retry.
+fn check_keyframe_output<T>(
+    output: anyhow::Result<Option<T>>,
+    key: bool,
+) -> anyhow::Result<Option<T>> {
+    match output {
+        Ok(None) if key => anyhow::bail!("decoder returned no image for a keyframe"),
+        other => other,
+    }
+}
+
 fn decode_loop(receiver: mpsc::Receiver<DecodeCommand>, context: DecoderContext) {
     let DecoderContext {
         recovery,
@@ -2870,6 +3016,8 @@ fn decode_loop(receiver: mpsc::Receiver<DecodeCommand>, context: DecoderContext)
         ..
     } = &recovery;
     let mut decoder: Option<(Codec, VideoDecoder)> = None;
+    let debug = std::env::var_os("PLICO_VIDEO_DEBUG").is_some();
+    let mut first_image = true;
     let mut decode_ms = 4.0;
     let mut consecutive_failure: Option<(Codec, u8)> = None;
     while let Ok(command) = receiver.recv() {
@@ -2895,6 +3043,9 @@ fn decode_loop(receiver: mpsc::Receiver<DecodeCommand>, context: DecoderContext)
                 let Some(payload) = media::payload(&packet) else {
                     continue;
                 };
+                if session.generation.load(Ordering::Acquire) != generation {
+                    continue;
+                }
                 let codec_failed = failed_codecs.lock().unwrap().contains(&header.codec);
                 let codec_still_requested = settings.lock().unwrap().codec == header.codec;
                 if codec_failed && !codec_still_requested {
@@ -2904,6 +3055,19 @@ fn decode_loop(receiver: mpsc::Receiver<DecodeCommand>, context: DecoderContext)
                     .as_ref()
                     .is_none_or(|(codec, _)| *codec != header.codec)
                 {
+                    first_image = true;
+                    consecutive_failure = None;
+                    if debug {
+                        eprintln!(
+                            "airhand video first packet: {:?} seq={} key={} {}x{} bytes={}",
+                            header.codec,
+                            header.seq,
+                            header.key,
+                            header.width,
+                            header.height,
+                            payload.len()
+                        );
+                    }
                     match VideoDecoder::open(header.codec) {
                         Ok(opened) => decoder = Some((header.codec, opened)),
                         Err(error) => {
@@ -2928,7 +3092,11 @@ fn decode_loop(receiver: mpsc::Receiver<DecodeCommand>, context: DecoderContext)
                     continue;
                 }
                 let decoding = Instant::now();
-                match active_decoder.decode(payload, header.key) {
+                let output = active_decoder.decode(payload, header.key);
+                if session.generation.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+                match check_keyframe_output(output, header.key) {
                     Ok(Some(frame)) => {
                         consecutive_failure = None;
                         let elapsed_ms = decoding.elapsed().as_secs_f64() * 1_000.0;
@@ -2936,6 +3104,13 @@ fn decode_loop(receiver: mpsc::Receiver<DecodeCommand>, context: DecoderContext)
                         if let Ok(image) =
                             WidgetRasterImage::from_rgba8(frame.width, frame.height, frame.rgba)
                         {
+                            if first_image && debug {
+                                eprintln!(
+                                    "airhand video first decoded image: {:?} {}x{}",
+                                    header.codec, frame.width, frame.height
+                                );
+                                first_image = false;
+                            }
                             presenter.push(Presentation {
                                 image,
                                 width: frame.width,
@@ -2948,6 +3123,12 @@ fn decode_loop(receiver: mpsc::Receiver<DecodeCommand>, context: DecoderContext)
                     }
                     Ok(None) => {}
                     Err(error) => {
+                        if debug {
+                            eprintln!(
+                                "airhand video decode failed: {:?} seq={} key={} {error:#}",
+                                header.codec, header.seq, header.key
+                            );
+                        }
                         let failures = match consecutive_failure {
                             Some((codec, failures)) if codec == header.codec => {
                                 failures.saturating_add(1)
@@ -2966,7 +3147,11 @@ fn decode_loop(receiver: mpsc::Receiver<DecodeCommand>, context: DecoderContext)
                         };
                         wake();
                         let sid = session.sid.load(Ordering::Acquire);
-                        if sid != 0
+                        // A codec switch requests its own keyframe. Bound retries
+                        // even when there is no fallback codec left.
+                        if failures < DECODE_FAILURES_BEFORE_FALLBACK
+                            && !session.window_hidden.load(Ordering::Acquire)
+                            && sid != 0
                             && let Some(service) = service.upgrade()
                         {
                             let _ = service.command(Command::Keyframe {
@@ -2998,29 +3183,41 @@ fn presentation_loop(
     session: Arc<SessionState>,
 ) {
     let mut state = presenter.state.lock().unwrap();
-    loop {
-        while state.pending.is_none() && !state.stop {
-            state = presenter.changed.wait(state).unwrap();
-        }
-        if state.stop {
-            break;
-        }
-        let due = state.pending.as_ref().unwrap().due;
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            let (next, _) = presenter.changed.wait_timeout(state, wait).unwrap();
-            state = next;
+    while !state.stop {
+        let now = Instant::now();
+        let Some(presentation) = state.pending.take_due(now) else {
+            state = match state.pending.next_deadline() {
+                Some(due) => presenter.changed.wait_timeout(state, due - now).unwrap().0,
+                None => presenter.changed.wait(state).unwrap(),
+            };
             continue;
-        }
-        let presentation = state.pending.take().unwrap();
+        };
         drop(state);
         if session.generation.load(Ordering::Acquire) == presentation.generation {
             let wake = {
                 let mut shared = shared.lock().unwrap();
+                if let FirstImage::Waiting { start, .. } = shared.first_image
+                    && std::env::var_os("PLICO_VIDEO_DEBUG").is_some()
+                {
+                    eprintln!(
+                        "airhand video first image ready for display: {}x{} after {} ms",
+                        presentation.width,
+                        presentation.height,
+                        start.elapsed().as_millis()
+                    );
+                }
+                shared.first_image = FirstImage::Ready;
                 shared.frame = Some(presentation.image);
                 shared.mutate(|snapshot| {
                     snapshot.width = presentation.width;
                     snapshot.height = presentation.height;
                     snapshot.frames = snapshot.frames.saturating_add(1);
+                    if matches!(
+                        snapshot.notice,
+                        Some(RemoteNoticeState::VideoDecodeFailed { .. })
+                    ) {
+                        snapshot.notice = None;
+                    }
                     snapshot.status = "远程桌面实时画面".into();
                     snapshot.av_skew_ms = presentation.sync.skew_ms;
                     snapshot.av_video_delay_ms = presentation.sync.video_delay_ms;
@@ -3347,6 +3544,7 @@ impl SwitchingRemoteSurface {
 fn shared_for_preview(frame: WidgetRasterImage) -> Shared {
     Shared {
         frame: Some(frame),
+        first_image: FirstImage::default(),
         cursor_image: None,
         revision: 0,
         snapshot: RemoteSnapshot::default(),
@@ -4300,6 +4498,39 @@ impl Widget for RemoteSurface {
                 self.sync_relative_state(cursor_visible, mouse_locked);
                 WidgetEventResult::handled_consuming_key_text()
             }
+            #[cfg(target_os = "macos")]
+            UiEvent::Key(key) if key.code.is_empty() => {
+                let Some(code) = appkit_code(&key.key_without_modifiers) else {
+                    return WidgetEventResult::IGNORED;
+                };
+                let mut physical = key.clone();
+                physical.code = code;
+                self.handle_event(&UiEvent::Key(physical))
+            }
+            #[cfg(target_os = "macos")]
+            UiEvent::ModifiersChanged(mods) => {
+                use plico_renderer::KeyPhase;
+                let mut events = Vec::new();
+                for (code, down) in [
+                    ("ShiftLeft", mods.shift()),
+                    ("ControlLeft", mods.control()),
+                    ("AltLeft", mods.alt()),
+                    ("MetaLeft", mods.meta()),
+                ] {
+                    if down != self.held_keys.contains(code) {
+                        let phase = if down { KeyPhase::Down } else { KeyPhase::Up };
+                        events.extend(remote_key_events(
+                            code,
+                            phase,
+                            false,
+                            true,
+                            &mut self.held_keys,
+                        ));
+                    }
+                }
+                self.send(events);
+                WidgetEventResult::HANDLED
+            }
             UiEvent::Key(key) if !key.code.is_empty() => {
                 let lock_shortcut = key.code == "KeyM"
                     && key.modifiers.control()
@@ -4488,6 +4719,7 @@ mod tests {
     fn shared_with(snapshot: RemoteSnapshot) -> Shared {
         Shared {
             frame: None,
+            first_image: FirstImage::default(),
             cursor_image: None,
             revision: 0,
             snapshot,
@@ -5281,7 +5513,40 @@ mod tests {
     }
 
     #[test]
-    fn presenter_keeps_only_the_newest_decoded_frame() {
+    fn presenter_displays_due_image_without_waiting_for_future_image() {
+        let shared = Arc::new(Mutex::new(shared_with(RemoteSnapshot::default())));
+        let session = surface_with(shared.clone()).session.clone();
+        let (tx, rx) = mpsc::channel();
+        shared.lock().unwrap().wake = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let presenter = Arc::new(Presenter::default());
+        let now = Instant::now();
+        for (width, due) in [(1, now), (2, now + Duration::from_secs(60))] {
+            presenter.push(Presentation {
+                image: WidgetRasterImage::from_rgba8(width, 1, vec![0; width as usize * 4])
+                    .unwrap(),
+                width,
+                height: 1,
+                due,
+                generation: 0,
+                sync: Default::default(),
+            });
+        }
+        let worker = {
+            let presenter = presenter.clone();
+            let shared = shared.clone();
+            thread::spawn(move || presentation_loop(presenter, shared, session))
+        };
+        let woke = rx.recv_timeout(Duration::from_secs(2));
+        presenter.stop();
+        worker.join().unwrap();
+        woke.unwrap();
+        assert_eq!(shared.lock().unwrap().snapshot.width, 1);
+    }
+
+    #[test]
+    fn presenter_skips_stale_images_when_multiple_frames_are_due() {
         let presenter = Presenter::default();
         let presentation = |width| Presentation {
             image: WidgetRasterImage::from_rgba8(width, 1, vec![0; width as usize * 4]).unwrap(),
@@ -5295,8 +5560,8 @@ mod tests {
         presenter.push(presentation(1));
         presenter.push(presentation(2));
 
-        let state = presenter.state.lock().unwrap();
-        let pending = state.pending.as_ref().unwrap();
+        let mut state = presenter.state.lock().unwrap();
+        let pending = state.pending.take_due(Instant::now()).unwrap();
         assert_eq!(pending.width, 2);
         assert_eq!(pending.generation, 2);
     }
@@ -5325,26 +5590,32 @@ mod tests {
                 InputEvent::Key {
                     code: "ControlLeft".into(),
                     down: true,
+                    caps_lock: None,
                 },
                 InputEvent::Key {
                     code: "ShiftLeft".into(),
                     down: true,
+                    caps_lock: None,
                 },
                 InputEvent::Key {
                     code: "Escape".into(),
                     down: true,
+                    caps_lock: None,
                 },
                 InputEvent::Key {
                     code: "Escape".into(),
                     down: false,
+                    caps_lock: None,
                 },
                 InputEvent::Key {
                     code: "ShiftLeft".into(),
                     down: false,
+                    caps_lock: None,
                 },
                 InputEvent::Key {
                     code: "ControlLeft".into(),
                     down: false,
+                    caps_lock: None,
                 },
             ]
         );
@@ -5357,10 +5628,12 @@ mod tests {
             InputEvent::Key {
                 code: "CapsLock".into(),
                 down: true,
+                caps_lock: None,
             },
             InputEvent::Key {
                 code: "CapsLock".into(),
                 down: false,
+                caps_lock: None,
             },
         ];
 
@@ -5388,6 +5661,23 @@ mod tests {
     }
 
     #[test]
+    fn appkit_keys_map_to_remote_keyboard_codes() {
+        for (key, code) in [
+            ("a", "KeyA"),
+            ("M", "KeyM"),
+            ("!", "Digit1"),
+            ("0", "Digit0"),
+            (" ", "Space"),
+            ("Enter", "Enter"),
+            ("?", "Slash"),
+        ] {
+            assert_eq!(appkit_code(key).as_deref(), Some(code));
+        }
+        assert_eq!(appkit_code("BrowserBack"), None);
+        assert_eq!(appkit_code("中"), None);
+    }
+
+    #[test]
     fn macos_command_release_flushes_swallowed_non_modifier_keyups() {
         let mut held = BTreeSet::new();
         assert_eq!(
@@ -5401,6 +5691,7 @@ mod tests {
             vec![InputEvent::Key {
                 code: "MetaLeft".into(),
                 down: true,
+                caps_lock: None,
             }]
         );
         assert_eq!(
@@ -5414,6 +5705,7 @@ mod tests {
             vec![InputEvent::Key {
                 code: "KeyK".into(),
                 down: true,
+                caps_lock: None,
             }]
         );
         assert_eq!(
@@ -5428,10 +5720,12 @@ mod tests {
                 InputEvent::Key {
                     code: "KeyK".into(),
                     down: false,
+                    caps_lock: None,
                 },
                 InputEvent::Key {
                     code: "MetaLeft".into(),
                     down: false,
+                    caps_lock: None,
                 },
             ]
         );
@@ -5547,6 +5841,33 @@ mod tests {
         assert_eq!(settings.codec, Codec::H264);
         assert!(codec_supported_by_both(Codec::H264, &local, &[]));
         assert!(!codec_supported_by_both(Codec::AV1, &local, &[]));
+    }
+
+    #[test]
+    fn first_image_retries_only_after_encoder_start_and_stops_on_display_or_limit() {
+        let mut image = FirstImage::default();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        assert!(!image.retry_due(start));
+        image.encoder_started(start);
+        image.encoder_started(at(1));
+        assert!(!image.retry_due(at(1)));
+        assert!(image.retry_due(at(2)));
+        assert!(!image.retry_due(at(5)));
+        assert!(image.retry_due(at(6)));
+        assert!(image.retry_due(at(14)));
+        assert!(!image.retry_due(at(60)));
+        image = FirstImage::Ready;
+        image.encoder_started(at(61));
+        assert!(!image.retry_due(at(65)));
+    }
+
+    #[test]
+    fn empty_keyframe_triggers_recovery_but_buffered_delta_does_not() {
+        assert!(check_keyframe_output::<()>(Ok(None), true).is_err());
+        assert_eq!(check_keyframe_output::<()>(Ok(None), false).unwrap(), None);
+        assert_eq!(check_keyframe_output(Ok(Some(42)), true).unwrap(), Some(42));
+        assert!(check_keyframe_output::<()>(Err(anyhow::anyhow!("bad data")), false).is_err());
     }
 
     #[test]
@@ -5727,6 +6048,18 @@ mod tests {
     }
 
     #[test]
+    fn true_color_requires_explicit_selection_and_both_peers() {
+        let high = Codec::AV1High;
+        let both = [high, Codec::AV1, Codec::H264];
+        let main_only = [Codec::AV1, Codec::H264];
+        assert_eq!(compatible_codec(high, &both, &both), high);
+        assert_eq!(compatible_codec(high, &both, &main_only), Codec::AV1);
+        assert_eq!(compatible_codec(high, &main_only, &both), Codec::AV1);
+        assert_eq!(compatible_codec(Codec::H265, &both, &both), Codec::AV1);
+        assert!(!available_local_codecs(&[high]).contains(&high));
+    }
+
+    #[test]
     fn host_capabilities_preserve_the_requested_codec_when_it_is_usable() {
         let local = [Codec::AV1, Codec::H264];
         assert_eq!(
@@ -5827,8 +6160,8 @@ mod tests {
     fn remote_environment_notices_have_complete_english_copy() {
         let wayland = RemoteNoticeState::Wayland.text(Lang::En);
         assert!(wayland.contains("Wayland"));
-        assert!(wayland.contains("XWayland"));
-        assert!(wayland.contains("system sharing dialog"));
+        assert!(wayland.contains("PipeWire"));
+        assert!(wayland.contains("desktop portal"));
 
         let permissions = RemoteNoticeState::MissingPermissions {
             screen: true,
@@ -5883,6 +6216,7 @@ mod tests {
         };
         let mut shared = Shared {
             frame: None,
+            first_image: FirstImage::default(),
             cursor_image: None,
             revision: 0,
             snapshot: RemoteSnapshot::default(),
@@ -6199,6 +6533,7 @@ mod tests {
             frame: Some(
                 WidgetRasterImage::from_rgba8(1_920, 1_080, vec![0; 1_920 * 1_080 * 4]).unwrap(),
             ),
+            first_image: FirstImage::default(),
             cursor_image: None,
             revision: 0,
             snapshot: RemoteSnapshot::default(),

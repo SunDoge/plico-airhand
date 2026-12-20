@@ -2,7 +2,7 @@
 // Snap and rasterize at the resting origin, then move that same coverage by
 // the sampled displacement. The displacement includes its fractional part.
 
-pub(crate) fn horizontal(position: f64, displacement: f64) -> (f64, u8) {
+fn horizontal(position: f64, displacement: f64) -> (f64, u8) {
     let quarter = ((position - displacement) * 4.).round() as i64;
     (
         quarter.div_euclid(4) as f64 + displacement,
@@ -10,8 +10,29 @@ pub(crate) fn horizontal(position: f64, displacement: f64) -> (f64, u8) {
     )
 }
 
-pub(crate) fn vertical(position: f64, displacement: f64) -> f64 {
+fn vertical(position: f64, displacement: f64) -> f64 {
     (position - displacement).round() + displacement
+}
+
+/// Only snap axes that are rendered at the coverage bitmap's native scale.
+#[inline]
+pub(crate) fn place([x, y]: [f64; 2], offset: [f64; 2], snap: [bool; 2]) -> (f64, f64, u8) {
+    let (x, phase) = if snap[0] {
+        horizontal(x, offset[0])
+    } else {
+        (x, 0)
+    };
+    let y = if snap[1] { vertical(y, offset[1]) } else { y };
+    (x, y, phase)
+}
+
+#[test]
+fn independent_axis_snapping_keeps_unsnapped_coordinates() {
+    let pos = [2.375, -3.625];
+    let offset = [0.125, 0.125];
+    assert_eq!(place(pos, offset, [true, false]), (2.125, -3.625, 1));
+    assert_eq!(place(pos, offset, [false, true]), (2.375, -3.875, 0));
+    assert_eq!(place(pos, offset, [false, false]), (2.375, -3.625, 0));
 }
 
 #[test]

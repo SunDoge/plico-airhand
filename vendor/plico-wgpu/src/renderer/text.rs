@@ -49,12 +49,8 @@ impl Renderer {
         for glyph in run.layout.glyphs() {
             let x = glyph.x * run.scale + run.origin[0];
             let y = glyph.y * run.scale * run.vertical_ratio + run.origin[1];
-            let (x, y, phase) = if run.continuous || run.scale != 1. {
-                (x, y, 0)
-            } else {
-                let (x, phase) = crate::text_phase::horizontal(x, run.text_offset[0]);
-                (x, crate::text_phase::vertical(y, run.text_offset[1]), phase)
-            };
+            let snap = !run.continuous && run.scale == 1.;
+            let (x, y, phase) = crate::text_phase::place([x, y], run.text_offset, [snap; 2]);
             let [ix, iy, iw, ih] = glyph.ink_bounds;
             // Cull before rasterization/upload. Include hinting/phase/padding fringe.
             if iw <= 0.
@@ -84,17 +80,12 @@ impl Renderer {
                 continue;
             }
             emit(Instance {
-                mask_rect: [0.; 4],
-                radii: [0.; 4],
                 rect,
                 color: glyph
                     .foreground
                     .map_or(run.color, |rgba| rgba.map(|v| f32::from(v) / 255.)),
-                color2: [0.; 4],
-                border: [0.; 4],
                 config: [0., 0., if entry.colored { 3. } else { 2. }, 0.],
                 clip,
-                gradient: [0.; 4],
                 clip_params: [if run.clip_antialias { 1. } else { 0. }, 0., 0., 0.],
                 uv: [
                     ax as f32 / side,
@@ -102,6 +93,7 @@ impl Renderer {
                     w as f32 / side,
                     h as f32 / uv_height,
                 ],
+                ..bytemuck::Zeroable::zeroed()
             });
         }
         Ok(())

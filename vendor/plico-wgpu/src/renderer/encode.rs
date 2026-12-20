@@ -461,6 +461,16 @@ impl Renderer {
             (0, background)
         };
         let prepare_started = Instant::now();
+        self.baseline = None;
+        self.fragments = None;
+        let patch = drawable.and_then(|target| target.updates);
+        let saved = patch.map(|ranges| {
+            (
+                ranges,
+                std::mem::take(&mut self.pass_scratch.instances),
+                std::mem::take(&mut self.pass_scratch.scissors),
+            )
+        });
         let mut prepared = if regions.is_some_and(|r| r.is_empty()) {
             let mut instances = std::mem::take(&mut self.pass_scratch.instances);
             instances.clear();
@@ -480,6 +490,17 @@ impl Renderer {
                 regions.is_some(),
             )?
         };
+        if let Some((ranges, mut data, mut scissors)) = saved {
+            let mut start = 0;
+            for range in ranges {
+                let end = start + range.len();
+                data[range.clone()].copy_from_slice(&prepared.instances[start..end]);
+                scissors[range.clone()].copy_from_slice(&prepared.scissors[start..end]);
+                start = end;
+            }
+            prepared.instances = data;
+            prepared.scissors = scissors;
+        }
         if selected.capacity() != 0 {
             self.pass_scratch.recycle_selection(selected);
         }
@@ -608,6 +629,7 @@ impl Renderer {
         // Small root streams on unified memory can be sampled as vertices
         // directly. Isolated layers keep their separate upload lifetimes.
         const CHUNK_BYTES: u64 = 64 * 1024;
+        let mut uploaded = bytes.len();
         let streamed = match wgpu::BufferSize::new(bytes.len() as u64) {
             Some(size)
                 if self.layer_depth == 0
@@ -643,7 +665,20 @@ impl Renderer {
                     self.capacity = upload_count.next_power_of_two();
                     self.instances = Self::instance_buffer(&self.device, self.capacity);
                 }
-                self.queue.write_buffer(&self.instances, 0, bytes);
+                if let Some(ranges) = patch {
+                    uploaded = 0;
+                    for range in ranges {
+                        uploaded += range.len() * std::mem::size_of::<Instance>();
+                        let offset = range.start * std::mem::size_of::<Instance>();
+                        self.queue.write_buffer(
+                            &self.instances,
+                            offset as u64,
+                            bytemuck::cast_slice(&instance_data[range.clone()]),
+                        );
+                    }
+                } else {
+                    self.queue.write_buffer(&self.instances, 0, bytes);
+                }
                 None
             }
             None => None,
@@ -662,8 +697,7 @@ impl Renderer {
             ],
         );
         self.frame_budget.upload_ms += upload_started.elapsed().as_secs_f64() * 1e3;
-        self.frame_budget.upload_bytes +=
-            (upload_count * std::mem::size_of::<Instance>()) as u64 + frame_upload_bytes;
+        self.frame_budget.upload_bytes += uploaded as u64 + frame_upload_bytes;
         let view = if let Some(Drawable { view, .. }) = drawable {
             debug_assert!(self.layer_depth == 0);
             if restore.is_some() {
@@ -730,6 +764,11 @@ impl Renderer {
                     ))],
                     ..Default::default()
                 });
+                if drawable.is_some()
+                    && (width != view.texture().width() || height != view.texture().height())
+                {
+                    pass.set_viewport(0., 0., width as f32, height as f32, 0., 1.);
+                }
                 if let Some(strips) = &restore
                     && segment_start == 0
                 {
@@ -769,207 +808,157 @@ impl Renderer {
                 }
                 // Like MyGO drawBuilt: bind each ordered batch once, then draw only
                 // the disjoint damage rectangles it can actually reach. No sorting.
-                let mut first = segment_start;
-                // MyGO joinLast: small adjacent runs can share a call when
-                // their bindings and blend state agree. Use the general
-                // pipeline for mixed classes and keep specialized pipelines
-                // for large runs, where the fragment cost matters.
                 let mut pass_state = DrawPassState::default();
-                let force_general = self.force_general;
-                let mut pending: Option<super::runs::OrderedRun> = None;
-                while first < segment_end {
-                    let planned = super::runs::OrderedRun::plan(
-                        instances,
-                        &scissors,
-                        first,
-                        segment_end,
-                        force_general,
-                    );
+                for planned in super::runs::OrderedRun::batches(
+                    instances,
+                    &scissors,
+                    segment_start..segment_end,
+                    self.force_general,
+                ) {
                     let run = planned.draw;
-                    let end = run.end;
-                    if !pending
-                        .as_mut()
-                        .is_some_and(|previous| previous.try_join(&planned))
-                    {
-                        if let Some(previous) = pending.take() {
-                            self.flush_run(
-                                &mut pass,
-                                previous.draw,
-                                instances,
-                                &scissors,
-                                regions,
-                                areas,
-                                &mut pass_state,
-                                [0, 0],
-                                &mut flush_draws,
-                                &mut class_draws,
-                            );
-                        }
-                        if let Some(effect_index) = planned.backdrop {
-                            let marker = instances[run.start];
-                            let Some(output_scissor) = effect_output_scissor(marker, origin, size)
-                            else {
-                                first = end;
-                                continue;
-                            };
-                            let mut scissors = areas
-                                .iter()
-                                .filter_map(|&area| intersect_scissor(output_scissor, area))
-                                .peekable();
-                            if scissors.peek().is_none() {
-                                first = end;
-                                continue;
-                            }
-                            let effect = self.pass_scratch.backdrops[effect_index].clone();
-                            let (sampling, region, cache) =
-                                self.backdrop_sampling(&effect, marker.rect, origin, size);
-                            let plan = sampling.fixed_plan(
-                                &self.device,
-                                region,
-                                self.force_generic_backdrop,
-                            );
-                            let levels = sampling.levels(region);
-                            let member = backdrop_plan.member(run.start);
-                            let cached = if let (Some(plan), Some(read), Some(gaussian)) =
-                                (plan, cache, self.backdrop_gaussian.as_mut())
-                                && read.unchanged_region == Some(region)
-                            {
-                                let snapshot =
-                                    gaussian.reuse_snapshot(crate::backdrop_gaussian::Request {
-                                        region,
-                                        plan,
-                                        key: Some((effect.id(), read.command)),
-                                    });
-                                if snapshot.is_some() {
-                                    account_fixed_snapshot(&mut self.batch_stats, region, plan, 0);
-                                }
-                                snapshot
-                            } else if plan.is_none() {
-                                crate::backdrop_pool::SnapshotKey::from_read(
-                                    effect.id(),
-                                    cache,
-                                    levels,
-                                )
-                                .and_then(|key| self.backdrop_pool.reuse_snapshot(key))
-                                .map(|view| (view.clone(), view))
-                            } else {
-                                None
-                            };
-                            let shared = member.and_then(|(group, slot)| {
-                                backdrop_snapshots[group].get(slot).cloned()
-                            });
-                            if member.is_some() {
-                                self.batch_stats.backdrop_shared_reads += 1;
-                            }
-                            // Only a fresh read of the attachment requires a
-                            // render-pass boundary. Ready snapshots are sampled
-                            // in painter order inside the existing pass.
-                            let snapshot = if let Some(snapshot) = cached.or(shared) {
-                                snapshot
-                            } else {
-                                drop(pass);
-                                let backdrop_stamp = self.backdrop_gpu_stamp();
-                                if let Some(stamp) = &backdrop_stamp {
-                                    stamp.begin(encoder);
-                                }
-                                let snapshot = if let Some((group, slot)) = member {
-                                    let views = self.capture_backdrop_group(
-                                        encoder,
-                                        &backdrop_plan.groups[group],
-                                    );
-                                    let view = views[slot].clone();
-                                    backdrop_snapshots[group] = views;
-                                    view
-                                } else {
-                                    capture_backdrop(
-                                        &self.device,
-                                        &self.queue,
-                                        &self.target.as_ref().unwrap().texture,
-                                        &mut self.backdrop_prefilter,
-                                        &mut self.backdrop_gaussian,
-                                        &mut self.backdrop_pool,
-                                        &mut self.batch_stats,
-                                        encoder,
-                                        &effect,
-                                        region,
-                                        plan,
-                                        levels,
-                                        cache,
-                                    )
-                                };
-                                if let Some(stamp) = &backdrop_stamp {
-                                    stamp.end(encoder);
-                                }
-                                let color_stamp = self.color_gpu_stamp();
-                                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    label: Some("Plico quad draw (continued)"),
-                                    timestamp_writes: color_stamp
-                                        .as_ref()
-                                        .map(|stamp| stamp.render()),
-                                    color_attachments: &[Some(crate::pass::color_attachment(
-                                        &view,
-                                        wgpu::LoadOp::Load,
-                                    ))],
-                                    ..Default::default()
-                                });
-                                pass.set_vertex_buffer(
-                                    0,
-                                    streamed.as_ref().map_or_else(
-                                        || self.instances.slice(..),
-                                        |(buffer, range)| buffer.slice(range.clone()),
-                                    ),
-                                );
-                                self.batch_stats.passes += 1;
-                                self.batch_stats.backdrop_color_resumes += 1;
-                                snapshot
-                            };
-                            let draw_stamp = self.root_backdrop_draw_stamp();
-                            if let Some(stamp) = &draw_stamp {
-                                stamp.write_draw_boundary(&mut pass, false);
-                            }
-                            self.batch_stats.backdrop_effect_pixels += draw_backdrop(
-                                &mut self.effects,
-                                &self.device,
-                                &mut pass,
-                                &effect,
-                                &snapshot,
-                                region,
-                                plan.is_some(),
-                                &self.atlas_texture.layout,
-                                run.mask.binding(
-                                    &self.atlas_texture.bind,
-                                    self.path_masks.as_ref(),
-                                    &self.pass_scratch.images,
-                                ),
-                                marker,
-                                origin,
-                                scissors,
-                            );
-                            if let Some(stamp) = &draw_stamp {
-                                stamp.write_draw_boundary(&mut pass, true);
-                            }
-                            pass.set_bind_group(0, &self.bind, &[]);
-                            pass_state = DrawPassState::default();
-                            first = end;
-                            continue;
-                        }
-                        pending = Some(planned);
+                    let Some(effect_index) = planned.backdrop else {
+                        self.flush_run(
+                            &mut pass,
+                            run,
+                            instances,
+                            &scissors,
+                            regions,
+                            areas,
+                            &mut pass_state,
+                            [0, 0],
+                            &mut flush_draws,
+                            &mut class_draws,
+                        );
+                        continue;
+                    };
+                    let marker = instances[run.start];
+                    let Some(output_scissor) = effect_output_scissor(marker, origin, size) else {
+                        continue;
+                    };
+                    let mut scissors = areas
+                        .iter()
+                        .filter_map(|&area| intersect_scissor(output_scissor, area))
+                        .peekable();
+                    if scissors.peek().is_none() {
+                        continue;
                     }
-                    first = end;
-                }
-                if let Some(previous) = pending.take() {
-                    self.flush_run(
+                    let effect = self.pass_scratch.backdrops[effect_index].clone();
+                    let (sampling, region, cache) =
+                        self.backdrop_sampling(&effect, marker.rect, origin, size);
+                    let plan =
+                        sampling.fixed_plan(&self.device, region, self.force_generic_backdrop);
+                    let levels = sampling.levels(region);
+                    let member = backdrop_plan.member(run.start);
+                    let cached = if let (Some(plan), Some(read), Some(gaussian)) =
+                        (plan, cache, self.backdrop_gaussian.as_mut())
+                        && read.unchanged_region == Some(region)
+                    {
+                        let snapshot = gaussian.reuse_snapshot(crate::backdrop_gaussian::Request {
+                            region,
+                            plan,
+                            key: Some((effect.id(), read.command)),
+                        });
+                        if snapshot.is_some() {
+                            account_fixed_snapshot(&mut self.batch_stats, region, plan, 0);
+                        }
+                        snapshot
+                    } else if plan.is_none() {
+                        crate::backdrop_pool::SnapshotKey::from_read(effect.id(), cache, levels)
+                            .and_then(|key| self.backdrop_pool.reuse_snapshot(key))
+                            .map(|view| (view.clone(), view))
+                    } else {
+                        None
+                    };
+                    let shared = member
+                        .and_then(|(group, slot)| backdrop_snapshots[group].get(slot).cloned());
+                    if member.is_some() {
+                        self.batch_stats.backdrop_shared_reads += 1;
+                    }
+                    // Only a fresh read of the attachment requires a
+                    // render-pass boundary. Ready snapshots are sampled
+                    // in painter order inside the existing pass.
+                    let snapshot = if let Some(snapshot) = cached.or(shared) {
+                        snapshot
+                    } else {
+                        drop(pass);
+                        let backdrop_stamp = self.backdrop_gpu_stamp();
+                        if let Some(stamp) = &backdrop_stamp {
+                            stamp.begin(encoder);
+                        }
+                        let snapshot = if let Some((group, slot)) = member {
+                            let views =
+                                self.capture_backdrop_group(encoder, &backdrop_plan.groups[group]);
+                            let view = views[slot].clone();
+                            backdrop_snapshots[group] = views;
+                            view
+                        } else {
+                            capture_backdrop(
+                                &self.device,
+                                &self.queue,
+                                &self.target.as_ref().unwrap().texture,
+                                &mut self.backdrop_prefilter,
+                                &mut self.backdrop_gaussian,
+                                &mut self.backdrop_pool,
+                                &mut self.batch_stats,
+                                encoder,
+                                &effect,
+                                region,
+                                plan,
+                                levels,
+                                cache,
+                            )
+                        };
+                        if let Some(stamp) = &backdrop_stamp {
+                            stamp.end(encoder);
+                        }
+                        let color_stamp = self.color_gpu_stamp();
+                        pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("Plico quad draw (continued)"),
+                            timestamp_writes: color_stamp.as_ref().map(|stamp| stamp.render()),
+                            color_attachments: &[Some(crate::pass::color_attachment(
+                                &view,
+                                wgpu::LoadOp::Load,
+                            ))],
+                            ..Default::default()
+                        });
+                        pass.set_vertex_buffer(
+                            0,
+                            streamed.as_ref().map_or_else(
+                                || self.instances.slice(..),
+                                |(buffer, range)| buffer.slice(range.clone()),
+                            ),
+                        );
+                        self.batch_stats.passes += 1;
+                        self.batch_stats.backdrop_color_resumes += 1;
+                        snapshot
+                    };
+                    let draw_stamp = self.root_backdrop_draw_stamp();
+                    if let Some(stamp) = &draw_stamp {
+                        stamp.write_draw_boundary(&mut pass, false);
+                    }
+                    self.batch_stats.backdrop_effect_pixels += draw_backdrop(
+                        &mut self.effects,
+                        &self.device,
                         &mut pass,
-                        previous.draw,
-                        instances,
-                        &scissors,
-                        regions,
-                        areas,
-                        &mut pass_state,
-                        [0, 0],
-                        &mut flush_draws,
-                        &mut class_draws,
+                        &effect,
+                        &snapshot,
+                        region,
+                        plan.is_some(),
+                        &self.atlas_texture.layout,
+                        run.mask.binding(
+                            &self.atlas_texture.bind,
+                            self.path_masks.as_ref(),
+                            &self.pass_scratch.images,
+                        ),
+                        marker,
+                        origin,
+                        scissors,
                     );
+                    if let Some(stamp) = &draw_stamp {
+                        stamp.write_draw_boundary(&mut pass, true);
+                    }
+                    pass.set_bind_group(0, &self.bind, &[]);
+                    pass_state = DrawPassState::default();
                 }
             }
             let Some(marker) = marker else {

@@ -56,11 +56,7 @@ pub(crate) fn write_rect(
     queue.write_texture(
         crate::texture::copy_at(texture, [x, y, 0]),
         &pixels[start..end],
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(row_pitch),
-            rows_per_image: None,
-        },
+        crate::texture::row_layout(row_pitch, None),
         crate::texture::extent_2d([width, height]),
     );
 }

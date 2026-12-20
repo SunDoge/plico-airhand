@@ -1,6 +1,6 @@
 [package]
 name = "plico-wgpu"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -11,18 +11,23 @@ description = "Experimental instanced-quad wgpu renderer for Plico"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(plico_wgpu_30)'] }
 
 [features]
+profiling = []
 default = ["system-text"]
 system-text = ["plico-text/system"]
 linux-bundled-freetype = ["system-text", "plico-text/linux-bundled-freetype"]
 vulkan-dmabuf = ["dep:wgpu-dmabuf"]
 web = ["wgpu/webgl", "dep:web-sys", "dep:wasm-bindgen", "dep:js-sys", "dep:unicode-segmentation"]
-window = ["surface", "dep:winit", "dep:ash"]
+window = ["wayland-presentation", "dep:winit"]
+wayland-presentation = ["surface", "dep:ash", "dep:wayland-client", "dep:wayland-protocols"]
 recording = ["surface"]
 surface = ["dep:dpi", "dep:raw-window-handle", "dep:objc2", "dep:objc2-core-foundation", "dep:block2", "dep:objc2-app-kit", "dep:objc2-quartz-core", "dep:windows"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = { version = "0.31", optional = true, features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", optional = true, features = ["client"] }
+libc = "0.2"
 ash = { version = "0.38", optional = true, default-features = false }
-plico-text = { git = "https://github.com/SunDoge/plico", tag = "v0.10.0", features = ["linux-glyphs"] }
+plico-text = { git = "https://github.com/SunDoge/plico", tag = "v0.10.1", features = ["linux-glyphs"] }
 wgpu-dmabuf = { version = "0.1", features = ["gbm"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -37,14 +42,14 @@ block2 = { version = "0.6", optional = true }
 libc = "0.2"
 
 [dependencies]
-plico-cache = { git = "https://github.com/SunDoge/plico", tag = "v0.10.0" }
-plico-text = { git = "https://github.com/SunDoge/plico", tag = "v0.10.0" }
+plico-cache = { git = "https://github.com/SunDoge/plico", tag = "v0.10.1" }
+plico-text = { git = "https://github.com/SunDoge/plico", tag = "v0.10.1" }
 web-time = "1.1"
 dpi = { version = "0.1", optional = true }
 resvg = { version = "0.48.1", default-features = false, features = ["raster-images"] }
 winit = { version = "=0.31.0-beta.4", optional = true }
 raw-window-handle = {version="0.6",optional=true}
-plico-renderer = { git = "https://github.com/SunDoge/plico", tag = "v0.10.0" }
+plico-renderer = { git = "https://github.com/SunDoge/plico", tag = "v0.10.1" }
 kurbo = "0.13.1"
 peniko = "0.6.1"
 wgpu = "31.0.1"
@@ -72,9 +77,10 @@ js-sys = { version = "0.3", optional = true }
 unicode-segmentation = { version = "1.13", optional = true }
 
 [dev-dependencies]
+plico-test = { git = "https://github.com/SunDoge/plico", tag = "v0.10.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-plico = { git = "https://github.com/SunDoge/plico", tag = "v0.10.0" }
-plico-tree = { git = "https://github.com/SunDoge/plico", tag = "v0.10.0" }
+plico = { git = "https://github.com/SunDoge/plico", tag = "v0.10.1" }
+plico-tree = { git = "https://github.com/SunDoge/plico", tag = "v0.10.1" }
 winit = "=0.31.0-beta.4"
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png"] }

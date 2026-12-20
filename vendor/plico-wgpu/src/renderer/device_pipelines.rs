@@ -32,6 +32,14 @@ pub(crate) struct DevicePipelines {
     pub(super) classes: SharedClassPipelines,
 }
 
+fn instance_layout(attributes: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'_> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Instance>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes,
+    }
+}
+
 impl DevicePipelines {
     pub(crate) async fn new(device: &wgpu::Device) -> Result<Self> {
         let frame_layout = bindings::layout(
@@ -48,35 +56,20 @@ impl DevicePipelines {
             include_str!("../clear.wgsl").into(),
         );
         let clear_layout = crate::pipeline::layout(device, None, &[Some(&frame_layout)]);
-        let clear_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Plico replace background"),
-            layout: Some(&clear_layout),
-            vertex: wgpu::VertexState {
-                module: &clear_shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Instance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-                })],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &clear_shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        #[cfg(all(feature = "profiling", feature = "surface"))]
+        let _timer = crate::window_profile::PipelineTimer::start();
+        let clear_pipeline = crate::pipeline::color_pipeline(
+            device,
+            "Plico replace background",
+            &clear_layout,
+            &clear_shader,
+            (wgpu::TextureFormat::Rgba8Unorm, None),
+            ("vs", "fs"),
+            &[],
+            &[Some(instance_layout(
+                &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+            ))],
+        );
 
         let atlas_layout = crate::texture::AtlasTexture::binding_layout(device);
         let layout = crate::pipeline::layout(
@@ -274,35 +267,18 @@ impl DevicePipelines {
         label: &str,
     ) -> wgpu::RenderPipeline {
         let attributes = wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Float32x4,3=>Float32x4,4=>Float32x4,5=>Float32x4,6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4];
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some(entry_points.0),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Instance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &attributes,
-                })],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some(entry_points.1),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(*blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
+        #[cfg(all(feature = "profiling", feature = "surface"))]
+        let _timer = crate::window_profile::PipelineTimer::start();
+        crate::pipeline::color_pipeline(
+            device,
+            label,
+            layout,
+            shader,
+            (wgpu::TextureFormat::Rgba8Unorm, Some(*blend)),
+            entry_points,
+            &[],
+            &[Some(instance_layout(&attributes))],
+        )
     }
     fn compile_class(
         device: &wgpu::Device,

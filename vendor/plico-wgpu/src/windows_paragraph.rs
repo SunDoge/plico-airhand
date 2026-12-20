@@ -1,8 +1,6 @@
-use crate::{Error, Renderer, Result};
+use crate::Renderer;
+use plico_text::TextSystem;
 pub use plico_text::WindowsTextCacheStats;
-use plico_text::{ParagraphRequest, TextSystem};
-use std::{rc::Rc, sync::Arc};
-type RunImages = Vec<(peniko::ImageData, [i32; 2])>;
 impl Renderer {
     /// Inspect the native layout and raster cache.
     pub fn windows_text_cache_stats(&self) -> WindowsTextCacheStats {
@@ -10,22 +8,12 @@ impl Renderer {
             .as_ref()
             .map_or_else(Default::default, TextSystem::cache_stats)
     }
-    pub(crate) fn windows_paragraph_images(
-        &mut self,
-        request: Arc<ParagraphRequest>,
-        scale: f64,
-        phase: f64,
-        unhinted: bool,
-        visible: impl FnOnce([f32; 4]) -> bool,
-    ) -> Result<Option<Rc<RunImages>>> {
-        self.text_system()?
-            .paragraph_images(request, scale, phase, unhinted, visible)
-            .map_err(|source| Error::Paragraph { source })
-    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plico_text::ParagraphRequest;
+    use std::sync::Arc;
     #[test]
     #[ignore = "requires a Windows GPU adapter and installed system fonts"]
     fn offscreen_paragraphs_do_not_generate_native_coverage() {

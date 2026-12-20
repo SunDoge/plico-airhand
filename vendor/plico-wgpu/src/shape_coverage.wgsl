@@ -33,12 +33,29 @@ fn shadow_corner_curve(len: f32, rho: f32) -> f32 {
     return len + 1. - 1. / (1. - rho * rho * min(len, 1.) * polynomial);
 }
 
+// When the corner fits, the default smoothing has no circular blend.
+fn continuous_field(p: vec2f, half_size: vec2f, extent: f32) -> f32 {
+    let u = half_size - abs(p);
+    let edge = -min(u.x, u.y);
+    if u.x >= extent || u.y >= extent {
+        return edge;
+    }
+    let a = vec2f(1.) - u / extent;
+    let high = max(a.x, a.y);
+    if high <= 0. {
+        return edge;
+    }
+    let curve = shadow_corner_curve(length(a), min(a.x, a.y) / high);
+    return max(edge, extent * (curve - 1.));
+}
+
 fn shadow_contour_field(p: vec2<f32>, size: vec2<f32>, radius: f32, smoothing: f32) -> f32 {
     let u = size * 0.5 - abs(p);
     let edge = -min(u.x, u.y);
     if radius <= 0.0 {
         return edge;
     }
+    let extent = 1.528665 * radius;
     var circular = edge;
     if u.x < radius && u.y < radius {
         circular = max(circular, length(max(vec2<f32>(radius) - u, vec2<f32>(0.0))) - radius);
@@ -47,7 +64,6 @@ fn shadow_contour_field(p: vec2<f32>, size: vec2<f32>, radius: f32, smoothing: f
         // Fully rounded controls remain true circles/capsules.
         return circular;
     }
-    let extent = 1.528665 * radius;
     var continuous = edge;
     if u.x < extent && u.y < extent {
         let a = max(vec2<f32>(1.0) - u / extent, vec2<f32>(0.0));
@@ -85,6 +101,17 @@ fn shadow_contour_coverage(p: vec2f, size: vec2f, r: f32, smoothing: f32) -> f32
         return plico_shape_coverage(p, size, vec4f(0.));
     }
     let centered = p - size * 0.5;
+    // Select the compact field once for all five antialiasing samples.
+    let half_size = size * 0.5;
+    let extent = 1.528665 * r;
+    if smoothing == 1. && extent <= min(half_size.x, half_size.y) {
+        let value = continuous_field(centered, half_size, extent);
+        let dx = continuous_field(centered + vec2f(0.25, 0.), half_size, extent)
+            - continuous_field(centered - vec2f(0.25, 0.), half_size, extent);
+        let dy = continuous_field(centered + vec2f(0., 0.25), half_size, extent)
+            - continuous_field(centered - vec2f(0., 0.25), half_size, extent);
+        return clamp(0.5 - value / max(length(vec2f(dx, dy)) * 2., 0.00001), 0., 1.);
+    }
     let value = shadow_contour_field(centered, size, r, smoothing);
     let dx = shadow_contour_field(centered + vec2f(0.25, 0.), size, r, smoothing)
         - shadow_contour_field(centered - vec2f(0.25, 0.), size, r, smoothing);

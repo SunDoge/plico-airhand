@@ -140,26 +140,20 @@ impl PositionedGlyphAtlas {
 #[cfg(test)]
 mod tests {
     use crate::image::{ImageQuad, PositionedGlyph};
+    use crate::render_fixture::render_draws;
     use crate::{Draw, Quad, Renderer};
-    use peniko::{Blob, ImageAlphaType, ImageData, ImageFormat, ImageQuality};
-    use std::sync::Arc;
+    use peniko::ImageQuality;
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn positioned_glyph_pressure_keeps_live_tiles_and_reclaims_inactive_page() {
         const SIDE: u32 = 128;
         const LAST: usize = (super::MAX_HEIGHT / SIDE * 4) as usize;
         let images = (0..=LAST as u8)
             .map(|index| {
-                let source = ImageData {
-                    data: Blob::new(Arc::new(
-                        [index * 3, 30, 150, 255].repeat((SIDE * SIDE) as usize),
-                    )),
-                    format: ImageFormat::Rgba8,
-                    alpha_type: ImageAlphaType::AlphaPremultiplied,
-                    width: SIDE,
-                    height: SIDE,
-                };
+                let source = crate::image::premultiplied_rgba(
+                    [SIDE, SIDE],
+                    [index * 3, 30, 150, 255].repeat((SIDE * SIDE) as usize),
+                );
                 let rect = [
                     f32::from(index % 4) * SIDE as f32,
                     f32::from(index / 4) * SIDE as f32,
@@ -176,16 +170,13 @@ mod tests {
             .iter()
             .map(|image| Draw::PositionedGlyph(PositionedGlyph(image)))
             .collect();
-        let mut expected = pollster::block_on(Renderer::new()).unwrap();
-        let mut actual = pollster::block_on(Renderer::new()).unwrap();
+        let (mut expected, mut actual) = Renderer::test_pair();
         // Four columns touch their neighbors and the atlas edges. Their
         // different colors reveal any cross-tile sampling.
         let size = [super::WIDTH, super::MAX_HEIGHT + SIDE];
         let bg = [0.; 4];
-        let full = expected.render_items(&reference, size, bg, 0.).unwrap();
-        let last = expected
-            .render_items(&reference[LAST..], size, bg, 0.)
-            .unwrap();
+        let full = render_draws(&mut expected, &reference, size, bg);
+        let last = render_draws(&mut expected, &reference[LAST..], size, bg);
         for _ in super::INITIAL_HEIGHT.trailing_zeros()..=super::MAX_HEIGHT.trailing_zeros() {
             assert_eq!(actual.render_items(&atlas, size, bg, 0.).unwrap(), full);
         }

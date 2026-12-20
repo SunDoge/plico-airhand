@@ -155,11 +155,47 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render_fixture::{render_against, render_full};
     use kurbo::Affine;
     use plico_renderer::{Scene, ShaderEffectId, ShaderEffectSource, TextContext};
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
+    fn visible_idle_keeps_glass_pipeline_without_holding_surface_resources(mut renderer: Renderer) {
+        let mut text = TextContext::new();
+        let mut paint = plico_renderer::widget::PaintContext::new(48., 32., 1., &mut text);
+        let source =
+            ShaderEffectSource::with_backdrop(plico_renderer::shader::LIQUID_GLASS_WGSL, true)
+                .unwrap()
+                .with_backdrop_prefilter(Some(10.))
+                .unwrap()
+                .with_builtin(Some(plico::ShaderBuiltin::LiquidGlass))
+                .unwrap();
+        let mut values = [0.; 20];
+        values[0] = 8.;
+        values[13] = 1.;
+        paint.draw_shader_effect(ShaderEffectId::new(), source, 0., values.into());
+        let scene = paint.finish();
+        let draw = |renderer: &mut Renderer| {
+            render_against(renderer, &scene, [48, 32], [0.25, 0., 0.5, 1.])
+        };
+        let pixels = draw(&mut renderer);
+        assert_eq!(renderer.effect_cache_stats().2, 1);
+        renderer.trim_derived_caches(true).unwrap();
+        assert_eq!(renderer.effect_cache_stats(), (0, 0, 1));
+        assert_eq!(
+            renderer.effects.as_ref().unwrap().direct_uniform_stats().0,
+            0
+        );
+        #[cfg(all(feature = "profiling", feature = "surface"))]
+        crate::window_profile::take_pipeline_ms();
+        assert_eq!(draw(&mut renderer), pixels);
+        #[cfg(all(feature = "profiling", feature = "surface"))]
+        assert_eq!(crate::window_profile::take_pipeline_ms(), 0.);
+        renderer.trim_caches().unwrap();
+        assert_eq!(renderer.effect_cache_stats(), (0, 0, 0));
+    }
+
+    #[plico_test::gpu]
     fn backdrop_views_keep_their_array_layer_and_mip_range() {
         use crate::backdrop_pool::{Kind, Pool};
 
@@ -184,8 +220,7 @@ mod tests {
         assert_ne!(replacement.sampled_view(0, 3), left);
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn backdrop_pool_never_carries_unsubmitted_captures() {
         use crate::backdrop_gaussian::ReadKey;
         use crate::backdrop_pool::{Kind, Pool, SnapshotKey};
@@ -236,8 +271,7 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn backdrop_uniforms_stay_distinct_across_pages_and_frames() {
         let source = ShaderEffectSource::with_backdrop(
             "fn plico_effect(uv:vec2f)->vec4f {
@@ -270,9 +304,7 @@ mod tests {
                     )),
                 );
             }
-            let pixels = renderer
-                .render_scene(&scene, size, [0.25, 0., 0.5, 1.], false)
-                .unwrap();
+            let pixels = render_against(&mut renderer, &scene, size, [0.25, 0., 0.5, 1.]);
             for index in 0..32 {
                 let offset = ((index / 8 * 32 + 16) * size[0] as usize + index % 8 * 32 + 16) * 4;
                 assert_eq!(&pixels[offset..offset + 4], &[64, green(index), 128, 255]);
@@ -280,8 +312,7 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn backdrop_binding_paths_preserve_pixels_and_reuse() {
         check_backdrop_bindings(None, false, 32);
         check_backdrop_bindings(Some(8.), false, 32);
@@ -365,8 +396,7 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn fixed_gaussian_backdrops_match_full_replay() {
         for (clean_inputs, varied_underlay) in [(true, false), (false, false), (false, true)] {
             check_fixed_gaussian_snapshots(clean_inputs, varied_underlay);
@@ -393,11 +423,8 @@ mod tests {
                     for index in 0..panes {
                         let x = f64::from(index % columns * spacing + 8);
                         let y = f64::from(index / columns * spacing + 8);
-                        scene.fill(
-                            peniko::Fill::NonZero,
-                            Affine::IDENTITY,
+                        scene.fill_shape(
                             peniko::Color::from_rgb8((index * 73) as u8, (index * 17) as u8, 190),
-                            None,
                             &kurbo::Rect::new(x, y, x + 18., y + 18.),
                         );
                     }
@@ -422,9 +449,7 @@ mod tests {
             ];
             let mut reference = pollster::block_on(Renderer::new()).unwrap();
             let expected = [0, 1].map(|phase| {
-                reference
-                    .render_scene(&scenes[phase], size, backgrounds[phase], false)
-                    .unwrap()
+                render_against(&mut reference, &scenes[phase], size, backgrounds[phase])
             });
             assert_ne!(
                 expected[0], expected[1],
@@ -451,10 +476,8 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
-    fn sampled_effect_binding_follows_the_output_texture() {
-        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    #[plico_test::gpu]
+    fn sampled_effect_binding_follows_the_output_texture(mut renderer: Renderer) {
         let mut text = TextContext::new();
         let id = ShaderEffectId::new();
         let source = ShaderEffectSource::new(
@@ -489,8 +512,7 @@ mod tests {
         assert!(!std::rc::Rc::ptr_eq(&original, &resized));
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn offscreen_uniform_pages_render_after_an_abandoned_frame() {
         let source = ShaderEffectSource::new(
             "fn plico_effect(_uv:vec2f)->vec4f {return vec4f(plico.values[0].x,0.,0.,1.);}",
@@ -521,7 +543,7 @@ mod tests {
                 #[cfg(not(feature = "surface"))]
                 drop(commands);
             }
-            let pixels = renderer.render_scene(scene, size, [0.; 4], false).unwrap();
+            let pixels = render_full(&mut renderer, scene, size);
             for pane in 0..33 {
                 let offset = pane * 16;
                 assert_eq!(
@@ -532,8 +554,7 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn offscreen_effect_binding_reuse_preserves_animated_uniforms() {
         const SIZE: [u32; 2] = [128, 128];
         let mut text = TextContext::new();

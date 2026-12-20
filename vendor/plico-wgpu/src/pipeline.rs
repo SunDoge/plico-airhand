@@ -31,6 +31,8 @@ pub(crate) fn compute(
     module: &wgpu::ShaderModule,
     constants: &[(&str, f64)],
 ) -> wgpu::ComputePipeline {
+    #[cfg(all(feature = "profiling", feature = "surface"))]
+    let _timer = crate::window_profile::PipelineTimer::start();
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(label),
         layout: None,
@@ -50,9 +52,36 @@ pub fn fullscreen_color(
     label: &str,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
+    target: (wgpu::TextureFormat, Option<wgpu::BlendState>),
+    entry_points: (&str, &str),
+    constants: &[(&str, f64)],
+) -> wgpu::RenderPipeline {
+    #[cfg(all(feature = "profiling", feature = "surface"))]
+    let _timer = crate::window_profile::PipelineTimer::start();
+    color_pipeline(
+        device,
+        label,
+        layout,
+        shader,
+        target,
+        entry_points,
+        constants,
+        &[],
+    )
+}
+
+/// Single color attachment shared by fullscreen and instanced passes.
+/// Callers own profiling scopes so pipeline warm-up retains its timing boundaries.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn color_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
     (format, blend): (wgpu::TextureFormat, Option<wgpu::BlendState>),
     (vertex, fragment): (&str, &str),
     constants: &[(&str, f64)],
+    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -61,7 +90,7 @@ pub fn fullscreen_color(
             module: shader,
             entry_point: Some(vertex),
             compilation_options: Default::default(),
-            buffers: &[],
+            buffers,
         },
         primitive: Default::default(),
         depth_stencil: None,

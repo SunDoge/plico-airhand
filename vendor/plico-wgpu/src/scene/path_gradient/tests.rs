@@ -1,4 +1,5 @@
 use super::*;
+use crate::render_fixture::render_full;
 use crate::{Draw, Renderer, image::CoverageTint};
 use kurbo::{BezPath, Circle, Stroke};
 use peniko::{Color, Fill, Gradient};
@@ -10,13 +11,7 @@ fn translation_alone_does_not_start_gpu_paint() {
     let gradient =
         Gradient::new_linear((0., 0.), (20., 20.)).with_stops([Color::BLACK, Color::WHITE]);
     for transform in [Affine::IDENTITY, Affine::translate((0.25, 1.))] {
-        scene.fill(
-            Fill::NonZero,
-            transform,
-            &gradient,
-            None,
-            &Circle::new((16., 16.), 10.),
-        );
+        scene.fill_transformed(transform, &gradient, &Circle::new((16., 16.), 10.));
     }
     let [before, after] = &scene.commands[..] else {
         unreachable!("two fills");
@@ -25,8 +20,7 @@ fn translation_alone_does_not_start_gpu_paint() {
     assert!(AnimatedGradient::tracks_recolor(after, before, true));
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn radial_recolor_matches_cpu_under_similarity_transforms() {
     let size = [144, 104];
     let mut gpu = pollster::block_on(Renderer::new()).unwrap();
@@ -86,8 +80,8 @@ fn radial_recolor_matches_cpu_under_similarity_transforms() {
                 }
                 _ => None,
             });
-            let actual = gpu.render_scene(&scene, size, [0.; 4], false).unwrap();
-            let expected = cpu.render_scene(&scene, size, [0.; 4], false).unwrap();
+            let actual = render_full(&mut gpu, &scene, size);
+            let expected = render_full(&mut cpu, &scene, size);
             let max = actual
                 .iter()
                 .zip(&expected)
@@ -110,8 +104,7 @@ fn radial_recolor_matches_cpu_under_similarity_transforms() {
     }
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn sweep_recolor_matches_cpu_at_rotated_and_mirrored_seams() {
     let size = [144, 104];
     let mut gpu = pollster::block_on(Renderer::new()).unwrap();
@@ -162,8 +155,8 @@ fn sweep_recolor_matches_cpu_at_rotated_and_mirrored_seams() {
                     }
                     _ => None,
                 });
-                let actual = gpu.render_scene(&scene, size, [0.; 4], false).unwrap();
-                let expected = cpu.render_scene(&scene, size, [0.; 4], false).unwrap();
+                let actual = render_full(&mut gpu, &scene, size);
+                let expected = render_full(&mut cpu, &scene, size);
                 let max = actual
                     .iter()
                     .zip(&expected)
@@ -197,13 +190,7 @@ fn sweep_center_on_a_pixel_stays_on_the_cpu() {
             Color::WHITE,
             Color::BLACK,
         ]);
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            &gradient,
-            None,
-            &Circle::new(center, 16.),
-        );
+        scene.fill_shape(&gradient, &Circle::new(center, 16.));
         assert_eq!(
             AnimatedGradient::new(&scene.commands[0], viewport).is_some(),
             accelerated
@@ -211,8 +198,7 @@ fn sweep_center_on_a_pixel_stays_on_the_cpu() {
     }
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn gpu_path_gradient_matches_cpu_and_reuses_coverage_after_recolor() {
     let size = [144, 104];
     let mut gpu = pollster::block_on(Renderer::new()).unwrap();
@@ -279,7 +265,7 @@ fn gpu_path_gradient_matches_cpu_and_reuses_coverage_after_recolor() {
                 Affine::translate((2.75, -3.25))
             });
             let mut scene = Scene::new();
-            scene.push_clip_layer(Affine::IDENTITY, &Circle::new((74., 53.), 48.));
+            scene.push_clip(&Circle::new((74., 53.), 48.));
             scene.fill(Fill::EvenOdd, transform, &gradient, brush_transform, &shape);
             scene.stroke(
                 &Stroke::new(3.5).with_dashes(0.5, [5., 4.]),
@@ -314,11 +300,11 @@ fn gpu_path_gradient_matches_cpu_and_reuses_coverage_after_recolor() {
                 }
                 mask_id = Some(ids);
             }
-            let actual = gpu.render_scene(&scene, size, [0.; 4], false).unwrap();
+            let actual = render_full(&mut gpu, &scene, size);
             if uses_gpu && i != 1 && i != 3 {
                 assert_eq!(gpu.image_upload_bytes(), upload_bytes);
             }
-            let expected = cpu.render_scene(&scene, size, [0.; 4], false).unwrap();
+            let expected = render_full(&mut cpu, &scene, size);
             let max = actual
                 .iter()
                 .zip(&expected)

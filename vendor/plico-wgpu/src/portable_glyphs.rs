@@ -7,7 +7,7 @@
 
 use crate::byte_lru::ByteLru;
 use crate::glyph_raster::{
-    MAX_RASTER_BYTES, Raster, RasterKey, integer_origin, position_glyphs, translated_bounds,
+    MAX_RASTER_BYTES, Raster, RasterKey, position_glyphs, raster_origin, translated_bounds,
     unsupported,
 };
 use crate::{Error, Result};
@@ -119,6 +119,7 @@ impl GlyphCache {
             transform,
             glyph_transform,
             glyphs,
+            offset,
         } = command
         else {
             return Err(unsupported("expected positioned glyphs"));
@@ -162,7 +163,7 @@ impl GlyphCache {
                 reason: "invalid positioned glyph transform or alpha".into(),
             });
         }
-        let shift = integer_origin([a, b, c, d, x, y], glyphs.first());
+        let shift = raster_origin([a, b, c, d, x, y], glyphs.first(), *offset);
         let [ra, rb, rc, rd, re, rf] = crate::glyph_transform::normalized_glyph_transform(
             [a, b, c, d],
             scale,

@@ -1,5 +1,6 @@
 use super::Renderer;
 use crate::image::{ImageSampling, premultiplied_rgba};
+use crate::render_fixture::render_full;
 use peniko::{Extend, ImageData, ImageQuality};
 use std::sync::Arc;
 
@@ -26,8 +27,7 @@ fn upload(renderer: &mut Renderer, image: &ImageData) {
         .unwrap();
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn warm_image_cache_hits_do_not_upload_again() {
     const FRAMES: usize = 4;
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
@@ -51,10 +51,8 @@ fn warm_image_cache_hits_do_not_upload_again() {
     assert_eq!(hits, (FRAMES * sources.len()) as u64);
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
-fn retained_images_survive_without_draws_and_retired_images_are_reclaimed() {
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+#[plico_test::gpu]
+fn retained_images_survive_without_draws_and_retired_images_are_reclaimed(mut renderer: Renderer) {
     let retained = source();
     let retired = source();
     let idle = source();
@@ -87,10 +85,8 @@ fn retained_images_survive_without_draws_and_retired_images_are_reclaimed() {
     assert_eq!(renderer.image_cache_stats().2, uploads + 1);
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
-fn retained_source_stamps_do_not_hide_a_reusable_allocation() {
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+#[plico_test::gpu]
+fn retained_source_stamps_do_not_hide_a_reusable_allocation(mut renderer: Renderer) {
     let retained = source();
     let released = source();
     renderer.images.begin_frame(None);
@@ -110,8 +106,7 @@ fn retained_source_stamps_do_not_hide_a_reusable_allocation() {
     assert_eq!(renderer.image_cache_stats().0, 2);
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn one_large_upload_can_evict_multiple_older_textures() {
     const MIB: usize = 1024 * 1024;
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
@@ -138,8 +133,7 @@ fn one_large_upload_can_evict_multiple_older_textures() {
     assert_eq!(renderer.image_cache_stats().2, uploads);
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn pressure_reuses_compatible_textures_with_live_cpu_snapshots() {
     use kurbo::Affine;
     use plico_renderer::Scene;
@@ -151,9 +145,7 @@ fn pressure_reuses_compatible_textures_with_live_cpu_snapshots() {
     let render = |renderer: &mut Renderer, image: &ImageData| {
         let mut scene = Scene::new();
         scene.draw_image(image.into(), Affine::IDENTITY);
-        renderer
-            .render_scene(&scene, [1, 1], [0.; 4], false)
-            .unwrap()
+        render_full(renderer, &scene, [1, 1])
     };
     let mut warmup = Scene::new();
     for (index, image) in images[..256].iter().enumerate() {
@@ -162,9 +154,7 @@ fn pressure_reuses_compatible_textures_with_live_cpu_snapshots() {
             Affine::translate(((index % 16) as f64, (index / 16) as f64)),
         );
     }
-    let pixels = renderer
-        .render_scene(&warmup, [16, 16], [0.; 4], false)
-        .unwrap();
+    let pixels = render_full(&mut renderer, &warmup, [16, 16]);
     assert!(
         pixels
             .as_chunks::<4>()
@@ -189,15 +179,12 @@ fn pressure_reuses_compatible_textures_with_live_cpu_snapshots() {
     let mut scene = Scene::new();
     scene.draw_image((&new).into(), Affine::IDENTITY);
     scene.draw_image((&images[2]).into(), Affine::translate((1., 0.)));
-    let pixels = renderer
-        .render_scene(&scene, [2, 1], [0.; 4], false)
-        .unwrap();
+    let pixels = render_full(&mut renderer, &scene, [2, 1]);
     assert_eq!(&pixels[..4], new.data.data());
     assert_eq!(&pixels[4..], images[2].data.data());
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn prepared_image_sources_follow_the_current_frame_after_switches_and_trim() {
     use super::DrawSource;
     use kurbo::Affine;
@@ -234,8 +221,7 @@ fn prepared_image_sources_follow_the_current_frame_after_switches_and_trim() {
     assert!(renderer.images.retains_source(second_id));
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn unchanged_mask_liveness_keeps_all_cached_masks() {
     use rustc_hash::FxHashSet;
 
@@ -258,10 +244,8 @@ fn unchanged_mask_liveness_keeps_all_cached_masks() {
     }
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
-fn transient_masks_recheck_liveness_when_sources_or_tiles_change() {
-    let renderer = pollster::block_on(Renderer::new()).unwrap();
+#[plico_test::gpu]
+fn transient_masks_recheck_liveness_when_sources_or_tiles_change(renderer: Renderer) {
     let mut atlas =
         crate::path_atlas::MaskAtlas::new(&renderer.device, &renderer.atlas_texture.layout);
     let [kept, removed, added] = [source(), source(), source()];

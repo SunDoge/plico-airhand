@@ -112,8 +112,7 @@ pub(crate) fn bytes(width: u32, height: u32, levels: u32) -> u64 {
 mod tests {
     use super::*;
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn render_prefilter_reuses_views_and_bindings_until_snapshot_replacement() {
         use crate::backdrop_pool::{Kind, Pool};
 

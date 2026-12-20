@@ -69,6 +69,9 @@ Section "Airhand" SEC_MAIN
 
   SetOutPath "$INSTDIR"
   File /oname=Airhand-LICENSE.txt "${AIRHAND_LICENSE}"
+  File "${GST_DIR}\*.dll"
+  File /r "${GST_DIR}\gstreamer-1.0"
+  File /r "${GST_DIR}\gst-licenses"
   File /oname=Airhand.exe "${AIRHAND_EXE}"
 
   DetailPrint "Installing the Airhand system service..."
@@ -123,6 +126,9 @@ Section "Uninstall"
   Delete "$INSTDIR\config.toml"
   Delete "$INSTDIR\Airhand-LICENSE.txt"
   Delete "$INSTDIR\Airhand.exe"
+  !include "${GST_CLEANUP}"
+  RMDir /r "$INSTDIR\gstreamer-1.0"
+  RMDir /r "$INSTDIR\gst-licenses"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 SectionEnd

@@ -1,7 +1,7 @@
 //! Bounded native raster fallback for externally shaped glyph runs.
 use crate::byte_lru::ByteLru;
 use crate::glyph_raster::{
-    MAX_RASTER_BYTES, Raster, RasterKey, integer_origin, position_glyphs, translated_bounds,
+    MAX_RASTER_BYTES, Raster, RasterKey, position_glyphs, raster_origin, translated_bounds,
     unsupported,
 };
 use crate::{Error, Result};
@@ -39,6 +39,20 @@ impl Default for GlyphCache {
     }
 }
 impl GlyphCache {
+    // A short pause should not make a visible window pay for every Cairo
+    // glyph again. Keep the MRU bitmaps and small native font working sets.
+    // Explicit trims and occlusion still discard the entire cache.
+    pub(crate) fn trim_visible(&mut self) {
+        self.rasters.trim_to_bytes(4 * 1024 * 1024);
+        self.measured_ink.clear();
+        self.glyph_scratch = Vec::new();
+        if self.font_bytes > 1024 * 1024 {
+            self.fonts.clear();
+            self.sources.clear();
+            self.font_bytes = 0;
+        }
+    }
+
     #[cfg(feature = "system-text")]
     pub(crate) fn measure_ink(&mut self, command: &PaintCommand) -> Option<Rect> {
         let Some((_, ink)) = self.raster(command, Rect::ZERO).ok()? else {
@@ -71,6 +85,7 @@ impl GlyphCache {
             transform,
             glyph_transform,
             glyphs,
+            offset,
         } = command
         else {
             return Err(unsupported("expected positioned glyphs"));
@@ -130,7 +145,7 @@ impl GlyphCache {
         } else {
             None
         };
-        let shift = integer_origin([a, b, c, d, x, y], first);
+        let shift = raster_origin([a, b, c, d, x, y], first, *offset);
         let mut color = color.components;
         color[3] *= brush_alpha;
         // Reuse the physical-position buffer for lookups, like MyGO's

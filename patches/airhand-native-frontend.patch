@@ -1,8 +1,33 @@
+diff --git a/client/src-tauri/Cargo.toml b/client/src-tauri/Cargo.toml
+index f15071b..addd815 100644
+--- a/client/src-tauri/Cargo.toml
++++ b/client/src-tauri/Cargo.toml
+@@ -22,7 +22,7 @@ pkg-config = "0.3"
+ airhand-proto = { path = "../../crates/airhand-proto" }
+ # 与中转服务器的连接、控制端会话，控制台的 WebSocket 协议（与网页控制台共用）
+ airhand-link = { path = "../../crates/airhand-link", features = ["console"] }
+-tauri = { version = "2", features = ["tray-icon", "image-png"] }
++tauri = { version = "2", features = ["image-png"] }
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process"] }
+@@ -54,6 +54,11 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
+ semver = "1"
+ sha2 = "0.10"
+ 
++# The native macOS frontend owns the tray. Linking two tray-icon versions
++# would register the same Objective-C class twice.
++[target.'cfg(not(target_os = "macos"))'.dependencies]
++tauri = { version = "2", features = ["tray-icon"] }
++
+ [target.'cfg(windows)'.dependencies]
+ # 注册表：虚拟显示器驱动的设置（src/host/virtual_display/device.rs）、登录的用户的设置（src/winsvc/user.rs）
+ winreg = "0.56"
 diff --git a/client/src-tauri/src/config.rs b/client/src-tauri/src/config.rs
-index 7b9c2d9..65afe9e 100644
+index 977003d..d9bb72d 100644
 --- a/client/src-tauri/src/config.rs
 +++ b/client/src-tauri/src/config.rs
-@@ -1008,7 +1008,7 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
+@@ -1033,7 +1033,7 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
          put_trust(&mut doc, &server, &fp);
      }
      // 端到端加密的身份、配对码、配对过的控制端：丢了的话控制端会认为本机"身份变了"，配对过的也要重新配对
@@ -11,7 +36,7 @@ index 7b9c2d9..65afe9e 100644
          if let Some(item) = old.get(key).filter(|i| i.is_table()) {
              doc[key] = item.clone();
          }
-@@ -1197,6 +1197,83 @@ pub fn save_autostart(on: bool) -> Result<()> {
+@@ -1230,6 +1230,83 @@ pub fn save_autostart(on: bool) -> Result<()> {
      })
  }
  
@@ -95,7 +120,7 @@ index 7b9c2d9..65afe9e 100644
  /// macOS：还没有按默认打开过登录时自动启动（配置文件里还没有 `autostart`）。
  ///
  /// macOS 的模板里没有这一项：第一次从"应用程序"文件夹运行时，Airhand 和 Windows 一样默认打开登录时自动启动，
-@@ -2054,6 +2131,51 @@ mod tests {
+@@ -2121,6 +2198,51 @@ mod tests {
          assert!(parse(&again).is_ok());
      }
  
@@ -147,19 +172,19 @@ index 7b9c2d9..65afe9e 100644
      #[test]
      fn fingerprint_check_matches_the_parser() {
          let hex = "ab".repeat(32);
-@@ -2394,6 +2516,11 @@ mod tests {
+@@ -2480,6 +2602,11 @@ mod tests {
+             quality: None,
              mouse: None,
              swap_ctrl_command: false,
-             host_key: None,
 +            clipboard_sync: true,
 +            audio_enabled: true,
 +            mic_enabled: false,
 +            av_sync_enabled: false,
 +            view_original: false,
-         }
-     }
- 
-@@ -2713,6 +2840,8 @@ mod tests {
+             auto_privacy: true,
+             auto_host_mute: true,
+             view_style: Some(crate::devices::ViewStyle::Native { percent: 75 }),
+@@ -2823,6 +2950,8 @@ mod tests {
              secret: [3; 16],
          };
          save_code(Some(code)).unwrap();
@@ -168,7 +193,7 @@ index 7b9c2d9..65afe9e 100644
          let mut d = device("482913");
          save_devices(&crate::devices::for_file(vec![d.clone()]).unwrap()).unwrap();
          // 旧版没有写 server 的设备归主服务器，不属于新增的任何服务器。
-@@ -2731,6 +2860,8 @@ mod tests {
+@@ -2841,6 +2970,8 @@ mod tests {
          let text = read_text().unwrap();
          assert!(text.starts_with("# Airhand"));
          assert_eq!(parse(&text).unwrap().code(), Some(code));
@@ -177,7 +202,7 @@ index 7b9c2d9..65afe9e 100644
          assert_eq!(crate::devices::load(), vec![d.clone()]);
  
          // 手动给设备起了个名字，然后整个目录被删掉
-@@ -2748,6 +2879,8 @@ mod tests {
+@@ -2858,6 +2989,8 @@ mod tests {
          wait_for("the directory to be recreated", &|| file.exists());
          assert_eq!(crate::devices::load(), vec![d]);
          assert_eq!(parse(&read_text().unwrap()).unwrap().code(), Some(code));
@@ -187,23 +212,22 @@ index 7b9c2d9..65afe9e 100644
          {
              assert_eq!(mode(&file), 0o600);
 diff --git a/client/src-tauri/src/devices.rs b/client/src-tauri/src/devices.rs
-index 9ced284..72f15e1 100644
+index af4ae13..191747d 100644
 --- a/client/src-tauri/src/devices.rs
 +++ b/client/src-tauri/src/devices.rs
-@@ -9,6 +9,9 @@
+@@ -9,6 +9,8 @@
  //! last_used = 2026-11-08T10:20:30Z
  //! quality = { fps = 30, bitrate_kbps = 4000, max_short = 1080, adaptive = true, codec = "h264" }
  //! mouse = "game"
-+//! quality = { fps = 30, bitrate_kbps = 4000, max_short = 1080, adaptive = true, codec = "h264", priority = "clarity" }
 +//! audio_enabled = false
 +//! mic_enabled = true
- //! resume = "q83vEjRWeJCrze8SNFZ4kA=="
- //! host_key = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
- //! ```
-@@ -77,6 +80,21 @@ pub struct Device {
-     pub mouse: Option<String>,
+ //! auto_privacy = true
+ //! auto_host_mute = true
+ //! view_style = { mode = "native", percent = 150 }
+@@ -92,6 +94,21 @@ pub struct Device {
+     /// 普通桌面的虚拟屏请求。Windows 读回的实际值、扩展屏的握手尺寸都不保存在这里。
      #[serde(default)]
-     pub swap_ctrl_command: bool,
+     pub virtual_display: Option<VirtualDisplaySettings>,
 +    /// 每台设备独立的控制偏好。没有这些字段的旧配置沿用界面原来的默认值。
 +    #[serde(default = "enabled")]
 +    pub clipboard_sync: bool,
@@ -221,11 +245,11 @@ index 9ced284..72f15e1 100644
 +    true
  }
  
- /// 认识的鼠标模式（自动是默认，不记）
-@@ -191,6 +209,26 @@ fn from_table(t: &Table) -> Option<Device> {
+ /// 本地显示方式，默认的适应窗口不写。固定倍率只接受显示方式菜单中的档位。
+@@ -231,6 +248,26 @@ fn from_table(t: &Table) -> Option<Device> {
              .map(Into::into),
          swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true),
-         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
+         auto_privacy: t.get("auto_privacy").and_then(Item::as_bool) == Some(true),
 +        clipboard_sync: t
 +            .get("clipboard_sync")
 +            .and_then(Item::as_bool)
@@ -246,10 +270,10 @@ index 9ced284..72f15e1 100644
 +            .get("view_original")
 +            .and_then(Item::as_bool)
 +            .unwrap_or(false),
-     })
- }
- 
-@@ -293,6 +331,21 @@ pub fn to_table(d: &Device) -> Option<Table> {
+         auto_host_mute: t.get("auto_host_mute").and_then(Item::as_bool) == Some(true),
+         view_style: t.get("view_style").and_then(view_style_from),
+         virtual_display: t.get("virtual_display").and_then(virtual_display_from),
+@@ -361,6 +398,21 @@ pub fn to_table(d: &Device) -> Option<Table> {
      if d.swap_ctrl_command {
          t["swap_ctrl_command"] = toml_edit::value(true);
      }
@@ -268,25 +292,25 @@ index 9ced284..72f15e1 100644
 +    if d.view_original {
 +        t["view_original"] = toml_edit::value(true);
 +    }
-     if let Some(r) = &d.resume {
-         t["resume"] = toml_edit::value(STANDARD.encode(r));
+     if d.auto_privacy {
+         t["auto_privacy"] = toml_edit::value(true);
      }
-@@ -391,6 +444,11 @@ mod tests {
+@@ -485,6 +537,11 @@ mod tests {
+             }),
              mouse: Some("game".into()),
              swap_ctrl_command: true,
-             host_key: Some("ab".repeat(32)),
 +            clipboard_sync: true,
 +            audio_enabled: true,
 +            mic_enabled: false,
 +            av_sync_enabled: false,
 +            view_original: false,
-         }
-     }
- 
-@@ -425,6 +483,11 @@ mod tests {
-     fn table_roundtrip() {
+             auto_privacy: true,
+             auto_host_mute: true,
+             view_style: Some(ViewStyle::Native { percent: 150 }),
+@@ -530,6 +587,11 @@ mod tests {
          let mut d = device("482913", 1_762_597_230_000);
          d.alias = Some("设计部".into());
+         d.quality.as_mut().unwrap().codec = Codec::AV1High;
 +        d.clipboard_sync = false;
 +        d.audio_enabled = false;
 +        d.mic_enabled = true;
@@ -295,7 +319,7 @@ index 9ced284..72f15e1 100644
          let t = to_table(&d).unwrap();
          assert_eq!(from_table(&t), Some(d.clone()));
          // 没有可选项的也行
-@@ -480,6 +543,11 @@ name = "no code"
+@@ -638,6 +700,11 @@ name = "no code"
          let list = entries(&doc);
          assert_eq!(list.len(), 3);
          assert_eq!(list[0].code, "123456");
@@ -305,13 +329,13 @@ index 9ced284..72f15e1 100644
 +        assert!(!list[0].av_sync_enabled);
 +        assert!(!list[0].view_original);
          assert_eq!(list[1].name, "Mac");
-         assert!(list[1].last_used > 0);
-         // 帧率超出范围：画质整个不要，用控制台的默认
+         assert!(list.iter().all(|d| !d.auto_privacy));
+         assert!(list.iter().all(|d| !d.auto_host_mute));
 diff --git a/client/src-tauri/src/host/mod.rs b/client/src-tauri/src/host/mod.rs
-index 42458a1..88a0112 100644
+index 1373b8f..ae706fc 100644
 --- a/client/src-tauri/src/host/mod.rs
 +++ b/client/src-tauri/src/host/mod.rs
-@@ -195,8 +195,20 @@ pub struct HostService {
+@@ -219,8 +219,20 @@ pub struct HostService {
  
  impl HostService {
      /// 启动被控端，状态写进 `hub` 的 [`AppStatus::host`](crate::status::AppStatus::host)。
@@ -333,7 +357,7 @@ index 42458a1..88a0112 100644
          clock::init();
          let lock_on_end = Some(ending::lock_on_end());
          // 不自动睡眠只有 macOS 有（菜单里只在知道现在的设置时显示）
-@@ -226,7 +238,7 @@ impl HostService {
+@@ -256,7 +268,7 @@ impl HostService {
          });
          let gate = DesktopGate::load(hub.clone());
          let (cmd, rx) = mpsc::unbounded_channel();
@@ -342,7 +366,7 @@ index 42458a1..88a0112 100644
          Self {
              task,
              cmd,
-@@ -264,6 +276,7 @@ async fn run(
+@@ -294,6 +306,7 @@ async fn run(
      gate: Arc<DesktopGate>,
      code: HostCode,
      mut cmds: mpsc::UnboundedReceiver<HostCmd>,
@@ -350,7 +374,7 @@ index 42458a1..88a0112 100644
  ) {
      // 上次意外退出时虚拟显示器还启用着、防窥撤下的本机显示器还没放回来：先恢复，再接会话
      let _ = tokio::task::spawn_blocking(virtual_display::recover).await;
-@@ -272,7 +285,10 @@ async fn run(
+@@ -302,7 +315,10 @@ async fn run(
          gate: gate.clone(),
          code: code.clone(),
      });
@@ -363,10 +387,10 @@ index 42458a1..88a0112 100644
      let mut terminals = host_terms.subscribe();
      loop {
 diff --git a/client/src-tauri/src/lib.rs b/client/src-tauri/src/lib.rs
-index 5a86e05..8c71186 100644
+index 0e10e59..8eff59c 100644
 --- a/client/src-tauri/src/lib.rs
 +++ b/client/src-tauri/src/lib.rs
-@@ -62,6 +62,559 @@ use host::{HostCmd, HostCode, HostService};
+@@ -68,6 +68,567 @@ use host::{HostCmd, HostCode, HostService};
  use i18n::Lang;
  use status::StatusHub;
  
@@ -389,6 +413,9 @@ index 5a86e05..8c71186 100644
 +    /// commands before a frontend creates any windows. Other platforms have no
 +    /// platform command-line role.
 +    pub fn platform_cli() -> Option<i32> {
++        if std::env::var_os("AIRHAND_LOG").is_some() {
++            crate::init_logging();
++        }
 +        #[cfg(windows)]
 +        {
 +            return crate::winsvc::cli();
@@ -669,7 +696,12 @@ index 5a86e05..8c71186 100644
 +    /// supported. Wayland must request through its live portal session.
 +    pub fn request_host_permissions() {
 +        #[cfg(target_os = "macos")]
-+        crate::host::macos::request_permissions();
++        crate::host::macos::request_screen_then(|| {
++            if crate::host::macos::screen_allowed() {
++                dispatch2::DispatchQueue::main()
++                    .exec_async(crate::host::macos::request_input_if_needed);
++            }
++        });
 +    }
 +
 +    pub fn open_host_permission_settings(kind: HostPermissionKind) {
@@ -926,28 +958,90 @@ index 5a86e05..8c71186 100644
  const CONSOLE: &str = "main";
  
  /// 登录时自动启动用的命令行参数：只在托盘里运行，不打开主窗口（Windows 的 Run 项带着它，见 `winsvc`）
+@@ -1372,6 +1933,7 @@ pub fn run() {
+             // macOS：第一次从"应用程序"文件夹运行（在 login_item_startup 记下 autostart 之前看）
+             #[cfg(target_os = "macos")]
+             let first_run = config::autostart_default_pending();
++            #[cfg(not(target_os = "macos"))]
+             if tray::available() {
+                 tray::create(&handle)?;
+             }
+@@ -1434,6 +1996,7 @@ pub fn run() {
+                 let mut host = None;
+                 loop {
+                     let st = rx.borrow_and_update().clone();
++                    #[cfg(not(target_os = "macos"))]
+                     tray::refresh(&handle, &st);
+                     // 主窗口的"本机"：只在变了的时候发（主窗口打开时自己取一次，见 host_state）
+                     let view = host_view(&handle.state::<AppState>());
+@@ -1712,8 +2275,6 @@ fn uninstall_app(app: &AppHandle) {
+     }
+     // 还没完全停下的被控端不能再把配置文件写回去，删掉也不再重新生成
+     config::freeze();
+-    // 菜单栏图标要在删偏好设置之前拿掉（见 tray::remove）
+-    tray::remove(app);
+     let plan = uninstall::Plan {
+         bundle: login_item::bundle(),
+         bundle_id: config::BUNDLE_ID.into(),
+diff --git a/client/src-tauri/src/tray.rs b/client/src-tauri/src/tray.rs
+index 20d88a8..5db2b16 100644
+--- a/client/src-tauri/src/tray.rs
++++ b/client/src-tauri/src/tray.rs
+@@ -15,6 +15,7 @@ use std::sync::OnceLock;
+ 
+ use tauri::image::Image;
+ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
++#[cfg(not(target_os = "macos"))]
+ use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+ use tauri::{AppHandle, Wry};
+ 
+@@ -82,6 +83,7 @@ pub fn available() -> bool {
+     true
+ }
+ 
++#[cfg(not(target_os = "macos"))]
+ pub fn create(app: &AppHandle) -> tauri::Result<TrayIcon> {
+     let st = AppStatus::default();
+     let builder = TrayIconBuilder::with_id(TRAY_ID);
+@@ -115,7 +117,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<TrayIcon> {
+ /// * macOS 卸载时：AppKit 移除图标时会改写 App 自己的偏好设置（清掉图标的位置等），要在删偏好设置之前做，
+ ///   删完之后再移除会留下一个空的偏好设置文件（见 `uninstall::remove_preferences`）；
+ /// * Windows 仅为当前用户安装的那一份让开时：被控端已经停了，菜单里的控制码、连接状态都不对了
+-#[cfg(any(target_os = "macos", windows))]
++#[cfg(windows)]
+ pub fn remove(app: &AppHandle) {
+     drop(app.remove_tray_by_id(TRAY_ID));
+ }
+@@ -399,6 +401,7 @@ fn controlled_by(st: &AppStatus) -> String {
+     }
+ }
+ 
++#[cfg(not(target_os = "macos"))]
+ pub fn refresh(app: &AppHandle, st: &AppStatus) {
+     let Some(tray) = app.tray_by_id(TRAY_ID) else {
+         return;
 diff --git a/client/src-tauri/src/winsvc/ipc.rs b/client/src-tauri/src/winsvc/ipc.rs
-index 294cdf7..a3d691a 100644
+index 0b5ab6a..ce89c10 100644
 --- a/client/src-tauri/src/winsvc/ipc.rs
 +++ b/client/src-tauri/src/winsvc/ipc.rs
-@@ -7,6 +7,7 @@
+@@ -8,6 +8,7 @@
  //! * 被控端 → 托盘：[`AgentStatus`]，连上时发一次，之后有变化就发；终端输出只回答请求它的托盘；
  //! * 托盘 → 被控端：[`ToAgent`]。
  
 +use std::collections::VecDeque;
+ use std::os::windows::io::AsRawHandle;
  use std::sync::Arc;
  use std::time::Duration;
- 
-@@ -531,6 +532,7 @@ async fn run(
+@@ -608,6 +609,7 @@ async fn run(
      let name = pipe_name(my_session());
      let mut seen_running = false;
-     // 断开期间选的界面语言、外观、软件光标、更新的设置：连上之后先发，不然就没记进配置文件
+     // 断开期间选的界面和更新偏好：连上之后先发，不然就没记进配置文件
 +    let mut pending_persistent = VecDeque::new();
      let mut lang = None;
      let mut theme = None;
      let mut software_cursor = None;
-@@ -544,8 +546,16 @@ async fn run(
-                     software_cursor.take(),
+@@ -623,8 +625,16 @@ async fn run(
+                     play_remote_sound.take(),
                      update.take(),
                  ];
 -                if let Err(e) =
@@ -965,15 +1059,15 @@ index 294cdf7..a3d691a 100644
                  {
                      debug!("lost the connection to the host: {e:#}");
                  }
-@@ -569,6 +579,7 @@ async fn run(
-                 ToAgent::SetTheme { .. } => theme = Some(msg),
+@@ -649,6 +659,7 @@ async fn run(
                  ToAgent::SetSoftwareCursor { .. } => software_cursor = Some(msg),
+                 ToAgent::SetPlayRemoteSound { .. } => play_remote_sound = Some(msg),
                  ToAgent::SetUpdate { .. } => update = Some(msg),
 +                _ if persistent(&msg) => pending_persistent.push_back(msg),
                  _ => {}
              }
          }
-@@ -597,6 +608,15 @@ async fn run(
+@@ -682,6 +693,15 @@ async fn run(
      }
  }
  
@@ -989,15 +1083,15 @@ index 294cdf7..a3d691a 100644
  /// 管道的所有者是不是 SYSTEM 或管理员（被控端以 SYSTEM 运行；普通用户开的管道属于这个用户）
  fn owned_by_system(handle: HANDLE) -> bool {
      unsafe {
-@@ -656,6 +676,7 @@ async fn talk(
+@@ -741,6 +761,7 @@ async fn talk(
      hub: &StatusHub,
      rx: &mut mpsc::UnboundedReceiver<ToAgent>,
      reads: &mut mpsc::Receiver<TerminalRead>,
 +    pending_persistent: &mut VecDeque<ToAgent>,
      seen_running: &mut bool,
-     first: [Option<ToAgent>; 4],
+     first: [Option<ToAgent>; 5],
  ) -> Result<()> {
-@@ -666,6 +687,10 @@ async fn talk(
+@@ -751,6 +772,10 @@ async fn talk(
      }
      // 同时只发一个读取请求，断管时丢掉等待中的回复，不把输出混进全局状态。
      let mut pending: Option<oneshot::Sender<Option<TerminalChunk>>> = None;
@@ -1008,7 +1102,7 @@ index 294cdf7..a3d691a 100644
      loop {
          tokio::select! {
              line = lines.next_line() => {
-@@ -697,7 +722,12 @@ async fn talk(
+@@ -782,7 +807,12 @@ async fn talk(
              }
              msg = rx.recv() => {
                  let Some(msg) = msg else { return Ok(()) };
@@ -1022,3 +1116,52 @@ index 294cdf7..a3d691a 100644
              }
              Some(read) = reads.recv(), if pending.is_none() => {
                  if !read.reply.is_closed() {
+@@ -1116,11 +1146,13 @@ mod tests {
+         let (_tx, mut rx) = mpsc::unbounded_channel();
+         let (reads, mut requests) = mpsc::channel(1);
+         let mut seen = false;
++        let mut pending = VecDeque::new();
+         let link = talk(
+             pipe,
+             &tray,
+             &mut rx,
+             &mut requests,
++            &mut pending,
+             &mut seen,
+             Default::default(),
+         );
+diff --git a/client/src-tauri/src/winsvc/mod.rs b/client/src-tauri/src/winsvc/mod.rs
+index 8fc9c34..74465ae 100644
+--- a/client/src-tauri/src/winsvc/mod.rs
++++ b/client/src-tauri/src/winsvc/mod.rs
+@@ -373,6 +373,16 @@ fn service_is_mine() -> Result<bool> {
+ static SERVICE_OP: Mutex<()> = Mutex::new(());
+ static QUITTING: AtomicBool = AtomicBool::new(false);
+ 
++// The native frontend drops its runtime synchronously during process shutdown.
++pub(crate) fn stop() -> Result<()> {
++    QUITTING.store(true, Ordering::Release);
++    let _op = SERVICE_OP.lock().unwrap();
++    if let Some(svc) = open_service(SERVICE_STOP | SERVICE_QUERY_STATUS)? {
++        stop_and_wait(&svc, Duration::from_secs(15))?;
++    }
++    Ok(())
++}
++
+ /// 启动服务（已经在运行时什么也不做）
+ pub fn start() -> Result<()> {
+     let _op = SERVICE_OP.lock().unwrap();
+@@ -392,13 +402,6 @@ pub fn quit(on_stopped: impl FnOnce() + Send + 'static) {
+         return;
+     }
+     std::thread::spawn(move || {
+-        let stop = || -> Result<()> {
+-            let _op = SERVICE_OP.lock().unwrap();
+-            if let Some(svc) = open_service(SERVICE_STOP | SERVICE_QUERY_STATUS)? {
+-                stop_and_wait(&svc, Duration::from_secs(15))?;
+-            }
+-            Ok(())
+-        };
+         if let Err(e) = stop() {
+             use windows::Win32::UI::WindowsAndMessaging::{
+                 MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,

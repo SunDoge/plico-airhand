@@ -1,6 +1,55 @@
 use super::ring::{coverage_ring_scissors, ring_scissors};
 use super::*;
 
+impl Instance {
+    /// Common geometry for a quad with no mask and full texture coordinates.
+    /// Draw-specific branches pack the remaining shader slots.
+    #[inline]
+    fn for_quad(q: &Quad, [width, height]: [u32; 2]) -> Self {
+        Self {
+            rect: q.rect,
+            clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
+            uv: [0., 0., 1., 1.],
+            clip_params: [f32::from(q.clip_antialias), 0., 0., 0.],
+            ..bytemuck::Zeroable::zeroed()
+        }
+    }
+}
+
+// Fuse only adjacent source-over draws. Keep both scene commands intact for
+// damage tracking, cached fragments and partial redraws.
+pub(super) fn merged_border_color(fill: &Quad, rim: &Quad) -> Option<[f32; 4]> {
+    if rim.border_width <= 0.
+        || fill.rect != rim.rect
+        || fill.radii != rim.radii
+        || fill.shadow_smoothing != rim.shadow_smoothing
+        || fill.clip != rim.clip
+        || fill.clip_radii != rim.clip_radii
+        || fill.clip_contour != rim.clip_contour
+        || fill.clip_antialias != rim.clip_antialias
+        || fill.colors[0] != fill.colors[1]
+        || rim.colors[0] != rim.colors[1]
+    {
+        return None;
+    }
+    if rim.shadow_smoothing > 0. {
+        Some(rim.colors[0])
+    } else {
+        (rim.colors[0][3] == 0.).then_some(rim.border_color)
+    }
+}
+
+fn merge_border(instance: &mut Instance, fill: &Quad, rim: &Quad) -> bool {
+    let Some(color) = merged_border_color(fill, rim) else {
+        return false;
+    };
+    instance.border = color;
+    instance.config[1] = rim.border_width;
+    // Negative gradient mode denotes a solid border painted over a full fill.
+    instance.clip_params[1] = -1.;
+    true
+}
+
 fn rect(rect: [f32; 4], inset: f32) -> Option<[f32; 4]> {
     let [x, y, width, height] = rect;
     let out = [x + inset, y + inset, x + width - inset, y + height - inset];
@@ -59,10 +108,15 @@ fn quad_visible(quad: &Quad, mask: Option<[f32; 4]>) -> Option<[f32; 4]> {
     clipped(rect(quad.rect, -fringe)?, quad.clip, mask)
 }
 
+pub(super) const MIN_COVER_AREA: f32 = 64. * 64.;
+
 /// The rectangle whose covered pixel samples are certainly opaque. One pixel
 /// of slack excludes the quad's antialiased edge and any fractional clip edge.
 fn opaque_core(quad: &Quad, masked: bool) -> Option<[f32; 4]> {
-    if masked
+    // As in Rune, reserve occlusion planning for substantial covers. Test
+    // the cheap upper bound before computing the inset and clipped core.
+    if quad.rect[2] * quad.rect[3] < MIN_COVER_AREA
+        || masked
         || !matches!(quad.geometry, crate::QuadGeometry::AxisAligned)
         || quad.material
         || quad.shadow_hole.is_some()
@@ -469,13 +523,29 @@ impl Renderer {
     /// or schedule more polling; pending work keeps its own resource references.
     /// Like device polling/readback, this may run queued completion callbacks.
     pub fn trim_caches(&mut self) -> Result<()> {
+        self.trim_derived_caches(false)
+    }
+
+    pub(crate) fn trim_derived_caches(&mut self, visible_idle: bool) -> Result<()> {
         self.trim_readback_buffer();
         self.trim_geometry_buffers();
         self.trim_raster_cache();
         self.trim_image_cache();
         self.trim_layer_pool();
-        self.trim_effect_cache();
-        self.trim_positioned_glyph_cache();
+        if visible_idle {
+            if let Some(effects) = &mut self.effects {
+                effects.trim_frame_resources();
+            }
+        } else {
+            self.trim_effect_cache();
+        }
+        // trim_image_cache already released the GPU glyph atlas.
+        if visible_idle && cfg!(target_os = "linux") {
+            #[cfg(target_os = "linux")]
+            self.glyphs.borrow_mut().trim_visible();
+        } else {
+            self.trim_positioned_glyph_cache();
+        }
         #[cfg(all(
             any(target_os = "linux", target_os = "windows", target_os = "macos"),
             feature = "system-text"
@@ -519,6 +589,8 @@ impl Renderer {
     /// Retained pixels and pipelines stay valid. Encoded/submitted commands own
     /// their old GPU buffers independently until that work is released.
     pub fn trim_geometry_buffers(&mut self) {
+        self.baseline = None;
+        self.fragments = None;
         self.instance_upload = None;
         self.pass_scratch = PassScratch::default();
         self.layer_pass_scratch = Vec::new();
@@ -578,7 +650,6 @@ impl Renderer {
         background_count: usize,
         partial_frame: bool,
     ) -> Result<PreparedInstances> {
-        let [width, height] = size;
         // A child layer may grow the shared atlas in the middle of this batch.
         // Use one denominator for the whole batch and fix up only on growth.
         #[cfg(all(target_os = "linux", feature = "system-text"))]
@@ -620,7 +691,9 @@ impl Renderer {
         let glyph_atlas_supported = crate::positioned_glyph_atlas::PositionedGlyphAtlas::supported(
             self.layer_texture_limit(),
         );
+        let mut pending_fill = None;
         for (index, item) in items.iter().enumerate().skip(background_count) {
+            let previous_fill = pending_fill.take();
             let (analytic_clip, contour_rect) = draw_clip_contour(item);
             if analytic_clip != [0.; 4] && active_mask.is_some() {
                 return Err(Error::InvalidInput {
@@ -679,6 +752,20 @@ impl Renderer {
                     if erase {
                         self.ensure_erase_pipeline();
                     }
+                    if !erase
+                        && !q.material
+                        && q.shadow_sigma == 0.
+                        && q.shadow_hole.is_none()
+                        && q.geometry == crate::QuadGeometry::AxisAligned
+                    {
+                        if q.border_width == 0. {
+                            pending_fill = Some(*q);
+                        } else if let Some(fill) = previous_fill
+                            && merge_border(&mut instances[first - 1], fill, q)
+                        {
+                            continue;
+                        }
+                    }
                     let mut border = q.border_color;
                     let mut cast_radius = None;
                     let (orientation, curve) = match q.geometry {
@@ -712,9 +799,7 @@ impl Renderer {
                     };
                     let radii = shrink_radii(local_size, q.radii);
                     instances.push(Instance {
-                        mask_rect: [0.; 4],
                         radii,
-                        rect: q.rect,
                         color: q.colors[0],
                         color2: q.colors[1],
                         border,
@@ -754,7 +839,6 @@ impl Renderer {
                                 q.parameter
                             },
                         ],
-                        clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
                         uv: orientation,
                         gradient: if let Some((_, _, _, geometry)) = curve {
                             geometry
@@ -774,11 +858,12 @@ impl Renderer {
                             q.gradient
                         },
                         clip_params: [
-                            if q.clip_antialias { 1. } else { 0. },
+                            f32::from(q.clip_antialias),
                             if q.gradient_premultiplied { 1. } else { 0. },
                             0.,
                             if erase { Instance::ERASE } else { 0. },
                         ],
+                        ..Instance::for_quad(q, size)
                     });
                 }
                 crate::Draw::Effect(effect, q) => {
@@ -792,33 +877,18 @@ impl Renderer {
                         // step between batches).
                         self.pass_scratch.backdrops.push((*effect).clone());
                         instances.push(Instance {
-                            mask_rect: [0.; 4],
-                            radii: [0.; 4],
-                            rect: q.rect,
                             color: [0., 0., 0., 2.], // kind: backdrop marker
-                            color2: [0.; 4],
-                            border: [0.; 4],
                             config: [6., 0., 0., (self.pass_scratch.backdrops.len() - 1) as f32],
-                            clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
                             uv: [0.; 4],
-                            gradient: [0.; 4],
-                            clip_params: [if q.clip_antialias { 1. } else { 0. }, 0., 0., 0.],
+                            ..Instance::for_quad(q, size)
                         });
                     } else {
                         let resource = self.render_effect(effect, encoder)?;
                         let slot = self.intern_frame_image(resource);
                         instances.push(Instance {
-                            mask_rect: [0.; 4],
-                            radii: [0.; 4],
-                            rect: q.rect,
                             color: [0., 0., 0., 1.],
-                            color2: [0.; 4],
-                            border: [0.; 4],
                             config: [0., 0., 4., slot as f32],
-                            clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
-                            uv: [0., 0., 1., 1.],
-                            gradient: [0.; 4],
-                            clip_params: [if q.clip_antialias { 1. } else { 0. }, 0., 0., 0.],
+                            ..Instance::for_quad(q, size)
                         });
                     }
                 }
@@ -848,22 +918,17 @@ impl Renderer {
                     };
                     let q = &layer.quad;
                     instances.push(Instance {
-                        mask_rect: [0.; 4],
                         radii: shrink_radii([q.rect[2], q.rect[3]], q.radii),
-                        rect: q.rect,
                         color: [0., 0., 0., if deferred { 3. } else { layer.alpha }],
-                        color2: [0.; 4],
                         border: atlas_tile,
                         config: [0., if layer.additive { 1. } else { 0. }, 4., slot as f32],
-                        clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
-                        uv: [0., 0., 1., 1.],
-                        gradient: [0.; 4],
                         clip_params: [
-                            if q.clip_antialias { 1. } else { 0. },
+                            f32::from(q.clip_antialias),
                             0.,
                             0.,
                             if atlas_tile[2] > 0. { -2. } else { 0. },
                         ],
+                        ..Instance::for_quad(q, size)
                     });
                 }
                 crate::Draw::Image(image)
@@ -903,13 +968,10 @@ impl Renderer {
                         // The raster already includes glyph AA and maps to
                         // whole device pixels. Sample it like a color glyph.
                         instances.push(Instance {
-                            rect: q.rect,
                             color: [0., 0., 0., image.alpha],
                             config: [0., 0., 3., (slot + 1) as f32],
-                            clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
                             uv,
-                            clip_params: [f32::from(q.clip_antialias), 0., 0., 0.],
-                            ..bytemuck::Zeroable::zeroed()
+                            ..Instance::for_quad(q, size)
                         });
                     } else {
                         let path_tint =
@@ -984,9 +1046,7 @@ impl Renderer {
                             None => ([0., 0., 0., image.alpha], 0.),
                         };
                         instances.push(Instance {
-                            mask_rect: [0.; 4],
                             radii: shrink_radii([q.rect[2], q.rect[3]], q.radii),
-                            rect: q.rect,
                             color,
                             color2: [
                                 mip_levels as f32,
@@ -996,7 +1056,6 @@ impl Renderer {
                             ],
                             border: atlas_tile.unwrap_or([0.; 4]),
                             config: [image.mip_lod(mip_levels), 0., 4., slot as f32],
-                            clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
                             uv: image
                                 .uv_transform
                                 .map_or_else(|| image.uv, |m| [m[0], m[1], m[2], m[3]]),
@@ -1025,6 +1084,7 @@ impl Renderer {
                                     0.
                                 },
                             ],
+                            ..Instance::for_quad(q, size)
                         });
                     }
                 }
@@ -1054,17 +1114,13 @@ impl Renderer {
                     };
                     let slot = self.intern_frame_image(resource);
                     let mut instance = Instance {
-                        mask_rect: [0.; 4],
                         radii: shrink_radii([q.rect[2], q.rect[3]], q.radii),
-                        rect: q.rect,
                         color: colors,
                         color2: [1., f32::from(path.grayscale), mask_mode, 1.],
                         border: tile.unwrap_or([0.; 4]),
                         config: [0., 0., 4., slot as f32],
-                        clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
-                        uv: [0., 0., 1., 1.],
-                        gradient: [0.; 4],
                         clip_params: [f32::from(q.clip_antialias), 0., 0., -1.],
+                        ..Instance::for_quad(q, size)
                     };
                     if let crate::image::CoverageTint::Gradient(gradient) = &path.tint {
                         // Gradient masks derive texture coordinates from the rectangle and
@@ -1112,17 +1168,12 @@ impl Renderer {
                     };
                     let slot = self.intern_frame_image(resource);
                     instances.push(Instance {
-                        mask_rect: [0.; 4],
                         radii: shrink_radii([q.rect[2], q.rect[3]], q.radii),
-                        rect: q.rect,
                         color: [0., 0., 0., image.alpha],
                         color2: colorimetry,
-                        border: [0.; 4],
                         config: [0., 0., kind, slot as f32],
-                        clip: q.clip.unwrap_or([0., 0., width as f32, height as f32]),
-                        uv: [0., 0., 1., 1.],
                         gradient: chroma_offset,
-                        clip_params: [if q.clip_antialias { 1. } else { 0. }, 0., 0., 0.],
+                        ..Instance::for_quad(q, size)
                     });
                 }
                 #[cfg(all(target_os = "linux", feature = "system-text"))]
@@ -1267,6 +1318,18 @@ mod occlusion_tests {
     use super::*;
 
     #[test]
+    fn small_tiles_skip_planning_but_can_still_be_hidden_by_a_panel() {
+        let tile = Quad::new([8., 8., 24., 24.], [1.; 4]);
+        let panel = Quad::new([0., 0., 96., 96.], [1.; 4]);
+        let mut draws = vec![crate::Draw::Quad(&tile); 128];
+        let mut plan = Vec::new();
+        assert_eq!(plan_occlusion(DrawSource::Borrowed(&draws), &mut plan), 0);
+        assert_eq!(plan.capacity(), 0);
+        draws.push(crate::Draw::Quad(&panel));
+        assert_eq!(plan_occlusion(DrawSource::Borrowed(&draws), &mut plan), 128);
+    }
+
+    #[test]
     fn later_opaque_rectangles_cull_only_fully_hidden_draws() {
         let hidden = Quad::new([20., 20., 10., 10.], [1., 0., 0., 0.5]);
         let crossing = Quad::new([95., 20., 10., 10.], [0., 1., 0., 0.5]);
@@ -1293,8 +1356,7 @@ mod occlusion_tests {
         );
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn continuous_panel_culls_its_center_without_hiding_content_near_a_corner() {
         let hidden = Quad::new([36., 36., 20., 20.], [1., 0., 0., 1.]);
         let corner = Quad::new([2., 2., 14., 14.], [0., 1., 0., 1.]);

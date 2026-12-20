@@ -270,30 +270,18 @@ impl AtlasLayers {
 
 fn append_tile_runs(scratch: &PassScratch, force_general: bool, out: &mut Vec<RunFlush>) -> bool {
     let start = out.len();
-    let mut index = 0;
-    let mut pending: Option<OrderedRun> = None;
-    while index < scratch.instances.len() {
-        let next = OrderedRun::plan(
-            &scratch.instances,
-            &scratch.scissors,
-            index,
-            scratch.instances.len(),
-            force_general,
-        );
-        if next.backdrop.is_some() {
+    for run in OrderedRun::batches(
+        &scratch.instances,
+        &scratch.scissors,
+        0..scratch.instances.len(),
+        force_general,
+    ) {
+        if run.backdrop.is_some() {
             out.truncate(start);
             return false;
         }
-        index = next.draw.end;
-        if !pending
-            .as_mut()
-            .is_some_and(|previous| previous.try_join(&next))
-            && let Some(previous) = pending.replace(next)
-        {
-            out.push(previous.draw);
-        }
+        out.push(run.draw);
     }
-    out.extend(pending.map(|run| run.draw));
     true
 }
 

@@ -51,6 +51,13 @@ impl Renderer {
         let instance = &wgpu::Instance::new(crate::instance_descriptor());
         Self::new_compatible(instance, None, false).await
     }
+    /// Headless renderer requesting timestamp queries for GPU regression tests.
+    /// Check supports_gpu_timing before collecting samples.
+    pub async fn new_profiled() -> Result<Self> {
+        let instance = wgpu::Instance::new(crate::instance_descriptor());
+        Self::new_compatible(&instance, None, true).await
+    }
+
     /// Select an adapter compatible with the window surface before allocating resources.
     pub async fn new_for_surface(
         instance: &wgpu::Instance,
@@ -262,6 +269,8 @@ impl Renderer {
             gpu_timer,
             pending_gpu_slot: None,
             frame_prefix_commands: Vec::new(),
+            baseline: None,
+            fragments: None,
             instance_upload: None,
             atlas_texture,
             #[cfg(all(target_os = "linux", feature = "system-text"))]
@@ -282,6 +291,26 @@ impl Renderer {
     /// (mygo's NoClasses). Pixels must be identical either way.
     pub fn force_general_pipelines(&mut self, force: bool) {
         self.force_general = force;
+    }
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn test_pair() -> (Self, Self) {
+        crate::render_fixture::renderer_pair()
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn layer_test_pair() -> (Self, Self) {
+        let (atlas, mut separate) = Self::test_pair();
+        separate.force_separate_layers = true;
+        (atlas, separate)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_class_pipelines(&self) {
+        for pipeline in self.pipelines.classes.iter() {
+            pipeline.wait();
+        }
     }
     #[cfg(test)]
     pub(crate) fn wait_for_path_gradient_pipeline(&self) {

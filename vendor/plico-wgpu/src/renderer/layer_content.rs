@@ -118,8 +118,7 @@ impl LocalText {
             if ![x, y].into_iter().all(|v| v.abs() <= 8192.) {
                 return None;
             }
-            let (x, phase) = crate::text_phase::horizontal(x, 0.);
-            let y = crate::text_phase::vertical(y, 0.);
+            let (x, y, phase) = crate::text_phase::place([x, y], [0.; 2], [true; 2]);
             local_glyphs.push(LocalGlyph {
                 origin: [(x - ox) as i16, (y - oy) as i16],
                 phase,

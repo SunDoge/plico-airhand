@@ -1,7 +1,7 @@
 use super::*;
+use crate::render_fixture::{render_against, render_full};
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn opacity_only_reuses_layer_with_unchanged_shader_uniforms() {
     use kurbo::Affine;
     use plico_renderer::{Scene, ShaderEffectId, ShaderEffectSource, TextContext};
@@ -24,8 +24,7 @@ fn opacity_only_reuses_layer_with_unchanged_shader_uniforms() {
         scene
     };
 
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut oracle = pollster::block_on(Renderer::new()).unwrap();
+    let (mut renderer, mut oracle) = Renderer::test_pair();
     oracle.force_layer_repaint = true;
     for (opacity, time, passes) in [
         (0.5, 0.25, 1),
@@ -34,22 +33,17 @@ fn opacity_only_reuses_layer_with_unchanged_shader_uniforms() {
         (0.5, 0.75, 0),
     ] {
         let scene = frame(opacity, time);
-        let actual = renderer
-            .render_scene(&scene, [64, 52], [0.; 4], false)
-            .unwrap();
-        let expected = oracle
-            .render_scene(&scene, [64, 52], [0.; 4], false)
-            .unwrap();
+        let actual = render_full(&mut renderer, &scene, [64, 52]);
+        let expected = render_full(&mut oracle, &scene, [64, 52]);
         assert!(actual == expected, "opacity {opacity}, shader time {time}");
         assert_eq!(renderer.batch_stats().layer_color_passes, passes);
     }
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn idle_layer_sweep_keeps_the_current_panel_and_releases_wide_layers() {
     use kurbo::{Affine, Rect};
-    use peniko::{BlendMode, Color, Fill};
+    use peniko::{BlendMode, Color};
     use plico_renderer::{
         Scene,
         filter::{BlurEdge, GaussianBlur},
@@ -57,13 +51,7 @@ fn idle_layer_sweep_keeps_the_current_panel_and_releases_wide_layers() {
 
     let add_panel = |scene: &mut Scene, bounds: Rect, filter| {
         scene.push_layer(BlendMode::default(), 0.7, Affine::IDENTITY, &bounds, filter);
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            Color::from_rgb8(44, 105, 191),
-            None,
-            &bounds.to_rounded_rect(4.),
-        );
+        scene.fill_shape(Color::from_rgb8(44, 105, 191), &bounds.to_rounded_rect(4.));
         scene.pop_layer();
     };
     let mut wide = Scene::new();
@@ -87,12 +75,8 @@ fn idle_layer_sweep_keeps_the_current_panel_and_releases_wide_layers() {
     let wide_size = [2240, 416];
     let small_size = [96, 64];
     let background = [0.; 4];
-    let wide_pixels = renderer
-        .render_scene(&wide, wide_size, background, false)
-        .unwrap();
-    let small_pixels = renderer
-        .render_scene(&small, small_size, background, false)
-        .unwrap();
+    let wide_pixels = render_against(&mut renderer, &wide, wide_size, background);
+    let small_pixels = render_against(&mut renderer, &small, small_size, background);
     let warm = renderer.layer_pool_stats();
     assert_eq!(warm.entries, 6);
     assert!(renderer.layer_atlas.is_some());
@@ -133,11 +117,10 @@ fn idle_layer_sweep_keeps_the_current_panel_and_releases_wide_layers() {
     assert_eq!(renderer.batch_stats().layer_color_passes, 5);
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn translated_standalone_layers_reserve_later_texture_hits() {
-    use kurbo::{Affine, Rect};
-    use peniko::{BlendMode, Color, Fill};
+    use kurbo::Rect;
+    use peniko::Color;
     use plico_renderer::Scene;
 
     let size = [2240, 128];
@@ -147,28 +130,18 @@ fn translated_standalone_layers_reserve_later_texture_hits() {
         for index in 0..2 {
             let y = 12. + f64::from(index) * 48. + offset;
             let bounds = Rect::new(8., y, 2216., y + 40.);
-            scene.push_layer(BlendMode::default(), 0.75, Affine::IDENTITY, &bounds, None);
-            scene.fill(
-                Fill::NonZero,
-                Affine::IDENTITY,
-                Color::WHITE,
-                None,
-                &bounds.to_rounded_rect(5.),
-            );
+            scene.push_clipped_layer(0.75, &bounds);
+            scene.fill_shape(Color::WHITE, &bounds.to_rounded_rect(5.));
             let red = if index == 0 && recolor { 210 } else { 40 };
-            scene.fill(
-                Fill::NonZero,
-                Affine::IDENTITY,
+            scene.fill_shape(
                 Color::from_rgb8(red, 126, 58 + index * 64),
-                None,
                 &Rect::new(2180., y + 7., 2206., y + 30.),
             );
             scene.pop_layer();
         }
         scene
     };
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut oracle = pollster::block_on(Renderer::new()).unwrap();
+    let (mut renderer, mut oracle) = Renderer::test_pair();
     oracle.force_layer_repaint = true;
     for (offset, recolor, passes, entries) in [
         (0., false, 2, 2),
@@ -187,8 +160,8 @@ fn translated_standalone_layers_reserve_later_texture_hits() {
             drop(renderer.encode_scene_plan(plan).unwrap());
             assert_eq!(renderer.batch_stats().layer_color_passes, passes);
         }
-        let actual = renderer.render_scene(&scene, size, bg, false).unwrap();
-        let expected = oracle.render_scene(&scene, size, bg, false).unwrap();
+        let actual = render_against(&mut renderer, &scene, size, bg);
+        let expected = render_against(&mut oracle, &scene, size, bg);
         assert!(actual == expected, "offset {offset}");
         assert_eq!(
             renderer.batch_stats().layer_color_passes,
@@ -200,8 +173,7 @@ fn translated_standalone_layers_reserve_later_texture_hits() {
     }
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn inserted_layer_preserves_the_later_layers_submitted_texture() {
     use kurbo::{Affine, Rect};
     use plico_renderer::{
@@ -209,8 +181,7 @@ fn inserted_layer_preserves_the_later_layers_submitted_texture() {
         filter::{BlurEdge, GaussianBlur},
     };
 
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut oracle = pollster::block_on(Renderer::new()).unwrap();
+    let (mut renderer, mut oracle) = Renderer::test_pair();
     oracle.force_layer_repaint = true;
     let size = [128, 64];
     let bg = [0.12, 0.09, 0.06, 1.];
@@ -233,32 +204,23 @@ fn inserted_layer_preserves_the_later_layers_submitted_texture() {
                     &bounds.inset(8.),
                     Some(blur),
                 );
-                scene.fill(
-                    peniko::Fill::NonZero,
-                    Affine::IDENTITY,
-                    color,
-                    None,
-                    &bounds,
-                );
+                scene.fill_shape(color, &bounds);
                 scene.pop_layer();
             }
         }
         scene
     };
-    renderer
-        .render_scene(&frame(false), size, bg, false)
-        .unwrap();
+    render_against(&mut renderer, &frame(false), size, bg);
     assert_eq!(renderer.batch_stats().layer_color_passes, 1);
     let changed = frame(true);
-    let actual = renderer.render_scene(&changed, size, bg, false).unwrap();
-    let expected = oracle.render_scene(&changed, size, bg, false).unwrap();
+    let actual = render_against(&mut renderer, &changed, size, bg);
+    let expected = render_against(&mut oracle, &changed, size, bg);
     assert_eq!(actual, expected);
     assert_eq!(renderer.batch_stats().layer_color_passes, 1);
     assert_eq!(renderer.layer_pool_stats().entries, 2);
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn isolated_layer_reuses_only_submitted_rasters() {
     use kurbo::{Affine, Rect};
     use plico_renderer::{
@@ -266,8 +228,7 @@ fn isolated_layer_reuses_only_submitted_rasters() {
         filter::{BlurEdge, GaussianBlur},
     };
 
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut oracle = pollster::block_on(Renderer::new()).unwrap();
+    let (mut renderer, mut oracle) = Renderer::test_pair();
     oracle.force_layer_repaint = true;
     let size = [96, 64];
     let bg = [0.12, 0.09, 0.06, 1.];
@@ -283,11 +244,8 @@ fn isolated_layer_reuses_only_submitted_rasters() {
                 edge: BlurEdge::Transparent,
             }),
         );
-        scene.fill(
-            peniko::Fill::NonZero,
-            Affine::IDENTITY,
+        scene.fill_shape(
             peniko::Color::from_rgb8(205, 72, 16),
-            None,
             &Rect::new(x, 20., x + 29., 43.),
         );
         scene.pop_layer();
@@ -312,8 +270,8 @@ fn isolated_layer_reuses_only_submitted_rasters() {
     .into_iter()
     .enumerate()
     {
-        let actual = renderer.render_scene(&scene, size, bg, false).unwrap();
-        let expected = oracle.render_scene(&scene, size, bg, false).unwrap();
+        let actual = render_against(&mut renderer, &scene, size, bg);
+        let expected = render_against(&mut oracle, &scene, size, bg);
         assert_eq!(actual, expected, "frame {index}");
         assert_eq!(
             renderer.batch_stats().layer_color_passes,
@@ -329,7 +287,7 @@ fn isolated_layer_reuses_only_submitted_rasters() {
 
     renderer.trim_layer_pool();
     let scene = frame(0.7, 3., 24.);
-    let actual = renderer.render_scene(&scene, size, bg, false).unwrap();
+    let actual = render_against(&mut renderer, &scene, size, bg);
     assert_eq!(
         actual,
         oracle.render_scene(&scene, size, bg, false).unwrap()
@@ -337,8 +295,7 @@ fn isolated_layer_reuses_only_submitted_rasters() {
     assert_eq!(renderer.batch_stats().layer_color_passes, 1);
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn prepared_layer_versions_survive_a_busy_frame() {
     use kurbo::{Affine, Rect};
     use plico_renderer::{
@@ -346,8 +303,7 @@ fn prepared_layer_versions_survive_a_busy_frame() {
         filter::{BlurEdge, GaussianBlur},
     };
 
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut oracle = pollster::block_on(Renderer::new()).unwrap();
+    let (mut renderer, mut oracle) = Renderer::test_pair();
     oracle.force_layer_repaint = true;
     let size = [256, 64];
     let bg = [0.12, 0.09, 0.06, 1.];
@@ -368,11 +324,8 @@ fn prepared_layer_versions_survive_a_busy_frame() {
                 }),
             );
             let y = if column == 3 { moving } else { 17. };
-            scene.fill(
-                peniko::Fill::NonZero,
-                Affine::IDENTITY,
+            scene.fill_shape(
                 peniko::Color::from_rgb8(205, 72, 16),
-                None,
                 &Rect::new(x + 6., y, x + 23., y + 24.),
             );
             scene.pop_layer();
@@ -403,10 +356,10 @@ fn prepared_layer_versions_survive_a_busy_frame() {
             assert!(renderer.prepare_scene(&rejected, size).is_err());
         }
         let before = renderer.scene_prepare_stats();
-        let actual = renderer.render_scene(&scene, size, bg, false).unwrap();
+        let actual = render_against(&mut renderer, &scene, size, bg);
         let after = renderer.scene_prepare_stats();
         oracle.trim_raster_cache();
-        let expected = oracle.render_scene(&scene, size, bg, false).unwrap();
+        let expected = render_against(&mut oracle, &scene, size, bg);
         assert_eq!(actual, expected, "frame {index}");
         assert_eq!(
             (after.0 - before.0, after.1 - before.1),

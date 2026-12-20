@@ -116,10 +116,8 @@ impl Blitter {
 mod tests {
     use super::*;
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
-    fn present_pipeline_is_reused_only_within_its_cache() {
-        let renderer = pollster::block_on(crate::Renderer::new()).unwrap();
+    #[plico_test::gpu]
+    fn present_pipeline_is_reused_only_within_its_cache(renderer: crate::Renderer) {
         let device = renderer.external_gpu_context().device;
         let shared = BlitPipelines::default();
         let formats = [

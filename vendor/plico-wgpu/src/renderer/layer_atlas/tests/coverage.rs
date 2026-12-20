@@ -1,24 +1,21 @@
+use crate::render_fixture::render_full;
 use crate::{Draw, Renderer, image::CoverageTint};
 use kurbo::{Affine, BezPath, Rect, Stroke};
-use peniko::{BlendMode, Brush, Color, Fill, Gradient};
+use peniko::{Brush, Color, Gradient};
 use plico_renderer::Scene;
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn path_atlas_tiles_reuse_coverage_after_integer_motion() {
     verify_path_tiles(false);
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn gradient_atlas_tiles_keep_their_local_paint_on_integer_motion() {
     verify_path_tiles(true);
 }
 
 fn verify_path_tiles(gradient: bool) {
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut separate = pollster::block_on(Renderer::new()).unwrap();
-    separate.force_separate_layers = true;
+    let (mut renderer, mut separate) = Renderer::layer_test_pair();
     if gradient {
         renderer.wait_for_path_gradient_pipeline();
         separate.wait_for_path_gradient_pipeline();
@@ -39,8 +36,8 @@ fn verify_path_tiles(gradient: bool) {
     {
         let mut cards = Scene::new();
         cards.append_cached_scene(sources[version].clone(), Affine::translate((24., y + 24.)));
-        let actual = renderer.render_scene(&cards, size, [0.; 4], false).unwrap();
-        let expected = separate.render_scene(&cards, size, [0.; 4], false).unwrap();
+        let actual = render_full(&mut renderer, &cards, size);
+        let expected = render_full(&mut separate, &cards, size);
         assert!(actual == expected, "frame {step}");
         assert_eq!(
             renderer.batch_stats().layer_color_passes,
@@ -84,14 +81,8 @@ fn path_cards(red: u8, gradient: bool) -> Scene {
     for index in 0..4 {
         let x = f64::from(index) * 34.;
         let clip = Rect::new(x, 0., x + 32., 32.);
-        scene.push_layer(BlendMode::default(), 0.75, Affine::IDENTITY, &clip, None);
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            Color::WHITE,
-            None,
-            &clip.to_rounded_rect(3.),
-        );
+        scene.push_clipped_layer(0.75, &clip);
+        scene.fill_shape(Color::WHITE, &clip.to_rounded_rect(3.));
         scene.stroke(
             &Stroke::new(2.).with_dashes(0.5, [4., 3.]),
             Affine::translate((x + 5., 5.)),

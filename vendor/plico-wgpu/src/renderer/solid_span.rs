@@ -162,11 +162,10 @@ impl SolidSpan {
 #[cfg(test)]
 mod tests {
     use super::super::{DrawSource, Quad, Renderer};
+    use crate::render_fixture::render_draws;
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
-    fn clear_fills_skip_only_untouched_aligned_pixels() {
-        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    #[plico_test::gpu]
+    fn clear_fills_skip_only_untouched_aligned_pixels(mut renderer: Renderer) {
         let size = [512, 160];
         let color = [0.2, 0.4, 0.8, 1.];
         let panel = Quad::new([0., 0., 512., 160.], color);
@@ -191,18 +190,16 @@ mod tests {
         ] {
             let items = [&panel, &separator, &fill, &ink].map(crate::Draw::Quad);
             renderer.force_no_occlusion_culling(true);
-            let expected = renderer.render_items(&items, size, [0.; 4], 0.).unwrap();
+            let expected = render_draws(&mut renderer, &items, size, [0.; 4]);
             renderer.force_no_occlusion_culling(false);
-            let actual = renderer.render_items(&items, size, [0.; 4], 0.).unwrap();
+            let actual = render_draws(&mut renderer, &items, size, [0.; 4]);
             assert_eq!(renderer.batch_stats.instances, count);
             assert!(actual == expected, "clear fill changed rendered pixels");
         }
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
-    fn panel_replay_distinguishes_touching_and_overlapping_separators() {
-        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    #[plico_test::gpu]
+    fn panel_replay_distinguishes_touching_and_overlapping_separators(mut renderer: Renderer) {
         let size = [512, 192];
         let bg = [0., 0., 0., 1.];
         let color = [0.2, 0.4, 0.8, 1.];
@@ -213,7 +210,7 @@ mod tests {
         for (y, count) in [(63., 2), (63.25, 3), (64., 3)] {
             let rule = Quad::new([8., y, 496., 1.], [1., 0., 0., 1.]);
             let draws = [&panel, &rule, &row].map(crate::Draw::Quad);
-            let expected = renderer.render_items(&draws, size, bg, 0.).unwrap();
+            let expected = render_draws(&mut renderer, &draws, size, bg);
             let encoder = renderer
                 .encode_frame_regions(
                     DrawSource::Borrowed(&draws),
@@ -229,8 +226,7 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn matching_row_fills_respect_intervening_ink_and_panel_coverage() {
         let size = [512, 320];
         let bg = [0., 0., 0., 1.];
@@ -260,7 +256,7 @@ mod tests {
         for (base, count) in [(panel, 6), (translucent, 7), (clipped, 7), (fractional, 7)] {
             let draws =
                 [&base, &first, &ink, &next, &overlap, &interior, &bottom].map(crate::Draw::Quad);
-            let expected = renderer.render_items(&draws, size, bg, 0.).unwrap();
+            let expected = render_draws(&mut renderer, &draws, size, bg);
             let encoder = renderer
                 .encode_frame_regions(
                     DrawSource::Borrowed(&draws),

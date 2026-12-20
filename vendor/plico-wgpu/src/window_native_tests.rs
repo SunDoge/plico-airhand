@@ -1,50 +1,14 @@
 //! Native Linux window fixtures and swapchain lifecycle regressions.
 
 use super::*;
-use std::cell::Cell;
+use crate::render_fixture::render_against;
+
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
-use winit::{
-    application::ApplicationHandler,
-    event::WindowEvent,
-    event_loop::{ActiveEventLoop, EventLoop},
-    platform::x11::EventLoopBuilderExtX11,
-    window::WindowId,
-};
-
+#[path = "../examples/surface-lifecycle/x11.rs"]
+mod x11;
+pub(crate) use x11::Drawable;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
-
-fn x11_loop() -> EventLoop {
-    let mut builder = EventLoop::builder();
-    builder.with_x11().with_any_thread(true);
-    builder.build().unwrap()
-}
-pub(super) fn run_event_loop(app: impl ApplicationHandler + 'static) {
-    x11_loop().run_app(app).unwrap();
-}
-
-pub(super) fn run_on_x11(test: impl FnOnce(&dyn ActiveEventLoop) + 'static) {
-    run_once(x11_loop(), test)
-}
-
-pub(super) fn run_once(event_loop: EventLoop, test: impl FnOnce(&dyn ActiveEventLoop) + 'static) {
-    struct Probe<F>(Option<F>, Rc<Cell<bool>>);
-
-    impl<F: FnOnce(&dyn ActiveEventLoop)> ApplicationHandler for Probe<F> {
-        fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
-            self.0.take().unwrap()(event_loop);
-            self.1.set(true);
-            event_loop.exit();
-        }
-
-        fn window_event(&mut self, _: &dyn ActiveEventLoop, _: WindowId, _: WindowEvent) {}
-    }
-
-    let ran = Rc::new(Cell::new(false));
-    event_loop.run_app(Probe(Some(test), ran.clone())).unwrap();
-    assert!(ran.get());
-}
-
 fn install_acquire(
     gpu: &mut WgpuWindow,
     watch_device_loss: bool,
@@ -87,17 +51,12 @@ pub(super) fn hold_acquire(
 #[test]
 #[ignore = "requires an X11 display and working wgpu adapter (can run under Xvfb)"]
 fn native_surface_resize_waits_for_presentation_and_uses_live_extent() {
-    run_on_x11(|event_loop| {
-        let window: Arc<dyn Window> = Arc::from(
-            event_loop
-                .create_window(
-                    winit::window::WindowAttributes::default()
-                        .with_surface_size(winit::dpi::LogicalSize::new(320., 240.)),
-                )
-                .unwrap(),
-        );
+    {
+        let window = Drawable::open(320, 240);
+        window.hide();
+        window.show();
         let actual = window.surface_size();
-        let mut gpu = WgpuWindow::new(window, false).unwrap();
+        let mut gpu = WgpuWindow::from_host(window, false).unwrap();
         gpu.damage_enabled = true;
         // Put the real surface into the same 1x1 configuration as
         // macOS idle trim, without relying on a mocked configure call.
@@ -163,13 +122,7 @@ fn native_surface_resize_waits_for_presentation_and_uses_live_extent() {
         );
         // Exercise Wayland's idle policy on the real X11 test target.
         let mut marked = Scene::new();
-        marked.fill(
-            peniko::Fill::NonZero,
-            kurbo::Affine::IDENTITY,
-            Color::WHITE,
-            None,
-            &kurbo::Rect::new(10., 10., 30., 30.),
-        );
+        marked.fill_shape(Color::WHITE, &kurbo::Rect::new(10., 10., 30., 30.));
         assert!(gpu.present(&marked, Color::BLACK).unwrap());
         if gpu.config.usage.contains(wgpu::TextureUsages::COPY_DST) {
             assert!(gpu.present(&scene, Color::WHITE).unwrap());
@@ -243,11 +196,8 @@ fn native_surface_resize_waits_for_presentation_and_uses_live_extent() {
         assert_eq!(gpu.maintenance_deadline(), Some(normal_trim_at));
 
         let mut changed = Scene::new();
-        changed.fill(
-            peniko::Fill::NonZero,
-            kurbo::Affine::IDENTITY,
+        changed.fill_shape(
             Color::from_rgb8(255, 0, 0),
-            None,
             &kurbo::Rect::new(10., 10., 30., 30.),
         );
         assert!(gpu.present(&scene, Color::BLACK).unwrap());
@@ -302,14 +252,12 @@ fn native_surface_resize_waits_for_presentation_and_uses_live_extent() {
         let (captured_size, pixels) = gpu.read_retained_rgba().unwrap().unwrap();
         assert_eq!(captured_size, [actual.width, actual.height]);
         let mut reference = pollster::block_on(Renderer::new()).unwrap();
-        let expected = reference
-            .render_scene(
-                &changed,
-                [actual.width, actual.height],
-                Color::BLACK.components,
-                false,
-            )
-            .unwrap();
+        let expected = render_against(
+            &mut reference,
+            &changed,
+            [actual.width, actual.height],
+            Color::BLACK.components,
+        );
         assert_eq!(
             pixels, expected,
             "partial resumed frame must match full replay"
@@ -317,11 +265,8 @@ fn native_surface_resize_waits_for_presentation_and_uses_live_extent() {
         // Exercise invalidation with a real blocked fetch and GPU
         // command encoder, not just a mock pending-state flag.
         let mut newer = Scene::new();
-        newer.fill(
-            peniko::Fill::NonZero,
-            kurbo::Affine::IDENTITY,
+        newer.fill_shape(
             Color::from_rgb8(0, 255, 0),
-            None,
             &kurbo::Rect::new(50., 10., 80., 40.),
         );
         for operation in [
@@ -417,14 +362,12 @@ fn native_surface_resize_waits_for_presentation_and_uses_live_extent() {
             );
             assert!(!gpu.last_present_skipped());
             let pixels = gpu.read_retained_rgba().unwrap().unwrap().1;
-            let expected = reference
-                .render_scene(
-                    &newer,
-                    [actual.width, actual.height],
-                    Color::BLACK.components,
-                    false,
-                )
-                .unwrap();
+            let expected = render_against(
+                &mut reference,
+                &newer,
+                [actual.width, actual.height],
+                Color::BLACK.components,
+            );
             assert_eq!(
                 pixels, expected,
                 "{operation}: no stale uploads, false skips or old target"
@@ -462,5 +405,5 @@ fn native_surface_resize_waits_for_presentation_and_uses_live_extent() {
             gpu.present(&scene, Color::WHITE).unwrap(),
             "a failed worker must leave synchronous recovery available"
         );
-    });
+    }
 }

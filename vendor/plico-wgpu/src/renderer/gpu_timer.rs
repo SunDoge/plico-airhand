@@ -85,7 +85,12 @@ enum SlotState {
     Pending,
 }
 
+#[cfg(feature = "profiling")]
+type FrameProbe = (u64, fn(u64, f64));
+
 struct Slot {
+    #[cfg(feature = "profiling")]
+    probe: Option<FrameProbe>,
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     readback: wgpu::Buffer,
@@ -100,9 +105,12 @@ struct Slot {
 
 /// Bracket one command encoder at a time, without stalling the CPU.
 pub(super) struct GpuTimer {
+    #[cfg(feature = "profiling")]
+    next_probe: Option<FrameProbe>,
     slots: Vec<Slot>,
     next: usize,
     last_ms: Option<f64>,
+    unread: bool,
     stages: bool,
     encoder_timestamps: bool,
     pass_timestamps: bool,
@@ -144,6 +152,8 @@ impl GpuTimer {
                     mapped_at_creation: false,
                 }),
                 mapped: Arc::new(AtomicU8::new(MAP_PENDING)),
+                #[cfg(feature = "profiling")]
+                probe: None,
                 state: SlotState::Free,
                 stages: Vec::new(),
                 foreground_count: 0,
@@ -153,8 +163,11 @@ impl GpuTimer {
             .collect();
         Some(Self {
             slots,
+            #[cfg(feature = "profiling")]
+            next_probe: None,
             next: 0,
             last_ms: None,
+            unread: false,
             stages,
             encoder_timestamps: device
                 .features()
@@ -258,6 +271,11 @@ impl GpuTimer {
         if slot.state != SlotState::Pending {
             return;
         }
+        // A prefetched encoder may be submitted by a later redraw.
+        #[cfg(feature = "profiling")]
+        {
+            slot.probe = self.next_probe.take();
+        }
         slot.mapped.store(MAP_PENDING, Ordering::Release);
         let mapped = Arc::clone(&slot.mapped);
         slot.readback
@@ -354,7 +372,12 @@ impl GpuTimer {
                     slot.readback.unmap();
                     slot.mapped.store(MAP_PENDING, Ordering::Release);
                     slot.state = SlotState::Free;
+                    #[cfg(feature = "profiling")]
+                    if let Some((id, report)) = slot.probe.take() {
+                        report(id, elapsed);
+                    }
                     self.last_ms = Some(elapsed);
+                    self.unread = true;
                 }
                 _ => continue,
             }
@@ -374,6 +397,29 @@ fn stamp(encoder: &mut wgpu::CommandEncoder, queries: &wgpu::QuerySet, index: u3
 }
 
 impl Renderer {
+    #[cfg(all(feature = "profiling", feature = "surface"))]
+    pub(crate) fn set_frame_probe(&mut self, probe: Option<FrameProbe>) {
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.next_probe = probe;
+        }
+    }
+
+    pub fn supports_gpu_timing(&self) -> bool {
+        self.gpu_timer.is_some()
+    }
+
+    /// Drain the latest completed encoder time once, without blocking.
+    /// For one sample per submission, use synchronous offscreen rendering.
+    pub fn take_gpu_frame_ms(&mut self) -> Option<f64> {
+        let timer = self.gpu_timer.as_mut()?;
+        timer.poll(&self.device, self.queue.get_timestamp_period());
+        if std::mem::take(&mut timer.unread) {
+            timer.last_ms()
+        } else {
+            None
+        }
+    }
+
     /// CPU and GPU work spent on the most recently encoded frame.
     pub fn frame_budget(&self) -> plico_renderer::FrameBudgetSample {
         self.frame_budget

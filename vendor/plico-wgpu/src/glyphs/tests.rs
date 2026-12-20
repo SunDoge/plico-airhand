@@ -5,6 +5,37 @@ use plico_renderer::{PaintCommand, TextContext, text::layout_text};
 
 #[cfg(all(target_os = "linux", feature = "system-text"))]
 #[test]
+fn visible_idle_reuses_the_terminal_run_without_pinning_large_fonts() {
+    let mut cache = crate::glyphs::GlyphCache::default();
+    let mut text = TextContext::new();
+    let layout = layout_text(&mut text, "terminal", 18.);
+    let scene = text.glyph_scene(&layout);
+    let command = scene
+        .commands
+        .iter()
+        .find(|cmd| matches!(cmd, PaintCommand::GlyphRun { .. }))
+        .unwrap();
+    let read = |cache: &mut crate::glyphs::GlyphCache| {
+        cache
+            .raster(command, Rect::new(-20., -20., 300., 100.))
+            .unwrap()
+            .unwrap()
+            .0
+            .unwrap()
+            .data
+            .id()
+    };
+    let first = read(&mut cache);
+    cache.trim_visible();
+    let (_, sources, count, bytes) = cache.stats();
+    assert!(sources <= 1024 * 1024);
+    assert!(bytes <= 4 * 1024 * 1024);
+    assert_eq!(count, 1);
+    assert_eq!(read(&mut cache), first);
+}
+
+#[cfg(all(target_os = "linux", feature = "system-text"))]
+#[test]
 fn cairo_positioned_glyph_working_set_keeps_hundreds_of_rasters() {
     use crate::glyphs::GlyphCache;
     assert_reuses_working_set(GlyphCache::default(), GlyphCache::raster);
@@ -111,4 +142,37 @@ fn cairo_terminal_positions_reuse_warm_glyphs() {
         cache.stats()
     };
     assert_eq!(render(), render());
+}
+
+#[test]
+fn fractional_pane_motion_translates_the_same_glyph_raster() {
+    use kurbo::{Affine, Vec2};
+    let mut text = TextContext::new();
+    let layout = layout_text(&mut text, "Rio", 16.);
+    let glyphs = text.glyph_scene(&layout);
+    let mut cache = crate::glyphs::GlyphCache::default();
+    let mut render = |delta: Vec2| {
+        let mut scene = plico_renderer::Scene::new();
+        scene.append_cached_scene(
+            (*glyphs).clone().with_text_motion(delta),
+            Affine::scale(1.75) * Affine::translate(delta),
+        );
+        let flat = scene.flattened();
+        let command = flat
+            .commands
+            .iter()
+            .find(|cmd| matches!(cmd, PaintCommand::GlyphRun { .. }))
+            .unwrap();
+        let (image, bounds) = cache
+            .raster(command, Rect::new(-100., -100., 200., 200.))
+            .unwrap()
+            .unwrap();
+        (image.unwrap().data.id(), bounds)
+    };
+    let (id, rest) = render(Vec2::ZERO);
+    for delta in [Vec2::new(3.25, -0.5), Vec2::new(-1.125, 2.), Vec2::ZERO] {
+        let (moved, bounds) = render(delta);
+        assert_eq!(id, moved);
+        assert_eq!(bounds, rest + delta * 1.75);
+    }
 }

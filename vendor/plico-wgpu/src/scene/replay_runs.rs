@@ -58,24 +58,25 @@ pub(super) struct Projection<'a> {
 
 // The projection identity proves that both the commands and their physical
 // placement match. A regular fragment run cannot stand in for a flat range.
-pub(super) fn projection<'a>(
+pub(super) fn projections<'a>(
     previous: &'a PreparedScene,
     current: &'a super::PreparedCommands,
-) -> Option<Projection<'a>> {
-    let range = current.shared_projection(&previous.flattened)?;
-    let commands = &current.contiguous_tail_from(range.start)[..range.len()];
-    if commands.len() < 128 || matches!(commands.first(), Some(PaintCommand::Fragment { .. })) {
-        return None;
-    }
-    let cached = previous
-        .replay_runs
-        .iter()
-        .find(|run| run.source_command == range.start);
-    Some(Projection {
-        start: range.start,
-        commands,
-        cached,
-    })
+) -> impl Iterator<Item = Projection<'a>> + 'a {
+    current
+        .shared_projections(&previous.flattened)
+        .map(move |range| {
+            let commands = &current.contiguous_tail_from(range.start)[..range.len()];
+            let cached = previous
+                .replay_runs
+                .binary_search_by_key(&range.start, |r| r.source_command)
+                .ok()
+                .map(|i| &previous.replay_runs[i]);
+            Projection {
+                start: range.start,
+                commands,
+                cached,
+            }
+        })
 }
 
 impl Projection<'_> {
@@ -103,18 +104,17 @@ impl Projection<'_> {
 mod tests {
     use super::ReplayRunLookup;
     use crate::Renderer;
+    use crate::render_fixture::{render_against, render_on_white};
     use kurbo::{Affine, Rect};
-    use peniko::{Color, Fill};
+    use peniko::Color;
     use plico_renderer::Scene;
     use std::rc::Rc;
 
     const SIZE: [u32; 2] = [256, 256];
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn projected_panel_reuses_draws_and_keeps_damage_granular() {
-        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-        let mut oracle = pollster::block_on(Renderer::new()).unwrap();
+        let (mut renderer, mut oracle) = Renderer::test_pair();
         let mut panel = fragment(0, Color::BLACK);
         panel.draw_box_shadow(
             Affine::IDENTITY,
@@ -126,30 +126,16 @@ mod tests {
         let mut retained = None;
         for i in 0..7 {
             if i == 6 {
-                panel.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
-                    Color::WHITE,
-                    None,
-                    &Rect::new(0., 0., 24., 24.),
-                );
+                panel.fill_shape(Color::WHITE, &Rect::new(0., 0., 24., 24.));
             }
             let mut scene = Scene::new();
             let x = if i < 4 { 8. } else { 24. };
             scene.append_cached_scene(panel.clone(), Affine::translate((x, 8.)));
             let left = 20. + f64::from(i);
-            scene.fill(
-                Fill::NonZero,
-                Affine::IDENTITY,
-                Color::WHITE,
-                None,
-                &Rect::new(left, 10., left + 5., 16.),
-            );
+            scene.fill_shape(Color::WHITE, &Rect::new(left, 10., left + 5., 16.));
             let prepared = renderer.prepare_scene(&scene, SIZE).unwrap();
-            let actual = renderer.render_scene(&scene, SIZE, [1.; 4], true).unwrap();
-            let expected = oracle
-                .render_scene(&scene.flattened(), SIZE, [1.; 4], false)
-                .unwrap();
+            let actual = render_on_white(&mut renderer, &scene, SIZE, true);
+            let expected = render_on_white(&mut oracle, &scene.flattened(), SIZE, false);
             assert!(actual == expected, "frame {i}");
             match i {
                 2 => retained = Some(prepared.replay_runs[0].scene.clone()),
@@ -174,17 +160,11 @@ mod tests {
         let x = (index % 32) as f64 * 4.;
         let y = (index / 32) as f64 * 4.;
         let mut scene = Scene::new();
-        scene.push_clip_layer(Affine::IDENTITY, &Rect::new(x, y, x + 48., y + 24.));
+        scene.push_clip(&Rect::new(x, y, x + 48., y + 24.));
         for offset in 0..128 {
             let x = x + f64::from(offset % 16) * 3.;
             let y = y + f64::from(offset / 16) * 3.;
-            scene.fill(
-                Fill::NonZero,
-                Affine::IDENTITY,
-                color,
-                None,
-                &Rect::new(x, y, x + 3., y + 3.),
-            );
+            scene.fill_shape(color, &Rect::new(x, y, x + 3., y + 3.));
         }
         scene.pop_layer();
         scene
@@ -195,20 +175,12 @@ mod tests {
         for fragment in fragments {
             scene.append_cached_scene(fragment, Affine::IDENTITY);
         }
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            Color::WHITE,
-            None,
-            &Rect::new(offset, 0., offset + 1., 1.),
-        );
+        scene.fill_shape(Color::WHITE, &Rect::new(offset, 0., offset + 1., 1.));
         scene
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
-    fn replay_runs_reuse_identity_after_reorder_and_replace_edits() {
-        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    #[plico_test::gpu]
+    fn replay_runs_reuse_identity_after_reorder_and_replace_edits(mut renderer: Renderer) {
         let fragments: Vec<_> = (0..136)
             .map(|index| fragment(index, Color::BLACK))
             .collect();
@@ -262,24 +234,20 @@ mod tests {
         let bg = [0.2, 0.3, 0.4, 1.];
         let actual = renderer.render_scene(&reordered, SIZE, bg, true).unwrap();
         let mut oracle = pollster::block_on(Renderer::new()).unwrap();
-        let expected = oracle
-            .render_scene(&reordered.flattened(), SIZE, bg, false)
-            .unwrap();
+        let expected = render_against(&mut oracle, &reordered.flattened(), SIZE, bg);
         assert_eq!(actual, expected);
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn clipped_grid_matches_full_replay_across_pan_zoom_and_reversal() {
-        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-        let mut oracle = pollster::block_on(Renderer::new()).unwrap();
+        let (mut renderer, mut oracle) = Renderer::test_pair();
         let mut grid = Scene::new();
         for i in 0..512 {
             let mut item = Scene::new();
             let rect = Rect::new(0., 0., 18., 18.);
             item.draw_box_shadow(Affine::IDENTITY, rect, Color::BLACK, 3., 4.);
             let color = Color::from_rgba8(i as u8, (i / 4) as u8, 210, 255);
-            item.fill(Fill::NonZero, Affine::IDENTITY, color, None, &rect);
+            item.fill_shape(color, &rect);
             grid.append_cached_scene(
                 item,
                 Affine::translate((f64::from(i % 32) * 24., f64::from(i / 32) * 24.)),
@@ -293,16 +261,14 @@ mod tests {
             (0., 0., 1.),
         ] {
             let mut frame = Scene::new();
-            frame.push_clip_layer(Affine::IDENTITY, &Rect::new(26., 40., 206., 180.));
+            frame.push_clip(&Rect::new(26., 40., 206., 180.));
             frame.append_cached_scene(
                 grid.clone(),
                 Affine::translate((x, y)) * Affine::scale(scale),
             );
             frame.pop_layer();
             let actual = renderer.render_scene(&frame, SIZE, bg, true).unwrap();
-            let expected = oracle
-                .render_scene(&frame.flattened(), SIZE, bg, false)
-                .unwrap();
+            let expected = render_against(&mut oracle, &frame.flattened(), SIZE, bg);
             assert!(actual == expected, "grid at {x}, {y}, scale {scale}");
         }
     }

@@ -1148,13 +1148,7 @@ mod tests {
     #[test]
     fn clipped_raster_dimensions_follow_resize_and_fractional_viewports() {
         let mut scene = plico_renderer::Scene::new();
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            peniko::Color::WHITE,
-            None,
-            &Rect::new(0., 0., 500., 500.),
-        );
+        scene.fill_shape(peniko::Color::WHITE, &Rect::new(0., 0., 500., 500.));
         let mut cache = PathCache::default();
         for viewport in [
             Rect::new(0., 0., 300., 200.),
@@ -1187,11 +1181,8 @@ mod tests {
     #[test]
     fn nested_clip_raster_storage_is_bounded_by_the_visible_area() {
         let mut scene = plico_renderer::Scene::new();
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
+        scene.fill_shape(
             Color::WHITE,
-            None,
             &kurbo::Ellipse::new((2100., 580.), (1040., 710.), 0.1),
         );
         let bytes = [
@@ -1214,13 +1205,7 @@ mod tests {
         let viewport = Rect::new(3.25, 3.5, 100., 90.);
         let oval = kurbo::Ellipse::new((32.3, 48.6), (29.7, 37.1), 0.42);
         scene.fill(Fill::EvenOdd, Affine::IDENTITY, Color::WHITE, None, &oval);
-        scene.stroke(
-            &kurbo::Stroke::new(2.5),
-            Affine::IDENTITY,
-            Color::WHITE,
-            None,
-            &oval,
-        );
+        scene.stroke_shape(&kurbo::Stroke::new(2.5), Color::WHITE, &oval);
         let mut cache = PathCache::default();
         for command in scene.commands.iter() {
             let (color, original_bounds) =
@@ -1293,13 +1278,7 @@ mod tests {
             Gradient::new_linear((0., 0.), (16., 0.)).with_stops([Color::BLACK, Color::WHITE]);
         let mut scene = plico_renderer::Scene::new();
 
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            &gradient,
-            None,
-            &Rect::new(0., 0., 16., 16.).to_path(0.1),
-        );
+        scene.fill_shape(&gradient, &Rect::new(0., 0., 16., 16.).to_path(0.1));
         let command = &scene.commands[0];
         let (first, _) = cache.raster(command).unwrap().unwrap();
         let mut moved = command.clone();
@@ -1426,13 +1405,7 @@ mod tests {
         }
 
         let mut scene = plico_renderer::Scene::new();
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            &gradient,
-            None,
-            &Rect::new(0., 0., 16., 16.),
-        );
+        scene.fill_shape(&gradient, &Rect::new(0., 0., 16., 16.));
         let mut cache = PathCache::default();
         let (first, _) = cache.raster(&scene.commands[0]).unwrap().unwrap();
         let mut moved = scene.commands[0].clone();
@@ -1533,11 +1506,8 @@ mod tests {
         let mut ids = Vec::new();
         for cs in [Cs::Srgb, Cs::Oklab, Cs::Srgb] {
             let mut scene = plico_renderer::Scene::new();
-            scene.fill(
-                Fill::NonZero,
-                Affine::IDENTITY,
+            scene.fill_shape(
                 &base.clone().with_interpolation_cs(cs),
-                None,
                 &Rect::new(0., 0., 10., 8.),
             );
             ids.push(

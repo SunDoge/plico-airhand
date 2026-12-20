@@ -39,8 +39,8 @@ jobs:
           install: false
       - &deps
         run: |
-          mise install github:SunDoge/anvix@0.3.1
-          mise exec github:SunDoge/anvix@0.3.1 -- anvix fetch airhand
+          mise install
+          mise exec -- anvix fetch airhand
       # The static musl build hits a stack limit parsing the changelog template.
       - &install-release-plz
         name: Install release-plz (Linux GNU)
@@ -165,7 +165,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake pkg-config nasm dpkg-dev libssl-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            libxdo-dev libxkbcommon-dev libxfixes-dev libasound2-dev \
+            libxdo-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxfixes-dev libasound2-dev \
             libpulse-dev libpipewire-0.3-dev libudev-dev libclang-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - if: runner.os == 'Windows'
@@ -175,6 +175,13 @@ jobs:
           choco install nsis nasm -y --no-progress
           'C:\Program Files (x86)\NSIS' >> $env:GITHUB_PATH
           'C:\Program Files\NASM' >> $env:GITHUB_PATH
+      - if: matrix.target == 'x86_64-apple-darwin'
+        run: command -v nasm || brew install nasm
+      - name: Prepare GStreamer SDK with Anvix
+        if: runner.os != 'Linux'
+        run: |
+          mise install
+          python packaging/gstreamer/sdk.py
       - name: Build installers and archives with Anvix
         shell: bash
         env:
@@ -182,8 +189,12 @@ jobs:
           # Keep Anvix labels and target triples intact under Git Bash.
           MSYS2_ARG_CONV_EXCL: '*'
         run: |
-          mise install github:SunDoge/anvix@0.3.1
-          mise exec github:SunDoge/anvix@0.3.1 -- anvix package --target "$TARGET"
+          mise install
+          packages=(:installer)
+          if [[ "$TARGET" != *-apple-darwin ]]; then
+            packages+=(:portable)
+          fi
+          mise exec -- anvix package --target "$TARGET" "${packages[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: airhand-${{ matrix.target }}
@@ -192,8 +203,53 @@ jobs:
           compression-level: 0
           overwrite: true
 
+  package-gstreamer:
+    needs: release
+    if: >-
+      !cancelled() && (needs.release.outputs.commit != '' ||
+      (github.event_name == 'workflow_dispatch' && !inputs.release &&
+      !startsWith(github.ref, 'refs/heads/ci/macos/') &&
+      !startsWith(github.ref, 'refs/tags/macos-v')))
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    # Match the SDK ABI and system SONAMEs in packaging/gstreamer/debian13-amd64.toml.
+    container: rust:1-trixie
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.release.outputs.commit || github.sha }}
+          persist-credentials: false
+      - name: Install Debian build and runtime dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config nasm dpkg-dev libssl-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxfixes-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libclang-dev \
+            libaom3 libavfilter10 libgudev-1.0-0 libva-drm2 liborc-0.4-dev libegl1 libgl1 libgbm1 \
+            libwayland-egl1 libwayland-cursor0 libx11-xcb-dev libwayland-dev xz-utils bzip2 zstd unzip
+      - *mise
+      - *deps
+      - name: Package the Debian runtime and corresponding sources with Anvix
+        run: |
+          mise exec -- anvix package :gst-portable :gst-sources
+          bash packaging/gstreamer/verify.sh dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: airhand-debian13-amd64-gst
+          path: dist/plico-airhand-*-debian13-amd64-gst*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
   publish:
-    needs: [release, package]
+    needs: [release, package, package-gstreamer]
     if: needs.release.outputs.commit != ''
     runs-on: ubuntu-24.04
     permissions:
@@ -208,7 +264,7 @@ jobs:
           pattern: airhand-*
           path: dist
           merge-multiple: true
-      - name: Verify all five targets
+      - name: Verify all packages for the release tag
         working-directory: dist
         shell: bash
         run: |
@@ -216,6 +272,7 @@ jobs:
             "plico-airhand-${TAG#v}-linux-"{x86_64,aarch64}.{deb,tar.gz}
             "plico-airhand-${TAG#v}-macos-"{x86_64,aarch64}.dmg
             "plico-airhand-${TAG#v}-windows-x86_64".{exe,zip}
+            "plico-airhand-${TAG#v}-debian13-amd64-gst"{,-sources}.tar.gz
           )
           for file in "${files[@]}"; do
             test -s "$file"
@@ -224,7 +281,7 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           rm -- "${files[@]/%/.sha256}"
           assets=(plico-airhand-*)
-          test "${#assets[@]}" -eq 8
+          test "${#assets[@]}" -eq "${#files[@]}"
       - name: Publish the verified draft
         working-directory: dist
         env:

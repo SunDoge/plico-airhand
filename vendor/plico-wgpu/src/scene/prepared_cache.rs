@@ -159,16 +159,15 @@ impl PreparedCache {
 #[cfg(test)]
 mod tests {
     use crate::Renderer;
+    use crate::render_fixture::render_against;
     use kurbo::{Affine, Rect};
     use plico_renderer::Scene;
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn retained_filtered_layer_does_not_expand_unrelated_damage() {
         use plico_renderer::filter::{BlurEdge, GaussianBlur};
 
-        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-        let mut oracle = pollster::block_on(Renderer::new()).unwrap();
+        let (mut renderer, mut oracle) = Renderer::test_pair();
         let size = [140, 96];
         let bg = [0.14, 0.12, 0.1, 1.];
         let clip = Rect::new(8., 8., 32., 32.);
@@ -183,24 +182,16 @@ mod tests {
                 edge: BlurEdge::Transparent,
             }),
         );
-        body.fill(
-            peniko::Fill::NonZero,
-            Affine::IDENTITY,
-            peniko::Color::WHITE,
-            None,
-            &clip.inset(-4.),
-        );
+        body.fill_shape(peniko::Color::WHITE, &clip.inset(-4.));
         body.pop_layer();
         let frame = |x| {
             let mut scene = Scene::new();
             scene.push_layer(peniko::Compose::SrcOver, 0.7, Affine::IDENTITY, &clip, None);
             scene.append_cached_scene(body.clone(), Affine::IDENTITY);
             scene.pop_layer();
-            scene.fill(
-                peniko::Fill::NonZero,
+            scene.fill_transformed(
                 Affine::translate((x, 0.)),
                 peniko::Color::BLACK,
-                None,
                 &Rect::new(0., 16., 12., 28.),
             );
             scene
@@ -208,9 +199,7 @@ mod tests {
         for x in [84., 98., 112.] {
             let scene = frame(x);
             let actual = renderer.render_scene(&scene, size, bg, true).unwrap();
-            let expected = oracle
-                .render_scene(&scene.flattened(), size, bg, false)
-                .unwrap();
+            let expected = render_against(&mut oracle, &scene.flattened(), size, bg);
             assert_eq!(actual, expected);
             if x > 84. {
                 let coverage = renderer.scene_damage.damage_rects();
@@ -220,24 +209,16 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn retained_layer_body_survives_reorder_and_invalidates_after_edit() {
-        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-        let mut oracle = pollster::block_on(Renderer::new()).unwrap();
+        let (mut renderer, mut oracle) = Renderer::test_pair();
         let size = [64, 48];
         let bg = [0.14, 0.12, 0.1, 1.];
         let clip = Rect::new(0., 0., 64., 48.);
         let body = |color, x| {
             let mut scene = Scene::new();
             for offset in [0., 4.] {
-                scene.fill(
-                    peniko::Fill::NonZero,
-                    Affine::IDENTITY,
-                    color,
-                    None,
-                    &Rect::new(x + offset, 6., x + offset + 34., 40.),
-                );
+                scene.fill_shape(color, &Rect::new(x + offset, 6., x + offset + 34., 40.));
             }
             scene
         };
@@ -279,9 +260,7 @@ mod tests {
         let render = |renderer: &mut Renderer, oracle: &mut Renderer, scene: &Scene, damage| {
             let actual = renderer.render_scene(scene, size, bg, damage).unwrap();
             oracle.trim_raster_cache();
-            let expected = oracle
-                .render_scene(&scene.flattened(), size, bg, false)
-                .unwrap();
+            let expected = render_against(oracle, &scene.flattened(), size, bg);
             assert_eq!(actual, expected);
             actual
         };
@@ -305,7 +284,7 @@ mod tests {
         edited.commands.clear();
         edited.append_scene(body(peniko::Color::WHITE, 4.), Affine::IDENTITY);
         let mut rejected = frame([&blue, &edited], 0.5);
-        rejected.push_clip_layer(Affine::IDENTITY, &clip);
+        rejected.push_clip(&clip);
         assert!(renderer.prepare_scene(&rejected, size).is_err());
         assert!(renderer.prepared_cache.staged.is_empty());
         let cached_root = renderer.prepared_cache.previous(prepared.key).unwrap();

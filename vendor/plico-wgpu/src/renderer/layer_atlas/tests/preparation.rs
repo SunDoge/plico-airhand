@@ -1,9 +1,9 @@
 use super::{DrawSource, MAX_TILES, Renderer, card_cover, card_scene};
+use crate::render_fixture::render_full;
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn committed_layer_atlas_reuses_its_placements() {
-    use kurbo::{Affine, Rect};
+    use kurbo::Rect;
     use plico_renderer::Scene;
 
     for count in [8, 32, MAX_TILES] {
@@ -13,32 +13,15 @@ fn committed_layer_atlas_reuses_its_placements() {
             let x = (index % 8) as f64 * 24.;
             let y = (index / 8) as f64 * 24.;
             let clip = Rect::new(x, y, x + 20., y + 20.);
-            scene.push_layer(
-                peniko::BlendMode::default(),
-                0.5,
-                Affine::IDENTITY,
-                &clip,
-                None,
-            );
-            scene.fill(
-                peniko::Fill::NonZero,
-                Affine::IDENTITY,
-                peniko::Color::WHITE,
-                None,
-                &clip,
-            );
-            scene.fill(
-                peniko::Fill::NonZero,
-                Affine::IDENTITY,
+            scene.push_clipped_layer(0.5, &clip);
+            scene.fill_shape(peniko::Color::WHITE, &clip);
+            scene.fill_shape(
                 peniko::Color::BLACK,
-                None,
                 &Rect::new(x + 2., y + 2., x + 18., y + 18.),
             );
             scene.pop_layer();
         }
-        renderer
-            .render_scene(&scene, [192; 2], [0.; 4], false)
-            .unwrap();
+        render_full(&mut renderer, &scene, [192; 2]);
         let prepared = renderer.prepare_scene(&scene, [192; 2]).unwrap();
         let source = DrawSource::Prepared(&prepared);
         let mut encoder = renderer.device.create_command_encoder(&Default::default());
@@ -61,37 +44,29 @@ fn committed_layer_atlas_reuses_its_placements() {
     }
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn atlas_reuses_a_single_visible_tile_after_initial_packing() {
     let first = card_cover([12, 45, 80, 255]);
     let packed = card_cover([105, 31, 59, 255]);
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut separate = pollster::block_on(Renderer::new()).unwrap();
-    separate.force_separate_layers = true;
+    let (mut renderer, mut separate) = Renderer::layer_test_pair();
     for (count, cover, has_atlas, passes) in [
         (1, &first, false, 1),
         (2, &packed, true, 1),
         (1, &packed, true, 0),
     ] {
         let scene = card_scene(count, cover, None);
-        let actual = renderer
-            .render_scene(&scene, [48, 24], [0.; 4], false)
-            .unwrap();
-        let expected = separate
-            .render_scene(&scene, [48, 24], [0.; 4], false)
-            .unwrap();
+        let actual = render_full(&mut renderer, &scene, [48, 24]);
+        let expected = render_full(&mut separate, &scene, [48, 24]);
         assert_eq!(actual, expected);
         assert_eq!(renderer.layer_atlas.is_some(), has_atlas);
         assert_eq!(renderer.batch_stats().layer_color_passes, passes);
     }
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn atlas_parent_bindings_survive_an_intervening_nested_layer() {
     use kurbo::{Affine, Rect};
-    use peniko::BlendMode;
+
     use plico_renderer::Scene;
 
     let red = card_cover([210, 50, 40, 255]);
@@ -101,13 +76,7 @@ fn atlas_parent_bindings_survive_an_intervening_nested_layer() {
     let mut scene = Scene::new();
     scene.draw_image((&blue).into(), Affine::scale(0.25));
     scene.append_scene(card_scene(1, &red, None), Affine::translate((16., 0.)));
-    scene.push_layer(
-        BlendMode::default(),
-        0.5,
-        Affine::IDENTITY,
-        &Rect::new(40., 0., 60., 20.),
-        None,
-    );
+    scene.push_clipped_layer(0.5, &Rect::new(40., 0., 60., 20.));
     scene.append_scene(card_scene(1, &blue, None), Affine::translate((40., 0.)));
     scene.pop_layer();
     scene.append_scene(card_scene(1, &green, None), Affine::translate((64., 0.)));
@@ -115,22 +84,19 @@ fn atlas_parent_bindings_survive_an_intervening_nested_layer() {
         (&red).into(),
         Affine::translate((84., 0.)) * Affine::scale(0.125),
     );
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut separate = pollster::block_on(Renderer::new()).unwrap();
-    separate.force_separate_layers = true;
+    let (mut renderer, mut separate) = Renderer::layer_test_pair();
     for _ in 0..2 {
-        let actual = renderer.render_scene(&scene, size, [0.; 4], false).unwrap();
-        let expected = separate.render_scene(&scene, size, [0.; 4], false).unwrap();
+        let actual = render_full(&mut renderer, &scene, size);
+        let expected = render_full(&mut separate, &scene, size);
         assert_eq!(actual, expected);
         assert_eq!(renderer.layer_atlas.as_ref().unwrap().committed.len(), 2);
     }
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn wide_layer_grows_the_atlas_without_repainting_narrow_neighbors() {
     use kurbo::{Affine, Rect};
-    use peniko::{BlendMode, Color, Fill};
+    use peniko::Color;
     use plico_renderer::Scene;
 
     let cover = card_cover([177, 20, 60, 255]);
@@ -138,14 +104,8 @@ fn wide_layer_grows_the_atlas_without_repainting_narrow_neighbors() {
     let mut wide = Scene::new();
     wide.append_scene(narrow.clone(), Affine::IDENTITY);
     let clip = Rect::new(0., 24., 1104., 54.);
-    wide.push_layer(BlendMode::default(), 0.75, Affine::IDENTITY, &clip, None);
-    wide.fill(
-        Fill::NonZero,
-        Affine::IDENTITY,
-        Color::WHITE,
-        None,
-        &clip.to_rounded_rect(4.),
-    );
+    wide.push_clipped_layer(0.75, &clip);
+    wide.fill_shape(Color::WHITE, &clip.to_rounded_rect(4.));
     wide.draw_image(
         (&cover).into(),
         Affine::translate((1076., 29.)) * Affine::scale(0.25),
@@ -153,12 +113,10 @@ fn wide_layer_grows_the_atlas_without_repainting_narrow_neighbors() {
     wide.pop_layer();
 
     let size = [1120, 64];
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut separate = pollster::block_on(Renderer::new()).unwrap();
-    separate.force_separate_layers = true;
+    let (mut renderer, mut separate) = Renderer::layer_test_pair();
     for (scene, widest, passes) in [(&narrow, 64, 1), (&wide, 2048, 1), (&wide, 2048, 0)] {
-        let actual = renderer.render_scene(scene, size, [0.; 4], false).unwrap();
-        let expected = separate.render_scene(scene, size, [0.; 4], false).unwrap();
+        let actual = render_full(&mut renderer, scene, size);
+        let expected = render_full(&mut separate, scene, size);
         assert_eq!(actual, expected);
         let atlas = renderer.layer_atlas.as_ref().unwrap();
         assert_eq!(atlas.target.as_ref().unwrap().size[0], widest);
@@ -179,8 +137,7 @@ fn wide_layer_grows_the_atlas_without_repainting_narrow_neighbors() {
     }
 }
 
-#[test]
-#[ignore = "requires a working wgpu adapter"]
+#[plico_test::gpu]
 fn layer_atlas_reuses_returning_sampling_phases_in_existing_space() {
     use kurbo::Affine;
     use plico_renderer::Scene;
@@ -189,18 +146,14 @@ fn layer_atlas_reuses_returning_sampling_phases_in_existing_space() {
     let seed = card_scene(3, &cover, None);
     let cards = card_scene(2, &cover, None);
     let size = [112, 48];
-    let mut atlas = pollster::block_on(Renderer::new()).unwrap();
-    let mut separate = pollster::block_on(Renderer::new()).unwrap();
-    separate.force_separate_layers = true;
+    let (mut atlas, mut separate) = Renderer::layer_test_pair();
     let move_cards = |cards: &Scene, y| {
         let mut scene = Scene::new();
         scene.append_cached_scene(cards.clone(), Affine::translate((0., y)));
         scene
     };
 
-    atlas
-        .render_scene(&move_cards(&seed, 8.), size, [0.; 4], false)
-        .unwrap();
+    render_full(&mut atlas, &move_cards(&seed, 8.), size);
     let initial_size = atlas
         .layer_atlas
         .as_ref()
@@ -211,8 +164,8 @@ fn layer_atlas_reuses_returning_sampling_phases_in_existing_space() {
         .size;
     for (y, passes) in [(8.5, 1), (9., 0), (9.5, 0), (10., 0)] {
         let scene = move_cards(&cards, y);
-        let actual = atlas.render_scene(&scene, size, [0.; 4], false).unwrap();
-        let expected = separate.render_scene(&scene, size, [0.; 4], false).unwrap();
+        let actual = render_full(&mut atlas, &scene, size);
+        let expected = render_full(&mut separate, &scene, size);
         assert!(actual == expected, "offset {y}");
         assert_eq!(atlas.batch_stats().layer_color_passes, passes, "offset {y}");
         let cached = atlas.layer_atlas.as_ref().unwrap();

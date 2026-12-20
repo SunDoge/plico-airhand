@@ -10,7 +10,43 @@ pub(super) struct OrderedRun {
 }
 
 impl OrderedRun {
-    pub(super) fn plan(
+    // MyGO joinLast: small adjacent runs can share a call when
+    // their bindings and blend state agree. Use the general
+    // pipeline for mixed classes and keep specialized pipelines
+    // for large runs, where the fragment cost matters.
+    /// Preserve painter order across both root passes and layer atlas tiles.
+    /// A backdrop is a hard boundary. Never plan past it before yielding it.
+    pub(super) fn batches<'a>(
+        instances: &'a [Instance],
+        scissors: &'a [InstanceScissor],
+        range: std::ops::Range<usize>,
+        force_general: bool,
+    ) -> impl Iterator<Item = Self> + 'a {
+        let mut first = range.start;
+        let mut next_run = move || {
+            if first >= range.end {
+                return None;
+            }
+            let run = Self::plan(instances, scissors, first, range.end, force_general);
+            first = run.draw.end;
+            Some(run)
+        };
+        let mut pending = None;
+        std::iter::from_fn(move || {
+            let mut run = pending.take().or_else(&mut next_run)?;
+            if run.backdrop.is_none() {
+                while let Some(next) = next_run() {
+                    if !run.try_join(&next) {
+                        pending = Some(next);
+                        break;
+                    }
+                }
+            }
+            Some(run)
+        })
+    }
+
+    fn plan(
         instances: &[Instance],
         scissors: &[InstanceScissor],
         start: usize,
@@ -65,7 +101,7 @@ impl OrderedRun {
         }
     }
 
-    pub(super) fn try_join(&mut self, next: &Self) -> bool {
+    fn try_join(&mut self, next: &Self) -> bool {
         let previous = &mut self.draw;
         let next_draw = &next.draw;
         // MyGO joinLast keeps large runs specialized and only merges short

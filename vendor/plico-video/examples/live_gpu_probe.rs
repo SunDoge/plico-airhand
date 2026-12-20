@@ -3,7 +3,7 @@
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use plico_renderer::{GpuContext, PaintContext, Widget};
-    use plico_video::{GpuPlayer, LiveFormat, PlayerOptions, PushResult};
+    use plico_live_mpv::{GpuPlayer, LiveFormat, PlayerOptions, PushResult};
     use plico_wgpu::Renderer;
     use std::{
         sync::Arc,

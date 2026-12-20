@@ -1,5 +1,29 @@
 use super::*;
 
+// Priming is a latency optimization. A cold software adapter can exceed the
+// wait budget, but the subsequent copy stays ordered on the same queue.
+#[cfg(feature = "surface")]
+fn startup_poll(result: std::result::Result<wgpu::PollStatus, wgpu::PollError>) -> Result<()> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(wgpu::PollError::Timeout) => {
+            tracing::debug!("startup frame still queued at exposure");
+            Ok(())
+        }
+        Err(source) => Err(Error::Poll { source }),
+    }
+}
+
+#[cfg(feature = "surface")]
+#[test]
+fn startup_poll_tolerates_only_timeout() {
+    assert!(startup_poll(Err(wgpu::PollError::Timeout)).is_ok());
+    assert!(matches!(
+        startup_poll(Err(wgpu::PollError::WrongSubmissionIndex(2, 1))),
+        Err(Error::Poll { .. })
+    ));
+}
+
 impl Renderer {
     pub fn surface_capabilities(&self, surface: &wgpu::Surface<'_>) -> wgpu::SurfaceCapabilities {
         surface.get_capabilities(&self.adapter)
@@ -59,7 +83,7 @@ impl Renderer {
         self.submit_to_view(encoder, destination, format)
     }
     /// One startup frame, with no drawable held and no readback texture/buffer.
-    /// Complete it before window exposure; regular frames never use this wait.
+    /// Allow a bounded wait before exposure; regular frames never use this wait.
     #[cfg(feature = "surface")]
     #[tracing::instrument(name = "wgpu.startup_prime", skip_all)]
     pub(crate) fn prime_scene_plan(
@@ -70,12 +94,10 @@ impl Renderer {
             let encoder = self.encode_scene_plan(plan)?;
             let submission = self.submit_present_commands(encoder, Instant::now())?;
             let wait_started = Instant::now();
-            self.device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: submission,
-                    timeout: Some(std::time::Duration::from_secs(1)),
-                })
-                .map_err(|source| Error::Poll { source })?;
+            startup_poll(self.device.poll(wgpu::PollType::Wait {
+                submission_index: submission,
+                timeout: Some(std::time::Duration::from_secs(1)),
+            }))?;
             self.frame_budget.wait_ms += wait_started.elapsed().as_secs_f64() * 1e3;
             self.poll_gpu_budget();
             Ok(self
@@ -168,7 +190,9 @@ impl Renderer {
     ) {
         let source = &self.target.as_ref().unwrap().texture;
         debug_assert_eq!(source.format(), destination.format());
-        debug_assert_eq!(source.size(), destination.size());
+        debug_assert!(
+            source.width() <= destination.width() && source.height() <= destination.height()
+        );
         encoder.copy_texture_to_texture(
             source.as_image_copy(),
             destination.as_image_copy(),
@@ -253,13 +277,7 @@ fn present_hints_cover_old_and_new_pixels_or_fall_back_to_full() {
     for (x, initial) in [(0., true), (81., false)] {
         let mut scene = plico_renderer::Scene::new();
         let rect = kurbo::Rect::new(x, 12.5, x + 10., 18.5);
-        scene.fill(
-            peniko::Fill::NonZero,
-            kurbo::Affine::IDENTITY,
-            peniko::Color::BLACK,
-            None,
-            &rect,
-        );
+        scene.fill_shape(peniko::Color::BLACK, &rect);
         tracker.update(&scene, 100, 40, |_| Some(rect));
         let damage = tracker.damage_rects();
         if initial {

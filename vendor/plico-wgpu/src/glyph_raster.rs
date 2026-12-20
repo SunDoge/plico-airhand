@@ -82,17 +82,21 @@ impl<Key> Raster<Key> {
     }
 }
 
-/// Shift glyphs by whole device pixels so wrapped lines can share raster entries.
-pub(crate) fn integer_origin(
+/// Anchor the raster on whole pixels at rest, leaving the animation's
+/// fractional translation to the sampler instead of the font rasterizer.
+pub(crate) fn raster_origin(
     [a, b, c, d, x, y]: [f64; 6],
     first: Option<&plico_renderer::Glyph>,
+    [dx, dy]: [f64; 2],
 ) -> [f64; 2] {
-    if let Some(first) = first {
+    let (x, y) = (x - dx, y - dy);
+    let [left, top] = if let Some(first) = first {
         let [gx, gy] = [f64::from(first.x), f64::from(first.y)];
         [(a * gx + c * gy + x).floor(), (b * gx + d * gy + y).floor()]
     } else {
         [x.floor(), y.floor()]
-    }
+    };
+    [left + dx, top + dy]
 }
 
 pub(crate) fn position_glyphs<G>(
@@ -106,8 +110,8 @@ pub(crate) fn position_glyphs<G>(
     scratch.extend(glyphs.iter().map(|glyph| {
         make(
             glyph.id,
-            a * f64::from(glyph.x) + c * f64::from(glyph.y) + x - shift[0],
-            b * f64::from(glyph.x) + d * f64::from(glyph.y) + y - shift[1],
+            a * f64::from(glyph.x) + c * f64::from(glyph.y) + (x - shift[0]),
+            b * f64::from(glyph.x) + d * f64::from(glyph.y) + (y - shift[1]),
         )
     }));
 }

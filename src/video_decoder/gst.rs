@@ -1,4 +1,4 @@
-//! Packet-oriented GStreamer decode for Linux desktop sessions.
+//! Packet-oriented GStreamer decode for desktop sessions.
 
 use super::{DecodedFrame, copy_plane};
 use airhand_proto::session::Codec;
@@ -34,45 +34,67 @@ impl Decoder {
         if let Err(error) = INITIALIZED.get_or_init(|| gst::init().map_err(|e| e.to_string())) {
             bail!("initializing GStreamer: {error}");
         }
-        let (media, stream_format, alignment, parser, factories) = match codec {
+        let (media, stream_format, alignment, parser, software): (_, _, _, _, &[&str]) = match codec
+        {
             Codec::H264 => (
                 "video/x-h264",
                 "byte-stream",
                 "au",
                 "h264parse",
-                // vah264dec can hold the only picture from an idle OpenH264
-                // host. Prefer the packet-oriented libav plugin for H.264.
-                ["avdec_h264", "vah264dec", "nvh264dec"],
+                &["avdec_h264"],
             ),
             Codec::H265 => (
                 "video/x-h265",
                 "byte-stream",
                 "au",
                 "h265parse",
-                ["vah265dec", "nvh265dec", "avdec_h265"],
+                &["avdec_h265"],
             ),
-            Codec::AV1 => (
+            Codec::AV1 | Codec::AV1High => (
                 "video/x-av1",
                 "obu-stream",
                 "tu",
                 "av1parse",
-                ["vaav1dec", "nvav1dec", "avdec_av1"],
+                &["dav1ddec", "av1dec"],
             ),
-            Codec::Unknown(value) => bail!("unknown GStreamer video codec {value}"),
+            Codec::Unknown(value) => bail!("unknown video codec {value}"),
+        };
+        // Only try hardware for 4:2:0. True color must retain every chroma sample.
+        let hardware: &[&str] = match codec {
+            #[cfg(target_os = "linux")]
+            Codec::H264 => &["vah264dec", "nvh264dec"],
+            #[cfg(target_os = "linux")]
+            Codec::H265 => &["vah265dec", "nvh265dec"],
+            #[cfg(target_os = "linux")]
+            Codec::AV1 => &["vaav1dec", "nvav1dec"],
+            #[cfg(target_os = "windows")]
+            Codec::H264 => &["d3d11h264dec", "d3d12h264dec"],
+            #[cfg(target_os = "windows")]
+            Codec::H265 => &["d3d11h265dec", "d3d12h265dec"],
+            #[cfg(target_os = "windows")]
+            Codec::AV1 => &["d3d11av1dec", "d3d12av1dec"],
+            #[cfg(target_os = "macos")]
+            Codec::H264 | Codec::H265 | Codec::AV1 => &["vtdec_hw"],
+            _ => &[],
         };
         let caps = gst::Caps::builder(media)
             .field("stream-format", stream_format)
             .field("alignment", alignment)
             .build();
-        factories
-            .into_iter()
-            .filter(|factory| !software_only || factory.starts_with("avdec_"))
+        hardware
+            .iter()
+            .copied()
+            .filter(|_| !software_only)
+            .chain(software.iter().copied())
             .find_map(|factory| Self::with_factory(codec, &caps, parser, factory).ok())
             .with_context(|| format!("no usable GStreamer {codec:?} decoder pipeline"))
     }
 
     pub(super) fn is_hardware(&self) -> bool {
-        !self.factory.starts_with("avdec_")
+        !matches!(
+            self.factory,
+            "avdec_h264" | "avdec_h265" | "av1dec" | "dav1ddec"
+        )
     }
 
     fn with_factory(
@@ -95,6 +117,9 @@ impl Decoder {
         if decoder.has_property("max-threads", Some(i32::static_type())) {
             decoder.set_property("max-threads", 1_i32);
         }
+        if decoder.has_property("max-frame-delay", Some(i32::static_type())) {
+            decoder.set_property("max-frame-delay", 1_i32);
+        }
         let convert = gst::ElementFactory::make("videoconvert").build()?;
         let output = app::AppSink::builder()
             .caps(
@@ -114,7 +139,18 @@ impl Decoder {
             output.upcast_ref(),
         ];
         pipeline.add_many(elements)?;
-        gst::Element::link_many(elements)?;
+        gst::Element::link_many(&elements[..3])?;
+        if codec == Codec::AV1High {
+            decoder.link_filtered(
+                &convert,
+                &gst::Caps::builder("video/x-raw")
+                    .field("format", "Y444")
+                    .build(),
+            )?;
+        } else {
+            decoder.link(&convert)?;
+        }
+        convert.link(&output)?;
         let bus = pipeline
             .bus()
             .context("getting the GStreamer decoder bus")?;

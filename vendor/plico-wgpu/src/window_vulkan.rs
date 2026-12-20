@@ -105,6 +105,11 @@ impl Swap {
             let usage = usage | vk::ImageUsageFlags::TRANSFER_SRC;
             let format = vk::Format::R8G8B8A8_UNORM;
             let space = vk::ColorSpaceKHR::SRGB_NONLINEAR;
+            let present_mode = match cfg.present_mode {
+                wgpu::PresentMode::Mailbox => vk::PresentModeKHR::MAILBOX,
+                wgpu::PresentMode::Fifo => vk::PresentModeKHR::FIFO,
+                _ => return None,
+            };
             if !caps.supported_usage_flags.contains(usage)
                 || !caps
                     .supported_composite_alpha
@@ -122,9 +127,6 @@ impl Swap {
                 return None;
             }
             let mut count = (cfg.desired_maximum_frame_latency + 1).max(caps.min_image_count);
-            if cfg.present_mode == wgpu::PresentMode::Mailbox {
-                count = count.max(4);
-            }
             if caps.max_image_count != 0 {
                 count = count.min(caps.max_image_count);
             }
@@ -139,11 +141,7 @@ impl Swap {
                 .image_usage(usage)
                 .pre_transform(caps.current_transform)
                 .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-                .present_mode(if cfg.present_mode == wgpu::PresentMode::Mailbox {
-                    vk::PresentModeKHR::MAILBOX
-                } else {
-                    vk::PresentModeKHR::FIFO
-                })
+                .present_mode(present_mode)
                 .clipped(false);
             let swap = loader.create_swapchain(&create, None).ok()?;
             let mut owner = Owner {
@@ -164,11 +162,7 @@ impl Swap {
                     .push(owner.vk.create_semaphore(&Default::default(), None).ok()?);
             }
             let owner = Arc::new(owner);
-            let size = wgpu::Extent3d {
-                width: cfg.width,
-                height: cfg.height,
-                depth_or_array_layers: 1,
-            };
+            let size = crate::texture::extent_2d([cfg.width, cfg.height]);
             let image_usage =
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST;
             #[cfg(test)]
@@ -358,6 +352,8 @@ impl WgpuWindow {
             None
         };
         let swap = self.swap.as_mut().unwrap();
+        #[cfg(feature = "profiling")]
+        let started = self.probe.map(|_| std::time::Instant::now());
         let index = match swap.acquire() {
             Ok(index) => index,
             Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {
@@ -366,6 +362,10 @@ impl WgpuWindow {
             }
             Err(error) => return self.retire_preserved(Some(error)),
         };
+        #[cfg(feature = "profiling")]
+        if let Some(started) = started {
+            self.timings.acquire_ms = Some(started.elapsed().as_secs_f64() * 1e3);
+        }
         let slot = index as usize;
         let image = &mut swap.images[slot];
         let texture = &image.texture;
@@ -379,6 +379,7 @@ impl WgpuWindow {
                 &repaired,
                 Some(crate::renderer::Drawable {
                     view,
+                    updates: None,
                     preserved: true,
                 }),
             )?
@@ -431,8 +432,21 @@ impl WgpuWindow {
         drop(pending);
         swap.consumed[swap.frame] = submitted;
         swap.frame = (swap.frame + 1) % swap.consumed.len();
+        self.flights.submitted(&self.device.queue);
+        if let Some(feedback) = &mut self.feedback {
+            feedback.request(
+                #[cfg(feature = "profiling")]
+                self.probe,
+            );
+        }
         self.window.pre_present_notify();
+        #[cfg(feature = "profiling")]
+        let present_started = self.probe.map(|_| std::time::Instant::now());
         let result = swap.present(index, &self.renderer);
+        #[cfg(feature = "profiling")]
+        if let Some(started) = present_started {
+            self.timings.queue_present_ms = Some(started.elapsed().as_secs_f64() * 1e3);
+        }
         if let Err(error) = result {
             return self.retire_preserved(Some(error));
         }

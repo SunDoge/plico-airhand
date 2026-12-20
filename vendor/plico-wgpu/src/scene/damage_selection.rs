@@ -153,12 +153,12 @@ impl PreparedScene {
 mod tests {
     use super::*;
     use crate::Renderer;
+    use crate::render_fixture::render_on_white;
     use kurbo::Affine;
-    use peniko::{Color, Fill};
+    use peniko::Color;
     use plico_renderer::Scene;
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn damage_blocks_match_scan_for_shared_and_mixed_clips() {
         for mixed_clips in [false, true] {
             check_damage_blocks(mixed_clips);
@@ -168,20 +168,17 @@ mod tests {
     fn check_damage_blocks(mixed_clips: bool) {
         let mut renderer = pollster::block_on(Renderer::new()).unwrap();
         let mut scene = Scene::new();
-        scene.push_clip_layer(Affine::IDENTITY, &Rect::new(0., 0., 2048., 4096.));
+        scene.push_clip(&Rect::new(0., 0., 2048., 4096.));
         for row in 0..256 {
             for col in 0..128 {
                 let x = f64::from(col) * 16.;
                 let y = f64::from(row) * 16.;
                 let distinct_clip = mixed_clips && col % 64 == 63;
                 if distinct_clip {
-                    scene.push_clip_layer(Affine::IDENTITY, &Rect::new(x, y, x + 12., y + 11.));
+                    scene.push_clip(&Rect::new(x, y, x + 12., y + 11.));
                 }
-                scene.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
+                scene.fill_shape(
                     Color::from_rgb8(88, 145, 193),
-                    None,
                     &Rect::new(x, y, x + 12., y + 12.),
                 );
                 if distinct_clip {
@@ -214,22 +211,18 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
+    #[plico_test::gpu]
     fn retained_damage_index_preserves_pixels_and_reuses_snapshot() {
         let size = [336, 240];
         let mut renderer = pollster::block_on(Renderer::new()).unwrap();
         let mut body = Scene::new();
-        body.push_clip_layer(Affine::IDENTITY, &Rect::new(8., 8., 328., 232.));
+        body.push_clip(&Rect::new(8., 8., 328., 232.));
         for row in 0..32 {
             for col in 0..64 {
                 let x = f64::from(col) * 5.;
                 let y = f64::from(row) * 6.5;
-                body.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
+                body.fill_shape(
                     Color::from_rgb8(84, 128, 171),
-                    None,
                     &Rect::new(x, y, x + 3., y + 4.),
                 );
             }
@@ -241,11 +234,8 @@ mod tests {
                 let y = 34. + f64::from(frame % 6) * 31.;
                 let mut scene = Scene::new();
                 scene.append_cached_scene(body.clone(), Affine::IDENTITY);
-                scene.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
+                scene.fill_shape(
                     Color::from_rgba8(234, 131, 61, 185),
-                    None,
                     &Rect::new(x, y, x + 12., y + 11.),
                 );
                 scene
@@ -260,8 +250,8 @@ mod tests {
             renderer.invalidate_scene_damage();
             for frame in &frames {
                 retained.damage_visited.set(indexed);
-                let actual = renderer.render_scene(frame, size, [1.; 4], true).unwrap();
-                let expected = oracle.render_scene(frame, size, [1.; 4], false).unwrap();
+                let actual = render_on_white(&mut renderer, frame, size, true);
+                let expected = render_on_white(&mut oracle, frame, size, false);
                 assert_eq!(actual, expected, "indexed={indexed}");
             }
         }

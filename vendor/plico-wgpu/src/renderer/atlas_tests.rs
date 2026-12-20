@@ -1,4 +1,5 @@
 use super::*;
+use crate::render_fixture::{render_draws, render_on_white};
 #[test]
 #[ignore = "requires system fonts and a working wgpu adapter"]
 fn child_layer_cannot_recycle_parent_glyph_uvs() {
@@ -36,21 +37,13 @@ fn child_layer_cannot_recycle_parent_glyph_uvs() {
         request: first,
         transform: origin(&w, 8.),
     });
-    scene.push_layer(
-        peniko::BlendMode::default(),
-        0.5,
-        Affine::IDENTITY,
-        &Rect::new(0., 0., 256., 64.),
-        None,
-    );
+    scene.push_clipped_layer(0.5, &Rect::new(0., 0., 256., 64.));
     scene.commands.push(PaintCommand::Paragraph {
         request: second,
         transform: origin(&z, 64.),
     });
     scene.pop_layer();
-    let expected = renderer
-        .render_scene(&scene, [256, 64], [1.; 4], false)
-        .unwrap();
+    let expected = render_on_white(&mut renderer, &scene, [256, 64], false);
     let mut fill = crate::text::TextRequest::new("MNABCDEFGH");
     fill.size = 1000.;
     let fill = renderer.layout_text(&fill).unwrap();
@@ -72,17 +65,13 @@ fn child_layer_cannot_recycle_parent_glyph_uvs() {
     }
     assert!(full);
     let recycled = renderer.text_stats().recycled_frames;
-    let retained = renderer
-        .render_scene(&scene, [256, 64], [1.; 4], false)
-        .unwrap();
+    let retained = render_on_white(&mut renderer, &scene, [256, 64], false);
     assert_eq!(retained, expected);
     assert_eq!(renderer.text_stats().recycled_frames, recycled);
 
     // Only a child that needs drawing should force glyph atlas recycling.
     renderer.force_layer_repaint = true;
-    let actual = renderer
-        .render_scene(&scene, [256, 64], [1.; 4], false)
-        .unwrap();
+    let actual = render_on_white(&mut renderer, &scene, [256, 64], false);
     assert_eq!(
         actual, expected,
         "child layer invalidated already prepared parent UVs"
@@ -107,9 +96,7 @@ fn full_atlas_recycles_before_draw_without_stale_uvs() {
         8. - glyph.y - glyph.ink_bounds[1],
     ];
     let draws = [Draw::Text(TextRun::new(&layout, origin, [0., 0., 0., 1.]))];
-    let expected = renderer
-        .render_items(&draws, [256, 64], [1.; 4], 0.)
-        .unwrap();
+    let expected = render_draws(&mut renderer, &draws, [256, 64], [1.; 4]);
     let mut request = TextRequest::new("MNABCDEFGH");
     request.size = 1000.;
     let large = renderer.layout_text(&request).unwrap();
@@ -131,9 +118,7 @@ fn full_atlas_recycles_before_draw_without_stale_uvs() {
         }
     }
     assert!(full, "fixture did not exhaust the atlas");
-    let pixels = renderer
-        .render_items(&draws, [256, 64], [1.; 4], 0.)
-        .unwrap();
+    let pixels = render_draws(&mut renderer, &draws, [256, 64], [1.; 4]);
     assert_eq!(
         pixels, expected,
         "cache recycling used stale glyph rectangles"
@@ -167,9 +152,7 @@ fn growing_native_atlas_preserves_warm_glyphs_in_the_same_batch() {
         Draw::Text(TextRun::new(&large, origin, ink)),
     ];
     let mut draw = |count| {
-        let frame = renderer
-            .render_items(&draws[..count], [512, 320], [1.; 4], 0.)
-            .unwrap();
+        let frame = render_draws(&mut renderer, &draws[..count], [512, 320], [1.; 4]);
         (frame, renderer.text_stats())
     };
     let (before, initial) = draw(1);

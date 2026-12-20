@@ -68,9 +68,11 @@ impl PreparedScene {
     /// Keep one visit per occurrence. Effect targets and resource budgets
     /// count repeated use of the same effect separately.
     pub(crate) fn visit_effect_sources(&self, visit: &mut impl FnMut(&ShaderEffect)) {
-        // A directly replayed fill run cannot contain an effect.
         if !self.has_effects {
             return;
+        }
+        for run in &self.replay_runs {
+            run.scene.visit_effect_sources(visit);
         }
         for (effect, _) in &self.payloads.effects {
             visit(effect);
@@ -86,33 +88,19 @@ mod tests {
     use super::*;
     use crate::{Draw, Renderer};
     use kurbo::{Affine, Circle, Rect, Shape};
-    use peniko::{Blob, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
+    use peniko::ImageBrush;
     use plico_renderer::{Scene, ShaderEffectId, ShaderEffectSource, TextContext};
-    use std::{collections::HashMap, sync::Arc};
+    use std::collections::HashMap;
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
-    fn resource_tables_preserve_sources_when_replay_runs_deduplicate() {
-        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-        let image = ImageBrush::new(ImageData {
-            data: Blob::new(Arc::new(vec![255; 4])),
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-            width: 1,
-            height: 1,
-        });
+    #[plico_test::gpu]
+    fn resource_tables_preserve_sources_when_replay_runs_deduplicate(mut renderer: Renderer) {
+        let image = ImageBrush::new(crate::image::premultiplied_rgba([1, 1], vec![255; 4]));
         let mut run = Scene::new();
-        run.push_clip_layer(Affine::IDENTITY, &Circle::new((24., 24.), 21.));
+        run.push_clip(&Circle::new((24., 24.), 21.));
         for i in 0..160 {
             let x = f64::from(i % 16) * 2.5 + 4.;
             let y = f64::from(i / 16) * 4. + 4.;
-            run.fill(
-                peniko::Fill::NonZero,
-                Affine::IDENTITY,
-                peniko::Color::WHITE,
-                None,
-                &Rect::new(x, y, x + 2., y + 4.),
-            );
+            run.fill_shape(peniko::Color::WHITE, &Rect::new(x, y, x + 2., y + 4.));
             run.draw_image((&image).into(), Affine::translate((x, y)));
         }
         run.pop_layer();
@@ -130,23 +118,14 @@ mod tests {
         let effect = paint.finish();
         let mut scene = Scene::new();
         scene.append_cached_scene(run.clone(), Affine::IDENTITY);
-        scene.push_layer(
-            peniko::BlendMode::default(),
-            0.5,
-            Affine::IDENTITY,
-            &Rect::new(0., 0., 64., 64.),
-            None,
-        );
+        scene.push_clipped_layer(0.5, &Rect::new(0., 0., 64., 64.));
         scene.draw_image((&image).into(), Affine::scale(32.));
         scene.append_scene(effect.clone(), Affine::IDENTITY);
         scene.pop_layer();
         scene.append_scene(effect, Affine::IDENTITY);
         scene.append_cached_scene(run, Affine::IDENTITY);
-        scene.fill(
-            peniko::Fill::NonZero,
-            Affine::IDENTITY,
+        scene.fill_shape(
             peniko::Color::WHITE,
-            None,
             &Circle::new((51., 51.), 8.).to_path(0.1),
         );
         let prepared = renderer.prepare_scene(&scene, [64, 64]).unwrap();

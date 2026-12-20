@@ -1547,8 +1547,8 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plico"
-version = "0.10.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
 dependencies = [
  "bitflags",
  "chrono",
@@ -1572,16 +1572,31 @@ dependencies = [
 
 [[package]]
 name = "plico-cache"
-version = "0.10.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
 dependencies = [
  "lru",
 ]
 
 [[package]]
+name = "plico-live-mpv"
+version = "0.10.1"
+dependencies = [
+ "glow",
+ "libloading",
+ "libmpv2",
+ "libmpv2-sys",
+ "plico-renderer",
+ "plico-wgpu",
+ "pollster",
+ "snafu",
+ "wgpu",
+]
+
+[[package]]
 name = "plico-macros"
-version = "0.10.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1591,8 +1606,8 @@ dependencies = [
 
 [[package]]
 name = "plico-platform"
-version = "0.10.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
 dependencies = [
  "bitflags",
  "directories",
@@ -1603,8 +1618,8 @@ dependencies = [
 
 [[package]]
 name = "plico-renderer"
-version = "0.10.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -1633,8 +1648,8 @@ dependencies = [
 
 [[package]]
 name = "plico-text"
-version = "0.10.0"
-source = "git+https://github.com/SunDoge/plico?tag=v0.10.0#a5e49af408e85270138c408ae57f120e8fdd390e"
+version = "0.10.1"
+source = "git+https://github.com/SunDoge/plico?tag=v0.10.1#6fc5785fb7801b2471871e935654f7fd19a5d7b1"
 dependencies = [
  "cairo-rs",
  "linebender_resource_handle",
@@ -1660,23 +1675,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "plico-video"
-version = "0.10.0"
-dependencies = [
- "glow",
- "libloading",
- "libmpv2",
- "libmpv2-sys",
- "plico-renderer",
- "plico-wgpu",
- "pollster",
- "snafu",
- "wgpu",
-]
-
-[[package]]
 name = "plico-wgpu"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "bytemuck",
  "fearless_simd",

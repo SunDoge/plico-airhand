@@ -31,11 +31,7 @@ impl Layout {
             source.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.pitch),
-                    rows_per_image: Some(self.size[1]),
-                },
+                layout: crate::texture::row_layout(self.pitch, Some(self.size[1])),
             },
             texture::extent_2d(self.size),
         );

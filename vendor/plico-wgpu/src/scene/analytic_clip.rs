@@ -77,6 +77,40 @@ impl AnalyticClip {
                 .all(|corner| corner.intersect(pixels).is_zero_area())
     }
 
+    // Unclamped continuous corners are scaled copies of one convex curve.
+    // A diagonal inset of half a radius is inside that curve, so moving in
+    // by half the radius difference contains the smaller corner as well.
+    // Reserve extra room for both coverage fringes. The rectangular crop
+    // remains independent and must survive replacing the outer contour.
+    pub(super) fn nested_contour(
+        self,
+        shape: &PaintShape,
+        transform: Affine,
+        index: usize,
+        fringe: f64,
+    ) -> Option<Self> {
+        if self.radii[0] >= 0. {
+            return None;
+        }
+        let inner = contour(shape, transform, index)?;
+        if inner.radii[0] >= 0. {
+            return None;
+        }
+        let inset = fringe + 0.5 * f64::from((inner.radii[0] - self.radii[0]).max(0.));
+        if !contains(self.rect, inner.rect.inflate(inset, inset)) {
+            return None;
+        }
+        inner.crop(self.bounds)
+    }
+
+    pub(super) fn child(self, shape: &PaintShape, transform: Affine, index: usize) -> Option<Self> {
+        if let Some(hard) = hard_clip(shape, transform, index) {
+            self.crop(hard)
+        } else {
+            self.nested_contour(shape, transform, index, 1.5)
+        }
+    }
+
     /// Keep a uniform continuous contour in its own coordinates. A
     /// rectangular crop may pass through a curve or be fractional.
     pub(super) fn crop(self, hard: Rect) -> Option<Self> {
@@ -157,7 +191,7 @@ pub(super) fn clip_bounds(shape: &PaintShape, transform: Affine, index: usize) -
     bounds.is_finite().then_some(bounds)
 }
 
-fn contour(shape: &PaintShape, transform: Affine, index: usize) -> Option<AnalyticClip> {
+pub(super) fn contour(shape: &PaintShape, transform: Affine, index: usize) -> Option<AnalyticClip> {
     let (scale, _) = uniform(transform, index).ok()?;
     let (rect, radii) = if let Some(contour) = shape.continuous_geometry() {
         let radius = f64::from(contour.radius);
@@ -205,7 +239,7 @@ pub(super) fn reduce_clip(
                     active = if parent.opaque_over(bounds) {
                         None
                     } else {
-                        Some(parent.crop(hard_clip(clip, *transform, index)?)?)
+                        Some(parent.child(clip, *transform, index)?)
                     };
                 }
             }

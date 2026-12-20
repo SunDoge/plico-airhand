@@ -205,6 +205,7 @@ fn codec_label(codec: Codec) -> &'static str {
         Codec::H264 => "H.264",
         Codec::H265 => "H.265 / HEVC",
         Codec::AV1 => "AV1",
+        Codec::AV1High => "AV1 High (4:4:4)",
         Codec::Unknown(_) => "—",
     }
 }
@@ -875,6 +876,7 @@ impl plico_renderer::FrameSource for CloseAwareSurfaceSource {
             && matches!(
                 &event,
                 plico_renderer::UiEvent::Key(_)
+                    | plico_renderer::UiEvent::ModifiersChanged(_)
                     | plico_renderer::UiEvent::TextInput(_)
                     | plico_renderer::UiEvent::Paste(_)
                     | plico_renderer::UiEvent::Ime(_)
@@ -1255,6 +1257,10 @@ fn connected_device(
         quality: Some(quality),
         mouse: existing.and_then(|device| device.mouse.clone()),
         swap_ctrl_command: existing.is_some_and(|device| device.swap_ctrl_command),
+        auto_privacy: existing.is_some_and(|device| device.auto_privacy),
+        auto_host_mute: existing.is_some_and(|device| device.auto_host_mute),
+        view_style: existing.and_then(|device| device.view_style),
+        virtual_display: existing.and_then(|device| device.virtual_display),
         clipboard_sync: preferences.clipboard_sync,
         audio_enabled: preferences.audio_enabled,
         mic_enabled: preferences.mic_enabled,
@@ -2593,6 +2599,10 @@ impl Application {
                     quality: None,
                     mouse: None,
                     swap_ctrl_command: false,
+                    auto_privacy: false,
+                    auto_host_mute: false,
+                    view_style: None,
+                    virtual_display: None,
                     clipboard_sync: true,
                     audio_enabled: true,
                     mic_enabled: false,
@@ -5983,7 +5993,7 @@ fn quality_panel(
 
         let _ = row().min_height(32.).align(Align::Center).gap(8.).show(cx, |cx| {
             column().width(70.).show(cx, |cx| text(tr!(lang, "编码", "Codec")).font_size(10.).color(Color::Muted).show(cx));
-            for (index, (codec, label)) in [(Codec::AV1, "AV1"), (Codec::H265, "H.265 / HEVC"), (Codec::H264, "H.264")].into_iter().enumerate() {
+            for (index, (codec, label)) in [(Codec::AV1, "AV1"), (Codec::H265, "H.265 / HEVC"), (Codec::H264, "H.264"), (Codec::AV1High, "AV1 4:4:4")].into_iter().enumerate() {
                 cx.keyed(20_000 + index, |cx| {
                     if button(label).height(28.)
                         .disabled(!remote::codec_supported_by_both(codec, &supported, &remote.host_codecs))
@@ -7486,6 +7496,28 @@ impl TreeView for GridPreview {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let exe = std::env::current_exe()?;
+        let dir = exe.parent().ok_or("missing executable directory")?;
+        #[cfg(target_os = "macos")]
+        let dir = dir.join("../Frameworks");
+        let plugins = dir.join("gstreamer-1.0");
+        if plugins.is_dir() {
+            // Before the platform CLI, Tokio or any other app thread starts.
+            unsafe {
+                std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", plugins);
+                std::env::set_var("GST_PLUGIN_PATH_1_0", "");
+                std::env::set_var("GST_REGISTRY_FORK", "no");
+            }
+        }
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--check-video")
+    {
+        return Ok(video_decoder::check_plugins()?);
+    }
     if let Some(code) = airhand_lib::native_frontend::platform_cli() {
         std::process::exit(code);
     }
@@ -7769,6 +7801,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ),
                     mouse: None,
                     swap_ctrl_command: false,
+                    auto_privacy: false,
+                    auto_host_mute: false,
+                    view_style: None,
+                    virtual_display: None,
                     clipboard_sync: true,
                     audio_enabled: true,
                     mic_enabled: false,
@@ -7974,6 +8010,10 @@ mod tests {
             quality: Some(Quality::Balanced.settings()),
             mouse: None,
             swap_ctrl_command: false,
+            auto_privacy: false,
+            auto_host_mute: false,
+            view_style: None,
+            virtual_display: None,
             clipboard_sync: true,
             audio_enabled: true,
             mic_enabled: false,
@@ -7987,6 +8027,9 @@ mod tests {
         let mut existing = saved_device("482913", "studio", 1);
         existing.alias = Some("workstation".into());
         existing.os = "Linux".into();
+        existing.auto_privacy = true;
+        existing.auto_host_mute = true;
+        existing.virtual_display = Some(Default::default());
         let quality = QualitySettings {
             fps: 60,
             ..Quality::Balanced.settings()
@@ -8018,6 +8061,9 @@ mod tests {
         assert_eq!(remembered.alias.as_deref(), Some("workstation"));
         assert_eq!(remembered.name, "studio");
         assert_eq!(remembered.os, "Linux");
+        assert!(remembered.auto_privacy);
+        assert!(remembered.auto_host_mute);
+        assert_eq!(remembered.virtual_display, existing.virtual_display);
         assert_eq!(remembered.quality, Some(quality));
         assert!(!remembered.clipboard_sync);
         assert!(!remembered.audio_enabled);
@@ -10460,15 +10506,22 @@ mod tests {
             .disabled;
         assert!(!h264);
         assert!(av1, "the remote only advertised H.264");
+        assert!(
+            source
+                .semantics()
+                .node_by_role(SemanticRole::Button, "AV1 4:4:4", None)
+                .expect("true color has a separate capability")
+                .disabled
+        );
         let semantics = source.semantics();
         let codec_order = semantics
             .exposed_nodes()
             .into_iter()
             .filter(|node| node.role == SemanticRole::Button)
             .filter_map(|node| node.label.as_deref())
-            .filter(|label| matches!(*label, "AV1" | "H.265 / HEVC" | "H.264"))
+            .filter(|label| matches!(*label, "AV1" | "H.265 / HEVC" | "H.264" | "AV1 4:4:4"))
             .collect::<Vec<_>>();
-        assert_eq!(codec_order, ["AV1", "H.265 / HEVC", "H.264"]);
+        assert_eq!(codec_order, ["AV1", "H.265 / HEVC", "H.264", "AV1 4:4:4"]);
         assert_eq!(
             active_quality_codec(Codec::AV1, Some(Codec::H264)),
             Codec::H264,

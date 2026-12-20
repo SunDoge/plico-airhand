@@ -1,7 +1,18 @@
 use super::*;
+use crate::render_fixture::{configure_native_text, render_against, render_on_white};
+use plico_renderer::testing::draw_frame;
 use plico_renderer::{
     FrameSource, GesturePhase, Modifiers, Point, TextContext, UiEvent, WheelDeltaMode, WheelEvent,
 };
+
+// Compare damage against full replay with the same shader set. Independent
+// background warmers can otherwise switch shaders between the two draws.
+fn replay_pair() -> (Renderer, Renderer) {
+    let (renderer, reference) = Renderer::test_pair();
+    renderer.wait_for_class_pipelines();
+    reference.wait_for_class_pipelines();
+    (renderer, reference)
+}
 
 pub(crate) fn wheel(delta: f64) -> UiEvent {
     UiEvent::Wheel(WheelEvent {
@@ -42,8 +53,7 @@ impl plico_tree::TreeView for ScrollingCards {
 #[test]
 #[ignore = "requires a GPU adapter"]
 fn layout_scroll_damage_matches_replay_as_overlay_fades_and_returns() {
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut reference = pollster::block_on(Renderer::new()).unwrap();
+    let (mut renderer, mut reference) = replay_pair();
     let clock = plico::VirtualClock::default();
     let mut source = plico_tree::TreeSource::with_clock(ScrollingCards, clock.clone());
     let mut scene = Scene::new();
@@ -62,13 +72,9 @@ fn layout_scroll_damage_matches_replay_as_overlay_fades_and_returns() {
         if delta != 0. {
             assert!(source.handle_event(wheel(delta)).handled);
         }
-        source
-            .render_frame(&mut scene, &mut text, (size[0], size[1]), 1.)
-            .unwrap();
-        let actual = renderer.render_scene(&scene, size, [1.; 4], true).unwrap();
-        let expected = reference
-            .render_scene(&scene, size, [1.; 4], false)
-            .unwrap();
+        draw_frame(&mut source, &mut scene, &mut text, (size[0], size[1]), 1.);
+        let actual = render_on_white(&mut renderer, &scene, size, true);
+        let expected = render_on_white(&mut reference, &scene, size, false);
         assert!(
             actual == expected,
             "frame at {ms} ms and wheel delta {delta}"
@@ -86,8 +92,7 @@ fn layout_scroll_damage_matches_replay_as_overlay_fades_and_returns() {
 #[test]
 #[ignore = "requires a GPU adapter"]
 fn layout_scroll_damage_matches_replay_with_overlay() {
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut reference = pollster::block_on(Renderer::new()).unwrap();
+    let (mut renderer, mut reference) = replay_pair();
     let logical = (240, 208);
     let background = [1.; 4];
     for scale in [1., 1.25, 2.] {
@@ -102,15 +107,11 @@ fn layout_scroll_damage_matches_replay_with_overlay() {
             if delta != 0. {
                 assert!(source.handle_event(wheel(delta)).handled);
             }
-            source
-                .render_frame(&mut scene, &mut text, logical, scale)
-                .unwrap();
+            draw_frame(&mut source, &mut scene, &mut text, logical, scale);
             let actual = renderer
                 .render_scene(&scene, size, background, true)
                 .unwrap();
-            let expected = reference
-                .render_scene(&scene, size, background, false)
-                .unwrap();
+            let expected = render_against(&mut reference, &scene, size, background);
             assert!(actual == expected, "scale {scale}, wheel delta {delta}");
         }
     }
@@ -133,13 +134,10 @@ fn layout_scroll_damage_matches_replay_beside_static_text_in_an_outer_clip() {
         }
     }
 
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut reference = pollster::block_on(Renderer::new()).unwrap();
+    let (mut renderer, mut reference) = replay_pair();
     let mut text = TextContext::new();
-    renderer.configure_text(&mut text, 1.25).unwrap();
-    reference
-        .configure_text(&mut TextContext::new(), 1.25)
-        .unwrap();
+    configure_native_text(&mut renderer, &mut text, 1.25);
+    configure_native_text(&mut reference, &mut TextContext::new(), 1.25);
     let mut source = TreeSource::new(Catalog("Library"));
     let mut scene = Scene::new();
     let size = [400, 260];
@@ -150,13 +148,9 @@ fn layout_scroll_damage_matches_replay_beside_static_text_in_an_outer_clip() {
         if delta != 0. {
             source.handle_event(wheel(delta));
         }
-        source
-            .render_frame(&mut scene, &mut text, (320, 208), 1.25)
-            .unwrap();
-        let actual = renderer.render_scene(&scene, size, [1.; 4], true).unwrap();
-        let expected = reference
-            .render_scene(&scene, size, [1.; 4], false)
-            .unwrap();
+        draw_frame(&mut source, &mut scene, &mut text, (320, 208), 1.25);
+        let actual = render_on_white(&mut renderer, &scene, size, true);
+        let expected = render_on_white(&mut reference, &scene, size, false);
         assert!(actual == expected, "wheel delta {delta}");
     }
 }
@@ -214,8 +208,7 @@ fn diagonal_layout_scroll_damage_matches_replay_with_both_overlays() {
 }
 
 fn check_horizontal_scroll_damage(vertical: bool) {
-    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut reference = pollster::block_on(Renderer::new()).unwrap();
+    let (mut renderer, mut reference) = replay_pair();
     let logical = (240, 208);
     let background = [1.; 4];
     for direction in [plico::Direction::Ltr, plico::Direction::Rtl] {
@@ -247,15 +240,11 @@ fn check_horizontal_scroll_damage(vertical: bool) {
                     }
                     assert!(source.handle_event(UiEvent::Wheel(event)).handled);
                 }
-                source
-                    .render_frame(&mut scene, &mut text, logical, scale)
-                    .unwrap();
+                draw_frame(&mut source, &mut scene, &mut text, logical, scale);
                 let actual = renderer
                     .render_scene(&scene, size, background, true)
                     .unwrap();
-                let expected = reference
-                    .render_scene(&scene, size, background, false)
-                    .unwrap();
+                let expected = render_against(&mut reference, &scene, size, background);
                 assert!(
                     actual == expected,
                     "{direction:?}, scale {scale}, wheel delta {delta}"

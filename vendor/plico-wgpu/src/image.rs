@@ -595,11 +595,7 @@ impl ImageCache {
                     ..texture.as_image_copy()
                 },
                 &pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * if alpha_only { 1 } else { 4 }),
-                    rows_per_image: Some(height),
-                },
+                crate::texture::row_layout(width * if alpha_only { 1 } else { 4 }, Some(height)),
                 extent,
             );
             self.upload_bytes += pixels.len() as u64;
@@ -995,10 +991,8 @@ mod mip_tests {
         assert_eq!(allocation(8192, 4096), (1, TEXTURE_CACHE_BYTES));
     }
 
-    #[test]
-    #[ignore = "requires a working wgpu adapter"]
-    fn equivalent_image_filters_share_device_samplers() {
-        let renderer = pollster::block_on(crate::Renderer::new()).unwrap();
+    #[plico_test::gpu]
+    fn equivalent_image_filters_share_device_samplers(renderer: crate::Renderer) {
         let gpu = renderer.external_gpu_context();
         let cache = ImageSamplers::default();
         for u in [Extend::Pad, Extend::Repeat, Extend::Reflect] {
@@ -1016,13 +1010,7 @@ mod mip_tests {
 
     #[test]
     fn image_lod_uses_screen_space_uv_slopes() {
-        let data = peniko::ImageData {
-            data: peniko::Blob::new(std::sync::Arc::new(vec![0; 64 * 32 * 4])),
-            width: 64,
-            height: 32,
-            format: peniko::ImageFormat::Rgba8,
-            alpha_type: peniko::ImageAlphaType::AlphaPremultiplied,
-        };
+        let data = crate::image::premultiplied_rgba([64, 32], vec![0; 64 * 32 * 4]);
         let mut image = ImageQuad::new(Quad::new([0., 0., 16., 16.], [1.; 4]), data);
         assert_eq!(image.mip_lod(7), 2.);
         image.uv = [0.25, 1., 0.5, -1.];

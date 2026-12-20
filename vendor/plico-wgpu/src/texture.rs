@@ -1,10 +1,23 @@
 use crate::bindings;
 
-pub(crate) const fn extent_2d([width, height]: [u32; 2]) -> wgpu::Extent3d {
+pub const fn extent_2d([width, height]: [u32; 2]) -> wgpu::Extent3d {
     wgpu::Extent3d {
         width,
         height,
         depth_or_array_layers: 1,
+    }
+}
+
+/// Describe a texture transfer starting at byte zero of the supplied buffer or slice.
+/// The byte stride includes row padding. A single image can omit the layer stride.
+pub const fn row_layout(
+    bytes_per_row: u32,
+    rows_per_image: Option<u32>,
+) -> wgpu::TexelCopyBufferLayout {
+    wgpu::TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(bytes_per_row),
+        rows_per_image,
     }
 }
 
@@ -21,7 +34,7 @@ pub(crate) fn copy_at(
 
 /// Allocate a single-sampled 2D texture or array with its native view format.
 #[inline]
-pub(crate) fn create_2d(
+pub fn create_2d(
     device: &wgpu::Device,
     label: Option<&str>,
     size: wgpu::Extent3d,
