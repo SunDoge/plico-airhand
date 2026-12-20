@@ -17,8 +17,13 @@ def bundle(sdk, dest, mac, license_text, notice):
     """Copy only the selected plugins and the SDK libraries they import."""
     lib = sdk / ("lib" if mac else "bin")
     plugins = sdk / "lib/gstreamer-1.0"
-    target = dest / "gstreamer-1.0"
-    target.mkdir(parents=True)
+    # Sign each plugin directly in PlugIns. A dotted directory under
+    # Frameworks would be interpreted as a nested bundle by codesign.
+    target = dest.parent / "PlugIns" if mac else dest / "gstreamer-1.0"
+    dest.mkdir(parents=True, exist_ok=True)
+    target.mkdir()
+    if mac:
+        (dest / "gstreamer-1.0").symlink_to("../PlugIns", target_is_directory=True)
     names = [
         "app",
         "coreelements",
