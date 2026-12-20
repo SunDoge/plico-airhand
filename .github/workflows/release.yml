@@ -127,8 +127,35 @@ jobs:
           release-plz release-pr --git-token "$GITHUB_TOKEN" \
             --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
 
-  package:
+  # Anvix 0.4 passes extended-length patch paths to Git for Windows.
+  # Export the exact pinned, patched tree on Linux for the Windows runner.
+  windows-source:
     needs: release
+    if: >-
+      !cancelled() && (needs.release.outputs.commit != '' ||
+      (github.event_name == 'workflow_dispatch' && !inputs.release &&
+      !startsWith(github.ref, 'refs/heads/ci/macos/') &&
+      !startsWith(github.ref, 'refs/tags/macos-v')))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.release.outputs.commit || github.sha }}
+          persist-credentials: false
+      - *mise
+      - *deps
+      - run: tar -C .anvix/external/by-name/airhand --exclude=.anvix-source -czf patched-source.tar.gz .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: patched-source
+          path: patched-source.tar.gz
+          retention-days: 1
+          overwrite: true
+
+  package:
+    needs: [release, windows-source]
     if: >-
       !cancelled() && (needs.release.outputs.commit != '' ||
       startsWith(github.ref, 'refs/heads/ci/macos/') ||
@@ -188,6 +215,22 @@ jobs:
           'C:\Program Files\NASM' >> $env:GITHUB_PATH
       - if: matrix.target == 'x86_64-apple-darwin'
         run: command -v nasm || brew install nasm
+      - if: runner.os == 'Windows'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: patched-source
+          path: ${{ runner.temp }}
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          mise install
+          $src = Join-Path $env:RUNNER_TEMP 'airhand'
+          New-Item -ItemType Directory -Path $src
+          tar -xzf "$env:RUNNER_TEMP/patched-source.tar.gz" -C $src
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          mise exec -- anvix override airhand "$src"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          mise exec -- anvix fetch airhand
       - name: Prepare GStreamer SDK with Anvix
         if: runner.os != 'Linux'
         run: |
