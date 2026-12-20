@@ -63,7 +63,8 @@ def bundle(sdk, dest, mac, license_text, notice):
                     dep = entry.dll.decode().lower()
                     if dep in libs:
                         pending.append(libs[dep])
-    licenses = dest / "gst-licenses"
+    # macOS treats everything below Frameworks as signed code.
+    licenses = (dest.parent / "Resources" if mac else dest) / "gst-licenses"
     shutil.copytree(sdk / "share/licenses", licenses)
     shutil.copy(license_text, licenses / "LGPL-2.1")
     shutil.copy(notice, licenses / "README.md")
